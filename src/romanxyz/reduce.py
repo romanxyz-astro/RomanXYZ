@@ -1,0 +1,61 @@
+"""Top-level driver: scan -> group -> imaging -> grism (after SAPPHIRES reduce.py)."""
+
+from __future__ import annotations
+
+import json
+import time
+from pathlib import Path
+
+from astropy.table import Table
+
+from .grouping import assign_groups, write_group_products
+from .metadata import scan_rate_files
+from .parallel import default_workers
+
+
+def scan(config: dict) -> dict:
+    output_root = Path(config["output_root"])
+    manifest = assign_groups(scan_rate_files(config["input_roots"], config.get("file_patterns")),
+                             radius_arcmin=float(config.get("grouping", {}).get("radius_arcmin", 30.0)))
+    return write_group_products(manifest, output_root)
+
+
+def run_reduce(config: dict, groups: list[str] | None = None, steps=("imaging", "grism"), overwrite: bool = False,
+               n_workers: int | None = None, scas: list[int] | None = None) -> list[dict]:
+    from .grism.workflow import run_grism_group
+    from .imaging.workflow import run_imaging_group
+
+    n_workers = int(n_workers or config.get("n_workers") or default_workers())
+    output_root = Path(config["output_root"])
+    group_paths = scan(config)
+    summaries = []
+    for group_id, path in group_paths.items():
+        if groups and not any(g in group_id for g in groups):
+            continue
+        table = Table.read(path, format="ascii.ecsv")
+        if scas:
+            table = table[[int(s) in scas for s in table["sca"]]]
+        timings = {}
+        external = config.get("direct_catalog")
+        if external:
+            # SAPPHIRES --direct-catalog: an existing catalog replaces the imaging stage.
+            import shutil
+
+            cat_dir = output_root / group_id / "imaging" / "catalogs"
+            cat_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copy(external, cat_dir / "direct_catalog.ecsv")
+            if config.get("direct_catalog_truth"):
+                shutil.copy(config["direct_catalog_truth"], cat_dir / "direct_catalog_truth.ecsv")
+        if "imaging" in steps and not external:
+            t0 = time.time()
+            run_imaging_group(table, output_root, config, overwrite=overwrite, n_workers=n_workers)
+            timings["imaging_s"] = round(time.time() - t0, 1)
+        if "grism" in steps:
+            for step in ("prepare", "source-lists", "tracecal", "contamination", "extract2d", "extract1d", "line-search", "plots"):
+                t0 = time.time()
+                run_grism_group(table, output_root, config, step=step, overwrite=overwrite, n_workers=n_workers)
+                timings[f"grism_{step}_s"] = round(time.time() - t0, 1)
+        summary = {"group_id": group_id, "n_exposures": len(table), "n_workers": n_workers, **timings}
+        (output_root / group_id / "timings.json").write_text(json.dumps(summary, indent=2))
+        summaries.append(summary)
+    return summaries

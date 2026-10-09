@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "romanxyz"
+version = "0.1.0"
+description = "A community-developed open-source toolkit for Roman WFI grism data."
+readme = "README.md"
+authors = [{ name = "Yongda Zhu" }]
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.11"
+dependencies = ["numpy", "scipy", "astropy>=6", "photutils>=2", "sep", "matplotlib", "pyyaml"]
+
+[project.optional-dependencies]
+optical-model = ["roman_disperser @ git+https://github.com/roman-grs-pit/roman_disperser.git@be89b07b28a39cac711f32a5d8ea0f0b840b34f8"]
+asdf = ["roman_datamodels"]
+
+[project.scripts]
+romanxyz = "romanxyz.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+markers = ["data: needs the downloaded Wang et al. 2022 test set"]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 130
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "B"]
+ignore = ["E501", "E402", "E731", "B905"]

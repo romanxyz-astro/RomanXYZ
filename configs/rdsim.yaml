@@ -1,0 +1,11 @@
+# Self-consistent test: roman_disperser simulation (optical model v0.8, orders 0/1/2,
+# wavelength-dependent PSFs) converted by scripts/prepare_rdsim.py.
+input_roots: [../../test_data/rdsim/rates]
+output_root: ../../work_rdsim
+direct_catalog: ../../test_data/rdsim/direct_catalog.ecsv
+direct_catalog_truth: ../../test_data/rdsim/direct_catalog_truth.ecsv
+grism:
+  trace:
+    backend: optical_model
+  sensitivity:
+    backend: optical_model

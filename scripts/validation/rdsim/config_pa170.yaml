@@ -1,0 +1,9 @@
+output_dir: ../test_data/rdsim/output
+seed: 2027
+element: grism
+scas: all
+cone_radius: 0.6
+star_batch_size: 1000
+galaxy_batch_size: 100
+galaxy_npix: 30
+cache_dir: ../test_data/rdsim/jax-cache

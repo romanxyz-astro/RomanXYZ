@@ -1,0 +1,25 @@
+# Configuration for the one-SCA quick-start example (run_quickstart.py).
+# Paths are relative to this file; everything is written under ./output (git-ignored).
+input_roots: [output/sim/noisy]
+output_root: output/work
+file_patterns: ["*_grism_rate.fits", "*_direct_rate.fits"]
+n_workers: 4
+imaging:
+  astrometry:
+    reference_catalog: output/sim/reference_stars.ecsv   # stands in for Gaia
+grism:
+  trace:
+    backend: optical_model      # the scene is simulated with the same roman_disperser optical model
+    sigma_dy_pix: 0.0
+    self_calibrate: false
+  sensitivity:
+    backend: optical_model
+  contamination:
+    orders: ["1"]               # the simulated scene contains order 1 only
+  background:
+    median_min_frames: 1000     # two exposures: no median sky, Background2D only
+  source_selection:
+    min_snr: 5.0
+  plots:
+    enabled: true
+    max: 12

@@ -1,0 +1,61 @@
+"""Grism extraction configuration (port of SAPPHIRES ``WFSSExtractionConfig``)."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field, replace
+from typing import Any
+
+
+@dataclass(frozen=True)
+class GrismConfig:
+    # Common wavelength grid for coadds (microns); ~native 10.8 A/px.
+    wavelength_min_um: float = 0.95
+    wavelength_max_um: float = 1.95
+    wavelength_step_um: float = 0.001
+    # 2-D cross-dispersion half-width (pixels; 10 px = 1.1").
+    trace_aperture_pix: int = 10
+    # 1-D boxcar half-width (pixels) and recentring search window.
+    extract1d_aperture_pix: int = 2
+    extract1d_recenter: bool = True
+    extract1d_recenter_max_pix: float = 3.0
+    extract1d_min_valid_pixels: int = 150
+    min_frames: int = 1
+    # Keep each exposure's 2-D cutout next to the coadd (needed for kinematic lensing).
+    save_frames: bool = True
+    # Direct-to-grism astrometric uncertainty added to each source's centroid error (pixels).
+    astrometry_sigma_pix: float = 0.0
+    # 1-D extraction: boxcar is always written; optimal (Horne 1986) alongside it.
+    optimal: bool = True
+    # Source selection for extraction.
+    source_min_snr: float = 10.0
+    source_max_count: int = 0
+    source_min_coverage: float = 0.3
+    detector_npix: int = 4088
+    edge_pix: int = 4
+    # Flux unit of extracted spectra: f_lambda in units of 1e-17 erg/s/cm^2/A.
+    flux_scale: float = 1e-17
+    line_search: bool = True
+    trace: dict = field(default_factory=dict)
+    sensitivity: dict = field(default_factory=dict)
+
+    @property
+    def wavelength_range(self) -> tuple[float, float]:
+        return (self.wavelength_min_um, self.wavelength_max_um)
+
+
+def build_grism_config(user: dict[str, Any] | None = None) -> GrismConfig:
+    user = dict(user or {})
+    flat: dict[str, Any] = {}
+    for section in ("extraction", "source_selection", "extract1d"):
+        flat.update(user.pop(section, {}) or {})
+    flat.update({k: v for k, v in user.items() if not isinstance(v, dict) or k in ("trace", "sensitivity")})
+    aliases = {"aperture_pix": "extract1d_aperture_pix", "recenter": "extract1d_recenter",
+               "recenter_max_pix": "extract1d_recenter_max_pix", "min_valid_pixels": "extract1d_min_valid_pixels",
+               "min_snr": "source_min_snr", "max_count": "source_max_count", "min_coverage": "source_min_coverage"}
+    valid = set(GrismConfig.__dataclass_fields__)
+    clean = {}
+    for key, value in flat.items():
+        name = aliases.get(key, key)
+        if name in valid and value is not None:
+            clean[name] = value
+    return replace(GrismConfig(), **clean)

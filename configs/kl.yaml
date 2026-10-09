@@ -1,0 +1,21 @@
+# Kinematic-lensing test (scripts/validation/make_kl_sim.py): sheared rotating disks at
+# two roll angles, two dithers each, on one SCA.
+#   pixi run romanxyz reduce --config configs/kl.yaml
+input_roots: [../../test_data/kl/noisy]
+output_root: ../../work_kl/noisy
+direct_catalog: ../../test_data/kl/direct_catalog.ecsv
+grism:
+  trace:
+    backend: optical_model
+    sigma_dy_pix: 0.0
+    self_calibrate: false
+  sensitivity:
+    backend: optical_model
+  contamination:
+    orders: ["1"]              # the scene is dispersed in order 1 only
+  background:
+    median_min_frames: 1000
+  source_selection:
+    min_snr: 0.0
+  plots:
+    enabled: false

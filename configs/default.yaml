@@ -1,0 +1,98 @@
+# RomanXYZ default configuration.  Every key can be overridden by a second
+# YAML passed with --config (deep-merged) or on the command line.
+
+input_roots: []
+output_root: work
+file_patterns: ["*_slitless_final.fits", "*_direct_final.fits", "*_cal.asdf", "*_grism_rate.fits"]
+n_workers: null          # null = half the cores
+
+grouping:
+  radius_arcmin: 30.0    # only used when files carry no field label
+
+simulation:
+  # The Wang et al. 2022 sims have a placeholder header WCS; fit one from the
+  # truth catalog sitting next to each image.
+  wcs_from_truth: true
+
+imaging:
+  background:
+    box_size: [128, 128]
+    filter_size: [5, 5]
+  astrometry:
+    enabled: true
+    # Path to an ECSV/FITS with ra/dec (Gaia for real data), or "truth" for sims.
+    reference_catalog: null
+    truth_mag_max: 22.0
+    fwhm: 1.5
+    threshold: 10.0
+    radius_arcsec: 0.3
+    histogram_bin_arcsec: 0.1
+    n_bright: 500
+    apply: true
+  source_detection:
+    backend: sep
+    threshold_sigma: 2.5
+    npixels: 8
+    kernel_fwhm: 1.5
+    min_snr: 5.0
+    zeropoint_ab: 26.435   # F158, e-/s (measured on the Wang et al. sims against truth)
+  merge_radius_arcsec: 0.25
+
+grism:
+  trace:
+    backend: optical_model      # optical_model | axe_conf
+    model_path: null            # null = the delivery pinned in roman_disperser's data-versions.lock
+    order: "1"
+    wave_range_um: [0.95, 1.95]
+    self_calibrate: true
+    apply_self_calibration: false
+    sigma_dy_pix: 1.0           # assumed zero-point error of an uncalibrated trace model (wave_err_sys)
+  sensitivity:
+    backend: optical_model      # optical_model (per-SCA roman_disperser curves) | axe
+    order: "1"
+  background:
+    median_min_frames: 5        # build a per-SCA median sky when at least this many exposures exist
+    box_size: [128, 128]
+    filter_size: [5, 5]
+    exclude_percentile: 80.0
+    one_over_f_channels: 0      # 32 for real H4RG data with correlated read noise
+  contamination:
+    enabled: true
+    orders: ["1", "0", "2"]    # order 0 is a compact knot that mimics emission lines; aXe backend: order 1 only
+    mag_limit: 27.0
+  continuum:
+    l_box: 25
+    l_mask: 5
+    long_box: 150
+    short_box: 51
+  source_selection:
+    min_snr: 10.0               # direct-image Kron S/N
+    max_count: 0
+    min_coverage: 0.3           # fraction of the order-1 trace on the detector
+  extraction:
+    wavelength_min_um: 0.95
+    wavelength_max_um: 1.95
+    wavelength_step_um: 0.001
+    trace_aperture_pix: 10      # 2-D cross-dispersion half-width
+    min_frames: 1
+    save_frames: true           # keep per-exposure 2-D cutouts (kinematic lensing) next to the coadd
+    astrometry_sigma_pix: 0.0   # direct-to-grism astrometric error added to centroid errors (wave_err_pos)
+  extract1d:
+    aperture_pix: 2             # boxcar half-width
+    recenter: true
+    recenter_max_pix: 3.0
+    min_valid_pixels: 150
+    optimal: true               # Horne optimal extraction alongside the boxcar
+  tracecal:
+    min_snr: 50.0
+    max_sources: 60
+    min_sources: 3
+    search_pix: 250
+  line_search: true
+  plots:
+    enabled: true
+    max: 60
+  line_search_quality:
+    estimator: optimal          # 1-D spectrum searched: optimal | boxcar
+    max_contam_frac: 0.3        # candidates above are flagged clean=False
+    max_fwhm_A: 100.0

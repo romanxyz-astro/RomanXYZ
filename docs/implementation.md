@@ -1,0 +1,484 @@
+# Implementation
+
+This document describes what each step of RomanXYZ does, the data products, the
+noise model and the conventions. It is the reference for reviewing the code.
+Function signatures are in [api.md](api.md).
+
+The design follows the SAPPHIRES JWST/NIRCam WFSS reduction step for step: manifests,
+groups, one directory per step, ECSV status tables, `spec_2d_*`/`spec_1d_*` products
+with the same extension names. The Roman-specific parts are the trace models, the
+trace-following continuum filter, the contamination model, the noise propagation and
+the optimal extraction.
+
+## Contents
+
+1. [Conventions](#1-conventions)
+2. [Pipeline overview](#2-pipeline-overview)
+3. [Steps](#3-steps)
+4. [Data products](#4-data-products)
+5. [Noise model](#5-noise-model)
+6. [Wavelength uncertainties](#6-wavelength-uncertainties)
+7. [Configuration reference](#7-configuration-reference)
+8. [Known limitations](#8-known-limitations)
+
+## 1. Conventions
+
+| quantity | convention |
+|---|---|
+| pixel coordinates | 0-indexed NumPy positions, `x` = column, `y` = row. FITS/aXe/MOT 1-indexed values are converted on read |
+| dispersion direction | order 1 runs along **+y** (detector rows); cross dispersion is `x`. Traces tilt by up to ~3° |
+| detector | 4088 × 4088 science pixels per SCA, 0.11″ px⁻¹, 18 SCAs |
+| wavelength | µm in all products; Å inside the line search |
+| flux | f_λ in units of 10⁻¹⁷ erg s⁻¹ cm⁻² Å⁻¹ (`grism.extraction.flux_scale`), per cross-dispersion pixel in 2-D |
+| input count rate | e⁻ s⁻¹ (L2 rate images); `ERR` is the 1σ rate uncertainty |
+| weights | `WHT = 1/ERR²`; zero means no data |
+| sensitivity | e⁻ s⁻¹ per (erg s⁻¹ cm⁻² Å⁻¹), applied per wavelength sample |
+| apertures | 2-D cutout half-width 10 px (21 rows, 1.1″); 1-D boxcar ±2 px around the re-centred trace |
+
+## 2. Pipeline overview
+
+```
+rate images (grism + direct) ──► scan ─► group ─┬─► imaging: prepare ─► astrometry ─► catalog ─┐
+                                                │                                             │ direct_catalog.ecsv
+                                                └─► grism:   prepare ─► source-lists ◄────────┘
+                                                             ─► tracecal ─► contamination ─► extract2d
+                                                             ─► extract1d ─► line-search ─► plots
+```
+
+`romanxyz.reduce.run_reduce` drives the whole chain. `scan` reads headers only
+(`metadata.read_rate_metadata`) and writes `manifest_all.ecsv`. `grouping.assign_groups`
+groups exposures by field label: either the file name or the `RG_FIELD` header, or
+by sky position within `grouping.radius_arcmin` when neither is present. Each group gets a
+manifest under `group_manifests/` and is reduced independently. All roll angles and
+dithers of a field are in one group and are coadded together.
+
+Every step writes `status/<chain>_status_<step>.ecsv` (`step, input_file, output_file,
+status, notes, utc`). A step whose status table shows it completed is skipped on a
+re-run unless `--overwrite` is given. Per-file work is parallelised with
+`parallel.map_workers` (process pool, BLAS threads capped at 1 per worker).
+
+### Inputs
+
+| format | reader | notes |
+|---|---|---|
+| FITS with `SCI`/`ERR`/`DQ` | `io.read_exposure` | Wang et al. 2022 sims; roman_disperser-derived rates (`RG_*` header labels) |
+| romancal L2 ASDF (`*_cal.asdf`) | `io.read_exposure` via `roman_datamodels` | `data`, `err`, `dq`, `meta.wcs` (gwcs) |
+
+`RG_KIND` (grism/direct), `RG_SCA`, `RG_FIELD`, `RG_ROLL`, `RG_DITH`, `RG_ELEM` and
+`RG_FLAV` let any FITS producer set the metadata explicitly. When a direct catalog is
+supplied in the configuration (`direct_catalog:`), the imaging chain is skipped. That
+catalog must have `ID, RA, DEC, kron_flux, snr, a, b, theta, flux_radius`.
+
+## 3. Steps
+
+### 3.1 Imaging
+
+| step | module | what it does |
+|---|---|---|
+| `prepare` | `imaging/background.py` | `photutils.Background2D` (box 128, filter 5, sigma-clipped median), subtract |
+| `astrometry` | `imaging/astrometry.py` | SAPPHIRES port. DAOStarFinder point sources are matched to a reference catalog (Gaia for real data, `truth` for sims). A 2-D histogram of offsets gives the initial shift, then a clipped least-squares fit solves shift and rotation. Written to `astrometry_offsets.ecsv` and applied to the WCS of the grism exposure paired with each direct image |
+| `catalog` | `imaging/catalog.py` | SEP detection (2.5σ, 8 px, 1.5 px FWHM Gaussian kernel), Kron photometry, `flux_radius`, ellipse `a, b, theta`, S/N. Per-exposure catalogs are merged (`merge_catalogs`, 0.25″) keeping the highest-S/N detection. F158 zero point 26.435 AB for e⁻ s⁻¹ |
+
+### 3.2 Grism `prepare` (`grism/background.py`)
+
+1. Read the rate image and apply the astrometric solution of the paired direct image.
+2. With at least `median_min_frames` exposures of an SCA, subtract a sigma-clipped
+   median sky built from them (`create_median_sky`).
+3. Subtract a `photutils.Background2D` model (sigma-clipped median, box 128, filter 5;
+   boxes with more than `exclude_percentile` % masked pixels are rejected).
+4. Optionally remove row medians per readout channel (`one_over_f_channels`, 32 for
+   real H4RG data; off for simulations).
+
+Output: `prepared/<stem>_prep.fits` with `SCI`, `ERR`, `DQ` and the WCS.
+
+### 3.3 `source-lists` (`grism/source_lists.py`)
+
+The catalog is first thinned to `snr >= source_selection.min_snr` (`select_extraction_sources`).
+Each source's RA/Dec is projected into each grism exposure through its WCS, giving the
+undispersed position `(x0, y0)`. Sources up to 200 px outside in x and 1100 px outside
+in y are considered, because their traces can still fall on the detector. A source is kept for an
+exposure when at least `min_coverage` of its order-1 trace, at the full 2-D aperture,
+lands on the detector (`trace_coverage`). Output: `<stem>_sources.ecsv` with `ID, x0, y0, coverage`.
+
+### 3.4 Trace models (`grism/trace.py`)
+
+All backends implement `TraceModel.curve(sca, x0, y0) -> TraceCurve(dx, dy, wave)`,
+finely sampled in wavelength relative to the source position. `TraceModel.trace()`
+resamples it onto integer detector rows: for each row `y0 + dy` it returns `dx`, `dy`
+and the wavelength. This is the SAPPHIRES "GRISMC" branch, with dispersion along
+columns.
+
+| backend | source | use with |
+|---|---|---|
+| `optical_model` | `roman_disperser` optical model (field-dependent, per SCA, orders 0/1/2; order 1 used) | roman_disperser simulations; real data until an in-flight model exists |
+| `axe_conf` | aXe `Roman.det<N>.*.conf` polynomials | the Wang et al. 2022 aXeSIM simulations |
+
+`axe_conf` mapping (fitted on 65 stars in the Wang sims, 0.045 px rms): field
+polynomials are evaluated at the 1-indexed pixel `(x+1, y+1)`; `dy = −dx_aXe` and
+`dx = +dy_aXe`.
+
+A `TraceOffsets` table (from `tracecal`) adds a per-SCA linear field correction
+`c0 + cx·x/4088 + cy·y/4088` to `dx` and `dy` when
+`grism.trace.apply_self_calibration: true`.
+
+### 3.5 `tracecal` (`grism/tracecal.py`)
+
+This step measures how far the trace model is off, using the science exposures themselves.
+
+- **Calibrators** (`select_calibrators`): catalog S/N ≥ `min_snr` (50), `flux_radius` ≤ 2.5 px,
+  ≥ 95 % of the trace on the detector, and no other source within 6 px in x and 900 px
+  in y brighter than 15 % of the calibrator (its trace would overlap). The brightest
+  `max_sources` per frame are used.
+- **dx**: Gaussian fit (with linear background) to the cross-dispersion profile, ±6 px
+  around the model trace, on every fourth row between 1.1 and 1.8 µm. The offset is
+  the median of at least 20 accepted centroids.
+- **dy** (wavelength zero point): the observed along-trace count profile (±3 px) is
+  fitted with `S(λ(y − shift))·dλ/dy·(a + bλ)` on a 2 px grid over ±`search_pix`,
+  then refined in 0.25 px steps. The
+  sensitivity cut-on and cut-off fix the shift, and the linear term absorbs the SED slope.
+- Per SCA, a linear field model is fitted to each offset with iterative clipping (a
+  constant when there are fewer than 8 calibrators). The result is written to
+  `trace_offsets.ecsv`: `sca, dx_c0, dx_cx, dx_cy, dx_rms, dy_c0, dy_cx, dy_cy, dy_rms, n_sources, n_used_dy`.
+
+On the roman_disperser simulation with its exact optical model, `dx` comes out
+0.00 ± 0.04 px. The `dy` estimator has a −1.4 px bias, so treat the dy correction as
+diagnostic until it is calibrated (see [validation.md](validation.md)).
+
+### 3.6 `contamination` (`grism/contamination.py`)
+
+For every catalogued source brighter than `mag_limit` (27), the traces of a flat-f_ν
+spectrum at the source's direct-image magnitude are deposited into a model of each
+grism frame. The orders are set by `grism.contamination.orders` (default
+`["1", "0", "2"]`), each with its own roman_disperser trace and sensitivity curve.
+The cross-dispersion profile is a Gaussian with
+σ = √((a cos θ)² + (b sin θ)² + 0.65²) on columns `rint(x) ± 4`.
+
+| order | where (relative to the source) | why it matters |
+|---|---|---|
+| 1 | dy ≈ −890 … +190 px, ~10.5 Å px⁻¹ | the main contaminant of neighbouring spectra |
+| 0 | a ~40-row knot at dy ≈ −1700 px, dx ≈ +60 px, ~260 Å px⁻¹ | only 0.6 % of the flux, but per row up to ~60 % of the order-1 peak: in another source's spectrum it mimics an emission line |
+| 2 | dy ≈ 0 … +2000 px, dx ≈ −30 … −130 px, ~5 Å px⁻¹ | ~1 % of order 1 per row; matters only for bright stars |
+
+A source is included for an order when that order's trace, with a 100 px margin,
+can reach the detector. With the `axe_conf` backend only order 1 is modelled (the
+aXe files are parsed for beam A only).
+
+Output: `prepared/<stem>_contam.fits` (e⁻ s⁻¹; header `ORDERS`). At extraction,
+the source's own order-1 model is built with exactly the same deposit and cutout
+interpolation and subtracted, so `CONTAM2D` contains neighbours only
+(`extract2d._own_model`). The source's own orders 0 and 2 fall outside its
+order-1 aperture.
+
+### 3.7 `extract2d` (`grism/extract2d.py`)
+
+**Per frame** (`extract_2d_spec`): for each detector row `r = rint(y0 + dy)` along the
+trace, the cutout row is centred on `x_s = x0 + dx`:
+
+```
+s_k = (1 − w)·I[r, ⌊x_s⌋ − 10 + k] + w·I[r, ⌊x_s⌋ − 10 + k + 1],   w = x_s − ⌊x_s⌋,   k = 0..20
+```
+
+The same weights are applied to the rate image (`SPEC2D`), the contamination model
+(`CONTAM2D`) and, when `continuum.mode: image`, SAPPHIRES's `EMLINE` map. `DQ2D` takes
+the maximum of the two pixels, and samples off the detector get `DQ = 1`,
+`WHT = 0` and NaN data. Variance and covariance are in §5.
+
+**Flux calibration** (`apply_sensitivity`): every per-sample plane is divided by
+`S(λ)·dλ` (dλ in Å per row) and by `flux_scale`. Samples where the sensitivity is below 5 %
+of its peak are masked.
+
+**Continuum filter.** `LINE2D = SPEC2D − trace_continuum(SPEC2D)`, with
+SAPPHIRES's two-pass gapped running median (`l_box = 25` with the central `l_mask = 5`
+excluded; then pixels above 2σ are replaced by a `long_box` median and a `short_box`
+median is taken). It runs along wavelength in the rectified, flux-calibrated cutout, so
+it follows tilted traces, and on f_λ, where the continuum is smooth. In counts the
+continuum carries the sensitivity curve, and a 51-px median cannot follow its cut-on
+knee, which leaves false "lines" near 1.0 µm. Masked samples are filled from their
+finite neighbours before filtering. With `continuum.mode: image`, the SAPPHIRES
+image-level `EMLINE` map is cut out instead.
+
+**Wavelength uncertainties**: the `WAVE` table gets `wave_err_sys` and `wave_err_pos` (§6).
+
+**Coadd** (`_combine_2d_source`): each frame is resampled onto the common grid
+`wavelength_min_um … wavelength_max_um` in steps of `wavelength_step_um` (default
+0.95–1.95 µm, 10 Å, close to the native ~10.8 Å per row):
+
+- if the grid is at or finer than 1.2× native: linear interpolation between the two
+  bracketing native samples, `(1 − t)a_i + t·a_{i+1}`;
+- if coarser: inverse-variance mean of the native samples in each bin.
+
+Frames are then combined pixel by pixel with inverse-variance weights. With more than
+two frames, values beyond 2.5σ across frames are clipped (weight 0). `COV2D` counts
+the contributing frames.
+
+**Per-roll coadds.** Exposures at the same roll angle (within 0.5°) are also coadded
+on their own, with the same algorithm (`<PLANE>-ROLL<r>`). Each roll sees the source
+with the dispersion along a different sky direction. Coadding within a roll keeps
+the velocity signature, which a combined coadd smears.
+
+**Per-exposure cutouts.** With `save_frames: true` (the default), every exposure's
+cutout is stored in the same file on its native sampling: one column per detector
+row, no wavelength resampling, no clipping. Each exposure records its orientation on
+the sky (`ROLL`, `PA_DISP`, `JAC*`) and the trace Jacobian (`t_*` in `WAVE-i`).
+Together with the cutouts, these are what a kinematic-lensing fit uses.
+
+### 3.8 `extract1d` (`grism/extract1d.py`)
+
+Two estimators are written side by side for each of `flux` (total), `line_flux`
+(`LINE2D`) and `contam` (`CONTAM2D`), all with the same weights:
+
+- **Boxcar**: the sum over `2·aperture_pix + 1` rows (±2 px) centred on the
+  re-centred trace. `cross_dispersion_center` takes the weighted centroid of the
+  wavelength-collapsed profile, within `recenter_max_pix` (3) of nominal and only
+  when its S/N ≥ 5. Bins with any missing row in the box are NaN. The boxcar measures
+  the flux inside ±2 px, which is 0.80 of the total for a point source and
+  0.5–0.7 for r_e = 0.15–0.35″ disks (see validation).
+- **Optimal** (Horne 1986): `F = Σ_k c_k D_k` with `c_k = (P_k/V_k) / Σ_k (P_k²/V_k)`.
+  - The spatial profile `P` (`spatial_profile`) is measured from `SPEC2D − CONTAM2D`
+    in 8 wavelength chunks. Chunks with profile S/N ≥ 10 are interpolated linearly in
+    wavelength, because the PSF widens with λ. If no chunk qualifies, one
+    wavelength-averaged profile is used; if that is below S/N 10 too, a Gaussian with
+    the catalog width.
+  - In each chunk, `P` is the contiguous run of positive rows around the peak, with
+    the peak taken within 3 rows of the trace centre; `P` is zero beyond that run.
+    Each column of `P` sums to one. Real PSF and galaxy wings are positive, so the
+    estimate is the flux of the whole profile out to the 2-D aperture edge, whatever
+    the source size. A threshold cut (e.g. 1σ) would instead return only the core
+    flux. Where a wing goes negative, because of noise or a contamination model that
+    over-subtracts a neighbour, the run ends there. Keeping negative wing values would
+    lower the normalisation and bias the flux low by the over-subtracted fraction.
+  - Missing rows do not bias the estimate: `Σ P D / Σ P²` over the good pixels
+    still returns the profile's total.
+
+Uncertainties for both estimators: `var(F) = Σ c_k² V_k + 2 Σ c_k c_{k+1} COVX_k`.
+The covariance with the next wavelength bin is `Σ_k c_k(j) c_k(j+1) COVL_k(j)`
+(`flux_cov`, `flux_cov_opt`).
+
+### 3.9 `line-search` (`grism/line_search.py`)
+
+This is SAPPHIRES's peak finder and Gaussian fit, run on `line_flux_opt` (or
+`line_flux` with `line_search_quality.estimator: boxcar`):
+
+1. Peaks are found with `scipy.signal.find_peaks` at S/N ≥ 3. A Gaussian is fitted
+   ±12 bins around each peak.
+2. A line is kept when the window S/N ≥ `min_snr` (5). The window error includes
+   the neighbour-bin covariance (`window_sigma`).
+3. `identify_redshift` tries every detected line as each anchor ∈ {Hα, [OIII]5008,
+   [OII]3728, Hβ}. The score of a hypothesis is the anchor's S/N plus the S/N of every
+   partner line (table `LINES`) measured at its predicted position with S/N ≥ 2. Partners
+   blended with the anchor at R ≈ 460 are skipped. [OIII]5008 needs 4960, Hβ needs
+   [OIII]5008, and [OII] needs at least one partner. A lone line gets a +0.5 prior
+   toward Hα. The highest score wins.
+4. `contam_frac` is the share of the continuum within ±100 Å that the contamination
+   model attributes to neighbours.
+5. `clean = contam_frac < 0.3 and fwhm < 100 Å`.
+
+Output: `line_candidates.ecsv` with `ID, file, z, anchor, center_A, fwhm_A, snr,
+line_flux, n_lines, partners, score, contam_frac, mag_ab, flux_radius, snr_direct,
+clean`. Line flux is in 10⁻¹⁷ erg s⁻¹ cm⁻².
+
+### 3.10 `plots` (`grism/plots.py`)
+
+This step makes a diagnostic PNG per line candidate (clean ones first) and for the
+brightest sources, up to `plots.max`. Each plot shows the direct-image stamp, the
+coadded `SPEC2D` and `LINE2D`, and the 1-D boxcar and optimal spectra with errors,
+the contamination and the identified lines.
+
+## 4. Data products
+
+### 4.1 `spec_2d_<group>_GRISM_ID<id>_comb.fits`
+
+Each file holds three levels of 2-D spectra for one source:
+
+1. **individual exposures**: every exposure, on its native trace sampling;
+2. **per-roll coadds**: the exposures taken at one roll angle, coadded;
+3. **combined coadd**: all exposures at all roll angles.
+
+| ext | type | content |
+|---|---|---|
+| `PRIMARY` | header | `RA0, DEC0, N_COADD, N_ROLL`, `PIPELINE = 'RomanXYZ'`, `PIPEVER`, every catalog column of the source (`HIERARCH`) |
+| `SPEC2D` | image (21 × n_λ) | combined coadd, f_λ per pixel, contamination **not** removed |
+| `WHT2D` | image | inverse variance of `SPEC2D` |
+| `COV2D` | image | number of frames contributing to each pixel |
+| `COVX2D` | image | covariance between rows k and k+1 at the same wavelength (stored at row k) |
+| `COVL2D` | image | covariance between wavelength bins j and j+1 in the same row (stored at bin j) |
+| `LINE2D` | image | continuum-filtered `SPEC2D` |
+| `CONTAM2D` | image | contamination from neighbouring sources |
+| `STATS` | table | one row per exposure: `index, name, sca, x0, y0, DIFF_X, DIFF_Y, wave_0, wave_1, sigma_dy_sys, sigma_dy_pos, roll, roll_index, pa_disp` |
+| `<PLANE>-ROLL<r>` | image | the seven planes above for the coadd of roll angle r (`SPEC2D-ROLL0`, `WHT2D-ROLL0`, …); headers `ROLL` (deg) and `FRAMES` (exposure indices). Written for every roll angle, even when there is only one |
+| `SPEC2D-i` | image (21 × n_rows,i) | exposure i on its native sampling. Header: `X0, Y0, SCA, DATAPATH`; `ROLL`; `PA_DISP` (position angle of the dispersion direction, +y, east of north); `JAC11, JAC12, JAC21, JAC22`, the local detector-to-sky Jacobian d(E, N)/d(x, y) in arcsec px⁻¹ at the source |
+| `WHT2D-i`, `COVX2D-i`, `DQ2D-i`, `LINE2D-i`, `CONTAM2D-i` | image | as above, for exposure i |
+| `WAVE-i` | table (one row per column) | `wavelength` (µm); `xs, ys` (detector position of the trace centre); `dxs, dys`; `frac` (sub-pixel weight w); `dlam` (Å per row); `wave_err_sys`, `wave_err_pos` (µm); `t_xx, t_xy, t_yx, t_yy`, the trace Jacobian. Header: `SIGDYSYS, SIGDYPOS` (px) |
+
+Image headers carry `WAVE_1` (first-bin centre, µm), `D_WAVE` (µm), `APERTURE`,
+`PIXSCALE` and `BUNIT`. The wavelength of coadd column j is `WAVE_1 + j·D_WAVE`. Row 10
+is the trace centre. Roll angles within 0.5° of each other count as one roll
+(`extract2d.roll_groups`). The per-exposure planes take about 0.43 MB per exposure, and
+each roll coadd about 0.6 MB; `save_frames: false` drops the per-exposure planes.
+
+**Mapping a sky model into an exposure.** Kinematic and shear fits need two pieces of
+geometry, both stored with the exposure:
+- The `JAC` keywords convert a sky offset (ξ east, η north) from the catalog position
+  into a direct-frame pixel offset: δp = JAC⁻¹ (ξ, η).
+- The trace Jacobian `T = [[t_xx, t_xy], [t_yx, t_yy]]` places light from that offset,
+  at wavelength λ, on the detector at the trace centre for λ plus T(λ) δp. In the
+  cutout, the row is `ys − ys[0]` and the column is `10 + x − xs(row)`.
+
+T is not the identity: for the roman_disperser model, t_yy ≈ 1.04 and the off-diagonal
+terms are about −0.02. Omitting it biases the fitted cross shear by +0.013 on average,
+and by +0.026 for the brightest test galaxies (see validation.md §4).
+`scripts/validation/kl_fit.py` is a worked example.
+
+### 4.2 `spec_1d_<group>_GRISM_ID<id>_comb.dat`
+
+ASCII, `commented_header` format (`extract1d.read_1d_spectrum` returns an astropy Table).
+The header comments repeat the source's catalog row and the extraction settings.
+
+| column | content |
+|---|---|
+| `wavelength_um` | coadd grid |
+| `flux`, `fluxerr` | boxcar total f_λ and 1σ |
+| `line_flux` | boxcar of `LINE2D` |
+| `contam` | boxcar of `CONTAM2D` |
+| `flux_cov` | covariance of `flux` with the next bin |
+| `flux_opt`, `fluxerr_opt`, `line_flux_opt`, `contam_opt`, `flux_cov_opt` | the same for the optimal estimator |
+
+### 4.3 Other tables
+
+| file | content |
+|---|---|
+| `manifest_all.ecsv`, `group_manifests/*.ecsv` | one row per input file: path, kind, SCA, field, roll, dither, exposure time, sky centre, `pair_key` (grism/direct pairing) |
+| `imaging/catalogs/direct_catalog.ecsv` | merged direct catalog (or a copy of the supplied one) |
+| `grism/source_lists/*_sources.ecsv` | `ID, x0, y0, coverage` per grism exposure |
+| `grism/tracecal/trace_offsets.ecsv` | per-SCA trace offsets (§3.5) |
+| `grism/line_search/line_candidates.ecsv` | §3.9 |
+
+## 5. Noise model
+
+The input variance is `V = ERR²` per detector pixel, assumed independent between
+pixels (no 1/f or IPC correlation is modelled). Every resampling step is linear, so
+variances and nearest-neighbour covariances are propagated exactly.
+
+**Cutout** (§3.7). Row k of a cutout sample mixes detector pixels p_k = ⌊x_s⌋−10+k
+and p_k+1 with weights 1−w and w:
+
+```
+VAR_k     = (1 − w)² V[p_k] + w² V[p_k + 1]
+COVX_k    = cov(s_k, s_{k+1}) = w (1 − w) V[p_k + 1]          (rows share pixel p_k + 1)
+```
+
+Different detector rows are independent, so per-exposure cutouts have no wavelength
+covariance. `WHT2D-i = 1/VAR`, and flux calibration scales `VAR` and `COVX` by the square of
+the calibration factor.
+
+**Wavelength resampling** with interpolation weight t between native samples i and i+1:
+
+```
+VAR_j      = (1 − t_j)² V_i + t_j² V_{i+1}
+COVX_j     = (1 − t_j)² COVX_i + t_j² COVX_{i+1}
+COVL_j     = (1 − t_j)(1 − t_{j+1}) V_i + t_j t_{j+1} V_{i+1}    if bins j, j+1 share bracket i
+           = t_j (1 − t_{j+1}) V_{i+1}                          if bin j+1 starts at i+1
+```
+
+**Coadd** with `w_f = 1/VAR_f` and `W = Σ_f w_f`:
+
+```
+VAR  = 1 / W
+COVX = Σ_f w_f,k w_f,k+1 COVX_f / (W_k W_k+1)
+COVL = Σ_f w_f,j w_f,j+1 COVL_f / (W_j W_j+1)
+```
+
+Sigma clipping changes `W` and is treated as fixed weights.
+
+**1-D** (§3.8): `var(F) = Σ c² VAR + 2 Σ c_k c_{k+1} COVX`, and
+`cov(F_j, F_{j+1}) = Σ_k c_k(j) c_k(j+1) COVL_k(j)`. For a fit to a 1-D spectrum,
+the covariance matrix is tridiagonal, with `fluxerr²` on the diagonal and `flux_cov`
+off it.
+
+These formulas are checked by Monte Carlo in `tests/test_noise.py` and on the
+injection simulation. In the injection test the pixel pulls are σ = 1.000 per frame
+and 1.008 for the coadd, the empirical/predicted COVX ratio is 0.98, and the 1-D
+pulls are 1.009 (boxcar) and 1.015 (optimal).
+
+## 6. Wavelength uncertainties
+
+The wavelength assigned to cutout column (detector row) r is λ(r − y0) from the trace
+model. An error δy in the source position, or in the trace zero point, shifts every
+wavelength of that exposure by δy·dλ/dy. Two terms are tabulated per sample in
+`WAVE-i` (µm):
+
+| column | meaning | value |
+|---|---|---|
+| `wave_err_sys` | trace-model zero point, common to all sources on the SCA (and all exposures with the same model) | `|dλ/dy| · σ_trace`; `σ_trace = dy_rms/√n_used_dy` from `tracecal` when applied, else `grism.trace.sigma_dy_pix` (default 1.0 px) |
+| `wave_err_pos` | this source's position in this exposure | `|dλ/dy| · σ_pos`, `σ_pos = √2 (r₅₀/1.1774) / SNR_direct ⊕ astrometry_sigma_pix` |
+
+`σ_pos` is the centroid error of a Gaussian of half-light radius r₅₀ (catalog
+`flux_radius`) at the catalog S/N, plus the direct-to-grism astrometric error in
+quadrature. The per-exposure values (px) are also in the `STATS` table (`sigma_dy_sys`,
+`sigma_dy_pos`).
+
+How these enter a measurement:
+
+- **Within one exposure** both terms are a rigid shift of the wavelength axis, so they
+  move a line centroid but not a line tilt or a velocity gradient across the source.
+- **Between exposures** `wave_err_pos` is independent (each dither or roll has its own
+  astrometry), while `wave_err_sys` is common to exposures on the same SCA.
+- **In the coadd** frames are averaged after each has been placed on its own
+  wavelength solution, so a relative zero-point error between frames broadens lines
+  slightly. It is not propagated into `WHT2D`.
+
+Validation on the injection set: in noiseless frames the line centroids are unbiased
+to 0.07 Å (0.007 px), with 0.3 Å scatter and no dependence on sub-pixel phase.
+Shifting the catalog by 0.5 px in y moves every wavelength by
+1.04 × 0.5 px × dλ/dy; the extra 4 % comes from the field dependence of the trace
+solution.
+
+## 7. Configuration reference
+
+The configuration is YAML. `configs/default.yaml` is always loaded first; files given with
+`--config` are deep-merged on top in order (`config.load_config`). Relative paths in a
+file are resolved against that file's directory.
+
+| key | default | meaning |
+|---|---|---|
+| `input_roots`, `file_patterns` | `[]`, Wang/ASDF/`*_grism_rate.fits` | where and what to scan |
+| `output_root` | `work` | output directory |
+| `direct_catalog`, `direct_catalog_truth` | – | use this catalog instead of the imaging chain |
+| `n_workers` | half the cores | process-pool size |
+| `simulation.wcs_from_truth` | `true` | fit a TAN-SIP WCS to the Wang MOT tables |
+| `imaging.astrometry.reference_catalog` | `null` | ECSV/FITS with `ra, dec`, or `truth` |
+| `imaging.source_detection.*` | see file | SEP settings and zero point |
+| `grism.trace.backend` | `optical_model` | `optical_model` or `axe_conf` (+ `conf_dir`) |
+| `grism.trace.apply_self_calibration` | `false` | use `trace_offsets.ecsv` |
+| `grism.trace.sigma_dy_pix` | 1.0 | assumed trace zero-point error without self-calibration |
+| `grism.sensitivity.backend` | `optical_model` | or `axe` (+ `file`) |
+| `grism.contamination.orders`, `mag_limit` | `["1", "0", "2"]`, 27 | orders in the contamination model; sources fainter than `mag_limit` are left out |
+| `grism.background.median_min_frames` | 5 | minimum exposures per SCA for a median sky |
+| `grism.background.one_over_f_channels` | 0 | channel destriping (32 for real data) |
+| `grism.continuum.*` | 25/5/150/51 | gapped-median filter |
+| `grism.source_selection.min_snr`, `min_coverage` | 10, 0.3 | which sources are extracted |
+| `grism.extraction.wavelength_{min,max,step}_um` | 0.95, 1.95, 0.001 | coadd grid |
+| `grism.extraction.trace_aperture_pix` | 10 | 2-D half-width |
+| `grism.extraction.save_frames` | `true` | keep per-exposure cutouts |
+| `grism.extraction.astrometry_sigma_pix` | 0.0 | direct-to-grism astrometric error |
+| `grism.extract1d.aperture_pix` | 2 | boxcar half-width |
+| `grism.extract1d.optimal` | `true` | write optimal columns |
+| `grism.tracecal.*` | 50, 60, 3, 250 | calibrator S/N, count, minimum, dy search (px) |
+| `grism.line_search_quality.estimator` | `optimal` | spectrum searched for lines |
+| `grism.line_search_quality.max_contam_frac`, `max_fwhm_A` | 0.3, 100 | `clean` flag |
+| `grism.plots.enabled`, `max` | `true`, 60 | diagnostics |
+
+## 8. Known limitations
+
+- Only order 1 is extracted. Orders 0 and 2 enter only the contamination model, and only with the `optical_model` backend.
+- The contamination model assumes a flat-f_ν spectrum at the direct-image magnitude,
+  with no iteration on extracted spectra.
+- The input pixel noise is taken from `ERR`, with no correlated read noise. The
+  romancal `ERR` of real data includes Poisson noise from the source.
+- PSF light beyond ±10 px (about 6 % at 1.5 µm) is outside the 2-D aperture. The
+  optimal estimate is the in-aperture flux, and no PSF aperture correction is
+  applied yet.
+- The `tracecal` dy estimator is biased by about −1.4 px on exact models. It is
+  reported, and only applied if requested.
+- Imaging uses one direct image per pointing. Mosaics, flats and cosmic rays are
+  left to romancal.

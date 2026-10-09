@@ -1,0 +1,18 @@
+# Overrides for the Wang et al. 2022 HLSS simulations (IRSA, aXeSIM-made).
+input_roots: [../../test_data/wang2022a]
+output_root: ../../work_wang2022
+imaging:
+  astrometry:
+    reference_catalog: truth
+grism:
+  trace:
+    backend: axe_conf
+    conf_dir: ../../test_data/wang2022a/configuration
+    # tracecal still runs and reports per-SCA offsets.  It is not applied here:
+    # the stars' along-dispersion offsets (~-85 px vs the conf zero point) cannot
+    # be checked against galaxies in this release, whose grism positions do not
+    # follow the truth table (see docs/validation.md).
+    apply_self_calibration: false
+  sensitivity:
+    backend: axe
+    file: ../../test_data/wang2022a/configuration/sens_0720_2020.fits

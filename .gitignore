@@ -1,0 +1,38 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.eggs/
+
+# environments (pixi install) and roman_disperser reference data (pixi run hydrate)
+/.pixi/
+/data/
+
+# tool caches
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.ipynb_checkpoints/
+.coverage
+htmlcov/
+
+# editors and OS
+.vscode/
+.idea/
+*.swp
+*~
+.DS_Store
+
+# reduction outputs and test data (kept outside the repository; see docs/quickstart.md)
+/work*/
+/test_data/
+examples/*/output/
+*.fits
+*.fits.gz
+*.asdf
+*.npz
+*.png
+*.pdf
+*.log

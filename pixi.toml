@@ -1,0 +1,40 @@
+[workspace]
+name = "romanxyz"
+channels = ["conda-forge"]
+platforms = ["linux-64", "osx-arm64"]
+version = "0.1.0"
+
+[tasks]
+test = "pytest -q tests"
+romanxyz = "python -m romanxyz.cli"
+# roman_disperser reference data at the versions pinned in roman_disperser_data.lock.
+# The pipeline needs only the optical model and the sensitivity curves (~2 MB).
+hydrate = "roman-disperser-hydrate --dest $ROMAN_DISPERSER_DATA --lock roman_disperser_data.lock --only optical_model,sensitivities"
+# Simulations (scripts/validation, scripts/prepare_rdsim.py) also need the source
+# catalog (155 MB) and PSF caches (240 MB per SCA; append e.g. `--sca 9`).
+hydrate-sim = "roman-disperser-hydrate --dest $ROMAN_DISPERSER_DATA --lock roman_disperser_data.lock --only catalog,psf"
+
+[activation.env]
+# Where roman_disperser looks for its reference data (filled by `pixi run hydrate`).
+ROMAN_DISPERSER_DATA = "$PIXI_PROJECT_ROOT/data/roman_disperser"
+
+[dependencies]
+python = ">=3.12,<3.13"
+numpy = "*"
+scipy = "*"
+astropy = ">=6"
+photutils = ">=2"
+sep = "*"
+matplotlib = "*"
+pyyaml = "*"
+h5py = "*"
+jax = ">=0.7,!=0.11.0"
+pytest = "*"
+pandas = ">=2.3.3,<3"
+
+[pypi-dependencies]
+romanxyz = { path = ".", editable = true }
+# Optical model for spectral traces and sensitivities, pinned to the 0.15.0 release commit.
+roman_disperser = { git = "https://github.com/roman-grs-pit/roman_disperser.git", rev = "be89b07b28a39cac711f32a5d8ea0f0b840b34f8" }
+# Readers for romancal L2 ASDF products.
+roman_datamodels = "*"

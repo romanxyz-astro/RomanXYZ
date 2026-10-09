@@ -1,0 +1,174 @@
+"""Emission-line search on 1-D spectra (SAPPHIRES wfss/line_search.py, generalised).
+
+SAPPHIRES searches LW spectra for the [OIII] doublet.  Roman's 1.0-1.93 um
+window carries Halpha (0.5 < z < 1.9), [OIII]+Hbeta (1.0 < z < 2.8) and [OII]
+(1.7 < z < 4.2).  The peak finder and Gaussian fit are SAPPHIRES's; the
+identification scores every (anchor line, redshift) hypothesis by the S/N of
+the other lines found at their predicted positions and keeps the best.
+"""
+
+from __future__ import annotations
+
+
+import numpy as np
+
+# Vacuum rest wavelengths (A).
+LINES = {
+    "Halpha": 6564.61,
+    "[NII]6585": 6585.27,
+    "[SII]6718": 6718.29,
+    "[SII]6733": 6732.67,
+    "[OIII]5008": 5008.24,
+    "[OIII]4960": 4960.30,
+    "Hbeta": 4862.68,
+    "Hgamma": 4341.68,
+    "[OII]3728": 3728.48,
+    "[NeIII]3870": 3870.86,
+}
+ANCHORS = ("Halpha", "[OIII]5008", "[OII]3728", "Hbeta")
+#: Roman grism resolution R = 460 lambda/um, i.e. a constant ~21.7 A FWHM.
+RESOLUTION_FWHM_A = 1e4 / 460.0
+
+
+def gaussian(x, amp, cen, wid):
+    return amp * np.exp(-((x - cen) ** 2) / (2 * wid**2))
+
+
+def find_peaks(wave, flux, error, snr_threshold: float = 3.0):
+    from scipy import signal
+
+    snr = flux / error
+    peaks, _ = signal.find_peaks(np.nan_to_num(snr), height=snr_threshold)
+    return np.asarray([p for p in peaks if 1 < p < len(snr) - 2 and snr[p - 1] > 1.5 and snr[p + 1] > 1.5])
+
+
+def fit_gaussian(wave, flux, peak_idx, half_width: int = 12):
+    from scipy import optimize
+
+    sl = slice(max(peak_idx - half_width, 0), peak_idx + half_width + 1)
+    p0 = [flux[peak_idx], wave[peak_idx], RESOLUTION_FWHM_A / 2.355]
+    return optimize.curve_fit(gaussian, wave[sl], flux[sl], p0=p0, maxfev=2000)[0]
+
+
+def window_sigma(error, cov, sl) -> float:
+    """1-sigma error of ``sum(flux[sl])`` including neighbouring-bin covariance ``cov``."""
+
+    var = np.nansum(error[sl] ** 2)
+    if cov is not None:
+        c = np.nan_to_num(cov[sl])
+        var += 2.0 * np.sum(c[:-1])  # cov[j] pairs bin j with j+1, both inside the window
+    return float(np.sqrt(var)) if var > 0 else 0.0
+
+
+def process_spectrum(wave, flux, error, min_snr: float = 5.0, cov=None):
+    """Detected lines as ``(centre_A, fwhm_A, snr, flux)``; flux in spectrum units x A."""
+
+    lines = []
+    for peak in find_peaks(wave, flux, error):
+        try:
+            amp, cen, wid = fit_gaussian(wave, flux, peak)
+        except Exception:  # noqa: BLE001 - failed fits are just not lines
+            continue
+        fwhm = 2.355 * abs(wid)
+        line_flux = amp * abs(wid) * np.sqrt(2 * np.pi)
+        dlam = np.nanmedian(np.diff(wave))
+        flux_err = window_sigma(error, cov, slice(max(peak - 2, 0), peak + 3)) * dlam
+        snr = line_flux / flux_err if flux_err > 0 else 0.0
+        if snr >= min_snr and 0.5 * RESOLUTION_FWHM_A <= fwhm <= 8 * RESOLUTION_FWHM_A and wave[0] < cen < wave[-1]:
+            lines.append((float(cen), float(fwhm), float(snr), float(line_flux)))
+    return lines
+
+
+def _snr_at(wave, flux, error, center, half: int = 2, cov=None):
+    i = int(np.argmin(np.abs(wave - center)))
+    if i <= half or i >= len(wave) - half - 1 or abs(wave[i] - center) > 30:
+        return np.nan
+    sl = slice(i - half, i + half + 1)
+    sigma = window_sigma(error, cov, sl)
+    return float(np.nansum(flux[sl]) / sigma) if sigma > 0 else np.nan
+
+
+def identify_redshift(wave, flux, error, detected, partner_snr: float = 2.0, cov=None):
+    """Best (anchor, z) hypothesis.  Returns a dict or ``None``."""
+
+    best = None
+    for cen, fwhm, snr, line_flux in sorted(detected, key=lambda line: -line[2]):
+        for anchor in ANCHORS:
+            z = cen / LINES[anchor] - 1.0
+            if z < 0:
+                continue
+            score, partners = snr, []
+            for name, rest in LINES.items():
+                if name == anchor:
+                    continue
+                obs = rest * (1 + z)
+                if not (wave[0] + 20 < obs < wave[-1] - 20):
+                    continue
+                # Blended with the anchor at R~460: [NII] next to Halpha, 4960 is resolved from 5008.
+                if abs(obs - cen) < 1.5 * RESOLUTION_FWHM_A:
+                    continue
+                s = _snr_at(wave, flux, error, obs, cov=cov)
+                if np.isfinite(s) and s >= partner_snr:
+                    score += s
+                    partners.append(name)
+            if anchor == "[OIII]5008" and "[OIII]4960" not in partners:
+                continue  # require the doublet partner, as SAPPHIRES does
+            if anchor == "[OII]3728" and not partners:
+                continue  # a lone line is never called [OII]
+            if anchor == "Hbeta" and "[OIII]5008" not in partners:
+                continue
+            # Prior: a lone line is Halpha (the dominant Roman population).
+            prior = 0.5 if anchor == "Halpha" else 0.0
+            cand = {"z": z, "anchor": anchor, "center_A": cen, "fwhm_A": fwhm, "snr": snr, "line_flux": line_flux,
+                    "n_lines": 1 + len(partners), "partners": ",".join(partners), "score": score + prior}
+            if best is None or cand["score"] > best["score"]:
+                best = cand
+    return best
+
+
+def read_1d_spectrum(path, estimator: str = "optimal"):
+    """``wave_A, line_flux, error, total_flux, contam, cov`` for one estimator of a RomanXYZ 1-D product.
+
+    ``estimator`` is ``"optimal"`` or ``"boxcar"``; files without optimal
+    columns (or with them all blank) fall back to the boxcar.
+    """
+
+    from .extract1d import read_1d_spectrum as read_table
+
+    t = read_table(path)
+    suffix = "_opt" if estimator == "optimal" and "flux_opt" in t.colnames and np.isfinite(np.asarray(t["flux_opt"], float)).any() else ""
+    col = lambda name: np.asarray(t[name + suffix], dtype=float) if name + suffix in t.colnames else np.zeros(len(t))  # noqa: E731
+    cov = col("flux_cov")
+    err = np.asarray(t["fluxerr" + suffix], dtype=float)
+    return (np.asarray(t["wavelength_um"], float) * 1e4, col("line_flux"), err, col("flux"), col("contam"), cov)
+
+
+def contamination_fraction(wave, total, contam, center, half_window: float = 100.0) -> float:
+    """Share of the continuum near ``center`` that the model attributes to neighbours."""
+
+    near = np.abs(wave - center) < half_window
+    if not np.any(near):
+        return np.nan
+    c = float(np.nanmedian(contam[near]))
+    t = float(np.nanmedian(np.abs(total[near])))
+    return c / max(t, c, 1e-6)
+
+
+def search_lines_in_file(path, min_snr: float = 5.0, estimator: str = "optimal"):
+    """Search the continuum-filtered (line_flux) spectrum of one estimator; flux in 1e-17 cgs/A."""
+
+    wave, flux, error, total, contam, cov = read_1d_spectrum(path, estimator)
+    ok = np.isfinite(flux) & np.isfinite(error) & (error > 0)
+    med = np.nanmedian(error[ok]) if ok.any() else np.nan
+    ok &= error < 10 * med
+    wave, flux, error, total, contam, cov = wave[ok], flux[ok], error[ok], total[ok], contam[ok], cov[ok]
+    if wave.size < 50:
+        return None, []
+    # Covariance pairs adjacent bins; keep it only where the kept bins are adjacent.
+    adjacent = np.r_[np.diff(wave) < 1.5 * np.nanmedian(np.diff(wave)), False]
+    cov = np.where(adjacent, np.nan_to_num(cov), 0.0)
+    lines = process_spectrum(wave, flux, error, min_snr=min_snr, cov=cov)
+    best = identify_redshift(wave, flux, error, lines, cov=cov)
+    if best is not None:
+        best["contam_frac"] = contamination_fraction(wave, total, contam, best["center_A"])
+    return best, lines

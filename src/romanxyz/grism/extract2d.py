@@ -1,0 +1,782 @@
+"""2-D spectral extraction and coaddition (port of SAPPHIRES wfss/extract2d.py).
+
+Kept from SAPPHIRES: per-frame aperture cutouts interpolated along the trace
+(``extract_2d_spec``), the vectorised interior gather, flux calibration, the
+cumulative-sum resampling onto a common wavelength grid, and the sigma-clipped
+inverse-variance coadd (``_combine_2d_source``).  Products keep the SAPPHIRES
+layout: ``SPEC2D / WHT2D / COV2D / LINE2D / STATS``.
+
+Roman specifics:
+* only the GRISMC branch is used -- dispersion runs along detector columns;
+* the detector is 4088 px (no hard-coded 2047);
+* traces come from :mod:`romanxyz.grism.trace` instead of DISP/DISPL tables;
+* flux is f_lambda in units of 1e-17 erg/s/cm^2/A:
+  ``f = C / (S(lambda) * dlambda/dpix)`` with S in e-/s per (erg/s/cm^2/A).
+"""
+
+from __future__ import annotations
+
+import contextlib
+import time
+import traceback
+import warnings
+from collections import OrderedDict
+from concurrent.futures import ProcessPoolExecutor, as_completed
+from pathlib import Path
+
+import numpy as np
+
+from .. import __version__
+from ..parallel import worker_pool_initializer
+
+_STATE: dict = {}
+
+#: Grism frames kept resident per worker (SCI, ERR->WHT, DQ, EMLINE at 4088^2 ~ 270 MB each).
+FRAME_CACHE_MAX_ENTRIES = 2
+SOURCES_PER_TASK = 64
+
+
+def extract_2d_spec(img, wrange, x0, y0, dxs, dys, wave, img_wht, img_dq, img_line=None, aper: int = 10, npix: int = 4088,
+                    edge: int = 4, img_contam=None, continuum: dict | None = None, filter_continuum: bool = True):
+    """Extract a single-frame 2-D spectrum along a precomputed trace (GRISMC branch).
+
+    Each detector row ``y0 + dys`` gives one sample; across the trace the
+    aperture ``x_on - aper ... x_on + aper`` is sampled by linear interpolation
+    between neighbouring detector columns with fractional weight ``w`` (the
+    SAPPHIRES gather).  Noise is propagated exactly for that operation:
+
+    * ``WHT2D = 1 / VAR`` with ``VAR = (1 - w)^2 v_lo + w^2 v_hi``;
+    * ``COVX2D[k] = w (1 - w) v_shared`` -- the covariance between aperture
+      rows ``k`` and ``k + 1``, which share one detector pixel.
+
+    ``LINE2D`` comes from ``img_line`` (an image-level EMLINE map) when given;
+    otherwise SAPPHIRES's gapped median is applied along wavelength in the
+    rectified cutout, which follows tilted Roman traces (``filter_continuum=False``
+    leaves that to :func:`apply_sensitivity`, which filters the flux-calibrated
+    cutout instead).  ``img_contam`` (the contamination model) is cut out with
+    the same weights.
+
+    Returns an HDUList with ``SPEC2D, WHT2D, COVX2D, DQ2D, LINE2D, CONTAM2D``
+    (shape ``aperture x n_rows``) and a ``WAVE`` table (one row per sample).
+    """
+
+    from astropy.io import fits
+    from astropy.table import Table
+
+    filter_in_trace = img_line is None
+    img_line = img if img_line is None else img_line
+    img_contam = np.zeros_like(img) if img_contam is None else img_contam
+    with np.errstate(divide="ignore", invalid="ignore"):
+        img_var = np.where(np.isfinite(img_wht) & (img_wht > 0), 1.0 / np.asarray(img_wht, dtype=np.float64), np.inf)
+    w_min, w_max = wrange
+    x_on = np.asarray(dxs) + x0
+    y_on = np.asarray(dys) + y0
+    wave = np.asarray(wave)
+    aper_pix = int(aper)
+    sel = np.where((wave >= w_min) & (wave <= w_max) & (x_on >= aper_pix + 1) & (x_on <= npix - 2 - aper_pix)
+                   & (y_on >= edge) & (y_on <= npix - 1 - edge))[0]
+    if len(sel) <= 20:
+        raise ValueError("No spectrum can be extracted from the 2D image")
+
+    aperture_len = aper_pix * 2 + 1
+    xs = x_on[sel]
+    rows = np.rint(y_on[sel]).astype(int)[:, None]
+    floor = np.floor(xs)
+    frac = (xs - floor)[:, None]
+    base = (floor.astype(int) - aper_pix)[:, None] + np.arange(aperture_len)[None, :]
+
+    def gather(plane, fill):
+        ncol = plane.shape[1]
+        lo_ok = (base >= 0) & (base < ncol)
+        hi_ok = (base + 1 >= 0) & (base + 1 < ncol)
+        lo = np.where(lo_ok, plane[rows, np.clip(base, 0, ncol - 1)], fill)
+        hi = np.where(hi_ok, plane[rows, np.clip(base + 1, 0, ncol - 1)], fill)
+        return lo.astype(float), hi.astype(float)
+
+    def blend(plane, fill=np.nan):
+        lo, hi = gather(plane, fill)
+        return (1.0 - frac) * lo + frac * hi
+
+    spec, line, contam = blend(img), blend(img_line), blend(img_contam, 0.0)
+    v_lo, v_hi = gather(img_var, np.inf)
+    var = (1.0 - frac) ** 2 * v_lo + frac ** 2 * v_hi
+    covx = np.zeros_like(var)
+    covx[:, :-1] = frac * (1.0 - frac) * v_hi[:, :-1]  # rows k and k+1 share detector pixel base_k + 1
+    covx[~np.isfinite(covx)] = 0.0
+    d_lo, d_hi = gather(img_dq, 1)
+    dq = np.maximum(d_lo, d_hi).astype(np.int32)  # keep any flagged neighbour; off-detector = DO_NOT_USE
+    with np.errstate(divide="ignore"):
+        wht = np.where(np.isfinite(var) & (var > 0), 1.0 / var, 0.0)
+
+    if filter_in_trace:
+        line = spec - trace_continuum(spec, continuum) if filter_continuum else spec.copy()
+
+    hdu = fits.PrimaryHDU()
+    hdu.header["x0"] = (round(float(x0), 4), "source x in grism frame (0-indexed)")
+    hdu.header["y0"] = (round(float(y0), 4), "source y in grism frame (0-indexed)")
+    hdu_sci = fits.ImageHDU(np.float32(spec.T), name="SPEC2D")
+    hdu_sci.header["aperture"] = (aper, "aperture half-width [pix]")
+    hdu_sci.header["diff_x"] = (round(float(xs[0]), 4), "detector x of first sample")
+    hdu_sci.header["diff_y"] = (round(float(y_on[sel][0]), 4), "detector y of first sample")
+    dlam = np.abs(np.gradient(wave[sel])) * 1e4
+    tb_wave = Table(data=[wave[sel], xs, y_on[sel], np.asarray(dxs)[sel], np.asarray(dys)[sel], frac[:, 0], dlam],
+                    names=["wavelength", "xs", "ys", "dxs", "dys", "frac", "dlam"])
+    tb_wave["wavelength"].unit, tb_wave["dlam"].unit = "um", "Angstrom/pix"
+    return fits.HDUList([hdu, hdu_sci, fits.ImageHDU(np.float32(wht.T), name="WHT2D"), fits.ImageHDU(np.float32(covx.T), name="COVX2D"),
+                         fits.ImageHDU(np.int32(dq.T), name="DQ2D"), fits.ImageHDU(np.float32(line.T), name="LINE2D"),
+                         fits.ImageHDU(np.float32(contam.T), name="CONTAM2D"), fits.BinTableHDU(tb_wave, name="WAVE")])
+
+
+def trace_continuum(spec, config: dict | None = None):
+    """SAPPHIRES's gapped running median, along wavelength in the rectified frame.
+
+    ``spec`` is (n_wave, aperture).  Two passes as in ``continuum.emline_map``:
+    a gapped median, then a short median of the image with >2 sigma line pixels
+    replaced by a long median.
+    """
+
+    from scipy import ndimage
+
+    config = config or {}
+    l_box, l_mask = int(config.get("l_box", 25)), int(config.get("l_mask", 5))
+    long_box, short_box = int(config.get("long_box", 150)), int(config.get("short_box", 51))
+    data = np.array(spec, dtype=float)
+    # Missing samples (band edges, flagged pixels) are filled from their finite
+    # neighbours, constant beyond the ends, so they do not pull the medians to zero.
+    idx = np.arange(data.shape[0])
+    for k in range(data.shape[1]):
+        good = np.isfinite(data[:, k])
+        if not good.any():
+            data[:, k] = 0.0
+        elif not good.all():
+            data[:, k] = np.interp(idx, idx[good], data[good, k])
+    footprint = np.ones((2 * l_box + 1, 1))
+    footprint[l_box - l_mask:l_box + l_mask + 1] = 0
+    first = data - ndimage.median_filter(data, footprint=footprint, mode="reflect")
+    mad = 1.4826 * np.median(np.abs(first - np.median(first)))
+    high = np.abs(first) > 2.0 * (mad if mad > 0 else np.inf)
+    long_med = ndimage.median_filter(data, size=(long_box, 1), mode="reflect")
+    cleaned = np.where(high, long_med, data)
+    return ndimage.median_filter(cleaned, size=(short_box, 1), mode="reflect")
+
+
+def apply_sensitivity(hdul, sens_values, flux_scale: float = 1e-17, min_relative: float = 0.05,
+                      continuum: dict | None = None):
+    """Counts -> f_lambda in ``flux_scale`` erg/s/cm^2/A per pixel.
+
+    Samples where the sensitivity is below ``min_relative`` of its peak (band
+    edges) are masked: dividing by a vanishing curve only amplifies noise.
+    With ``continuum`` (the ``grism.continuum`` settings), ``LINE2D`` is
+    recomputed as ``SPEC2D - trace_continuum(SPEC2D)`` on the calibrated
+    cutout.  In f_lambda the continuum is smooth; in counts it carries the
+    sensitivity curve, whose knees a running median does not follow.
+    """
+
+    wave = np.asarray(hdul["WAVE"].data["wavelength"], dtype=float)
+    dlam = np.abs(np.gradient(wave)) * 1e4  # A per pixel along the trace
+    sens_values = np.asarray(sens_values, dtype=float)
+    peak = np.nanmax(sens_values) if sens_values.size else 0.0
+    sens_values = np.where(sens_values >= min_relative * peak, sens_values, 0.0)
+    conv = sens_values * dlam * flux_scale
+    with np.errstate(invalid="ignore", divide="ignore"):
+        inv = np.where(conv > 0, 1.0 / conv, np.nan)
+    hdul["SPEC2D"].data = (hdul["SPEC2D"].data * inv).astype(np.float32)
+    hdul["LINE2D"].data = (hdul["LINE2D"].data * inv).astype(np.float32)
+    if "CONTAM2D" in hdul:
+        hdul["CONTAM2D"].data = (hdul["CONTAM2D"].data * inv).astype(np.float32)
+    if continuum is not None:
+        spec = np.asarray(hdul["SPEC2D"].data, dtype=float).T  # (n_wave, aperture)
+        hdul["LINE2D"].data = (spec - trace_continuum(spec, continuum)).T.astype(np.float32)
+    hdul["WHT2D"].data = np.nan_to_num(hdul["WHT2D"].data * np.where(conv > 0, conv, 0.0) ** 2).astype(np.float32)
+    if "COVX2D" in hdul:
+        hdul["COVX2D"].data = np.nan_to_num(hdul["COVX2D"].data * np.where(conv > 0, inv, 0.0) ** 2).astype(np.float32)
+    for ext in ("SPEC2D", "LINE2D", "CONTAM2D"):
+        if ext in hdul:
+            hdul[ext].header["BUNIT"] = (f"{flux_scale:g} erg/s/cm2/A", "f_lambda per pixel")
+
+
+# ---------------------------------------------------------------------------
+# Driver
+# ---------------------------------------------------------------------------
+
+
+def source_output_path(output_dir: Path, target: str, source_id) -> Path:
+    return Path(output_dir) / f"spec_2d_{target}_GRISM_ID{source_id}_comb.fits"
+
+
+def source_frame_map(source_lists: dict[str, Path]) -> dict[str, list[dict]]:
+    """``{source_id: [{grism_file, x0, y0, sca}, ...]}`` from per-frame source lists."""
+
+    from astropy.table import Table
+
+    out: dict[str, list[dict]] = {}
+    for grism_file, list_path in source_lists.items():
+        table = Table.read(list_path, format="ascii.ecsv")
+        sca = int(table.meta.get("sca", -1))
+        for row in table:
+            out.setdefault(str(int(row["ID"])), []).append(
+                {"grism_file": str(grism_file), "x0": float(row["x0"]), "y0": float(row["y0"]), "sca": sca})
+    return out
+
+
+def extract_2d_sources(source_lists: dict[str, Path], catalog, output_dir, config, trace_config: dict, sens_config: dict,
+                       target: str = "group", overwrite: bool = False, n_workers: int = 1, logs_dir=None,
+                       continuum_cfg: dict | None = None, zeropoint_ab: float = 26.435, frame_info: dict | None = None) -> list[dict]:
+    """Extract and coadd 2-D spectra for every source that lands on at least one grism frame.
+
+    ``frame_info`` maps each grism file to ``{"roll": deg}``; frames are coadded
+    per roll angle as well as all together.
+    """
+
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    logs_dir = Path(logs_dir or output_dir / "logs")
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    frames = source_frame_map(source_lists)
+    rows_by_id = {str(int(r["ID"])): {name: (r[name].item() if hasattr(r[name], "item") else r[name]) for name in catalog.colnames}
+                  for r in catalog}
+    results, todo = [], []
+    for source_id in sorted(frames, key=int):
+        out = source_output_path(output_dir, target, source_id)
+        if out.exists() and not overwrite:
+            results.append({"source_id": source_id, "output_file": str(out), "status": "skipped_existing", "notes": ""})
+        elif source_id not in rows_by_id:
+            results.append({"source_id": source_id, "output_file": str(out), "status": "skipped_missing_catalog_source", "notes": ""})
+        else:
+            todo.append(source_id)
+    # Batch by first frame so each worker's frame cache stays warm.
+    todo.sort(key=lambda sid: (frames[sid][0]["grism_file"], int(sid)))
+    tasks = [{"source_ids": todo[i:i + SOURCES_PER_TASK], "log_file": str(logs_dir / f"extract2d_batch{i // SOURCES_PER_TASK:05d}.log")}
+             for i in range(0, len(todo), SOURCES_PER_TASK)]
+    state = {"frames": frames, "rows": rows_by_id, "config": config, "trace_config": trace_config,
+             "sens_config": sens_config, "output_dir": str(output_dir), "target": target,
+             "continuum_cfg": continuum_cfg or {}, "continuum_mode": str((continuum_cfg or {}).get("mode", "trace")),
+             "zeropoint_ab": zeropoint_ab, "astrometry_sigma_pix": float(getattr(config, "astrometry_sigma_pix", 0.0)),
+             "frame_info": {str(k): dict(v) for k, v in (frame_info or {}).items()}}
+    if n_workers <= 1 or len(tasks) <= 1:
+        _init_worker(state)
+        for task in tasks:
+            results.extend(_worker(task))
+        return results
+    with ProcessPoolExecutor(max_workers=min(n_workers, len(tasks)), initializer=_init_worker, initargs=(state,)) as pool:
+        for future in as_completed([pool.submit(_worker, task) for task in tasks]):
+            results.extend(future.result())
+    return results
+
+
+def _init_worker(state: dict):
+    global _STATE
+    worker_pool_initializer()
+    from .sensitivity import Sensitivity
+    from .trace import build_trace_model
+
+    _STATE = dict(state)
+    _STATE["frame_cache"] = OrderedDict()
+    _STATE["trace_model"] = build_trace_model(state["trace_config"])
+    _STATE["sensitivity"] = Sensitivity(state["sens_config"])
+
+
+def _load_frame(path: str) -> dict:
+    from astropy.io import fits
+
+    cache = _STATE["frame_cache"]
+    if path in cache:
+        cache.move_to_end(path)
+        return cache[path]
+    use_image_emline = str(_STATE.get("continuum_mode", "trace")) == "image"
+    with fits.open(path, memmap=False) as hdul:
+        image = np.asarray(hdul["SCI"].data, dtype=np.float32)
+        err = np.asarray(hdul["ERR"].data, dtype=np.float32)
+        dq = np.asarray(hdul["DQ"].data).astype(np.int32)
+        line = np.asarray(hdul["EMLINE"].data, dtype=np.float32) if (use_image_emline and "EMLINE" in hdul) else None
+        header = hdul["SCI"].header.copy()
+    contam_path = Path(path).with_name(Path(path).name.replace("_prep.fits", "_contam.fits"))
+    contam = fits.getdata(contam_path).astype(np.float32) if contam_path.exists() else None
+    with np.errstate(divide="ignore", invalid="ignore"):
+        wht = np.where(np.isfinite(err) & (err > 0), err.astype(np.float64) ** -2, 0.0).astype(np.float32)
+    cache[path] = {"image": image, "wht": wht, "dq": dq, "line": line, "contam": contam, "header": header}
+    while len(cache) > FRAME_CACHE_MAX_ENTRIES:
+        cache.popitem(last=False)
+    return cache[path]
+
+
+def _worker(task: dict) -> list[dict]:
+    out_rows = []
+    with open(task["log_file"], "a", encoding="utf-8") as handle, contextlib.redirect_stdout(handle), \
+            contextlib.redirect_stderr(handle), warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        for source_id in task["source_ids"]:
+            output = source_output_path(Path(_STATE["output_dir"]), _STATE["target"], source_id)
+            try:
+                t0 = time.time()
+                frames = _extract_source_frames(source_id)
+                config = _STATE["config"]
+                if len(frames["fits"]) < int(config.min_frames):
+                    out_rows.append({"source_id": source_id, "output_file": str(output), "status": "skipped_too_few_frames",
+                                     "notes": f"{len(frames['fits'])} frames"})
+                    continue
+                hdul = _combine_2d_source(source_id, _STATE["rows"][source_id], frames, config)
+                hdul.writeto(output, overwrite=True)
+                print(f"ID{source_id}: {len(frames['fits'])} frames in {time.time() - t0:.3f}s")
+                out_rows.append({"source_id": source_id, "output_file": str(output), "status": "completed",
+                                 "notes": f"{len(frames['fits'])} frames coadded"})
+            except Exception as exc:  # noqa: BLE001 - recorded per source
+                handle.write(traceback.format_exc())
+                out_rows.append({"source_id": source_id, "output_file": str(output), "status": "error", "notes": str(exc)})
+    return out_rows
+
+
+def _own_model(source_row, wave_table, aperture_len, sens_values, half: int = 4):
+    """The source's own flat-f_nu trace in the rectified cutout (counts), to remove from CONTAM2D.
+
+    Built exactly as the frame-level model is (Gaussian deposited on detector
+    columns ``rint(x) +- half``, see :func:`contamination.deposit`) and then
+    sampled with the same two-pixel interpolation as the cutout, so the
+    subtraction cancels the source's own contribution exactly.
+    """
+
+    from .contamination import cross_sigma, flat_fnu_flambda
+
+    zp = float(_STATE.get("zeropoint_ab", 26.435))
+    flux = float(source_row.get("kron_flux", np.nan))
+    if not np.isfinite(flux) or flux <= 0:
+        return 0.0
+    mag = -2.5 * np.log10(flux) + zp
+    sigma = float(cross_sigma(source_row.get("a", 0.0), source_row.get("b", 0.0), source_row.get("theta", 0.0)))
+    wavs = np.asarray(wave_table["wavelength"], float)
+    xs = np.asarray(wave_table["xs"], float)[:, None]
+    floor = np.floor(xs)
+    frac = xs - floor
+    centre = np.rint(xs)
+    norm = np.exp(-0.5 * ((centre + np.arange(-half, half + 1)[None, :] - xs) / sigma) ** 2).sum(axis=1, keepdims=True)
+
+    def model_at(cols):
+        g = np.exp(-0.5 * ((cols - xs) / sigma) ** 2) / norm
+        return np.where(np.abs(cols - centre) <= half, g, 0.0)
+
+    base = floor - (aperture_len - 1) // 2 + np.arange(aperture_len)[None, :]
+    prof = (1.0 - frac) * model_at(base) + frac * model_at(base + 1)
+    counts = flat_fnu_flambda(mag, wavs) * sens_values * np.abs(np.gradient(wavs)) * 1e4
+    return counts[:, None] * prof
+
+
+def position_sigma_pix(source_row, floor_pix: float = 0.0) -> float:
+    """1-sigma centroid uncertainty of the source position along one axis (pixels).
+
+    For a Gaussian-like profile of width ``sigma`` the centroid error is about
+    ``sqrt(2) sigma / SNR``; ``sigma`` comes from the catalog half-flux radius
+    (``r_50 = 1.1774 sigma``).  ``floor_pix`` adds the direct-to-grism
+    astrometric uncertainty in quadrature.
+    """
+
+    r50 = float(source_row.get("flux_radius", np.nan))
+    snr = float(source_row.get("snr", np.nan))
+    if not (np.isfinite(r50) and np.isfinite(snr) and snr > 0):
+        return float(np.hypot(1.0, floor_pix))
+    sigma = max(r50, 0.5) / 1.1774
+    return float(np.hypot(np.sqrt(2.0) * sigma / snr, floor_pix))
+
+
+def _extract_source_frames(source_id: str) -> dict:
+    config = _STATE["config"]
+    trace_model = _STATE["trace_model"]
+    sens = _STATE["sensitivity"]
+    source_row = _STATE["rows"][source_id]
+    sigma_pos = position_sigma_pix(source_row, float(_STATE.get("astrometry_sigma_pix", 0.0)))
+    fits_list, paths, scas, meta = [], [], [], []
+    for frame in _STATE["frames"][source_id]:
+        data = _load_frame(frame["grism_file"])
+        dxs, dys, wavs = trace_model.trace(frame["sca"], frame["x0"], frame["y0"])
+        if dxs.size == 0:
+            continue
+        try:
+            hdul = extract_2d_spec(data["image"], config.wavelength_range, frame["x0"], frame["y0"], dxs, dys, wavs,
+                                   data["wht"], data["dq"], data["line"], aper=int(config.trace_aperture_pix),
+                                   npix=int(config.detector_npix), edge=int(config.edge_pix), img_contam=data["contam"],
+                                   continuum=_STATE.get("continuum_cfg"), filter_continuum=False)
+        except ValueError as exc:
+            if "No spectrum can be extracted" in str(exc):
+                continue
+            raise
+        wl = np.asarray(hdul["WAVE"].data["wavelength"], dtype=float)
+        sens_values = sens(frame["sca"], wl)
+        if data["contam"] is not None:
+            own = _own_model(source_row, hdul["WAVE"].data, hdul["CONTAM2D"].data.shape[0], sens_values)
+            hdul["CONTAM2D"].data = np.clip(hdul["CONTAM2D"].data - np.asarray(own).T, 0.0, None).astype(np.float32)
+        refilter = (_STATE.get("continuum_cfg") or {}) if data["line"] is None else None
+        apply_sensitivity(hdul, sens_values, float(config.flux_scale), continuum=refilter)
+        _add_wavelength_errors(hdul, trace_model.sigma_dy(frame["sca"]), sigma_pos)
+        _add_trace_jacobian(hdul, trace_jacobian(trace_model, frame["sca"], frame["x0"], frame["y0"], wl))
+        fits_list.append(hdul)
+        paths.append(frame["grism_file"])
+        scas.append(frame["sca"])
+        roll = _STATE.get("frame_info", {}).get(frame["grism_file"], {}).get("roll", data["header"].get("RG_ROLL", np.nan))
+        meta.append({"roll": float(roll), **sky_orientation(data["header"], frame["x0"], frame["y0"])})
+    return {"fits": fits_list, "paths": paths, "scas": scas, "meta": meta}
+
+
+def sky_orientation(header, x0: float, y0: float) -> dict:
+    """Local detector-to-sky Jacobian at ``(x0, y0)`` and the position angle of the dispersion direction.
+
+    ``jacobian`` = (dE/dx, dE/dy, dN/dx, dN/dy) in arcsec per pixel (E = RA*cos(Dec)
+    towards east); ``pa_disp`` is the position angle of detector +y, east of north.
+    Kinematic fits use them to map a sky-plane velocity field into each exposure.
+    """
+
+    from astropy.wcs import WCS
+
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            wcs = WCS(header).celestial
+        pts = wcs.all_pix2world(np.array([[x0, y0], [x0 + 1.0, y0], [x0, y0 + 1.0]]), 0)
+    except Exception:  # noqa: BLE001 - frames without a celestial WCS
+        return {"jacobian": (np.nan,) * 4, "pa_disp": np.nan}
+    cosd = np.cos(np.deg2rad(pts[0, 1]))
+    de = ((pts[1:, 0] - pts[0, 0] + 180.0) % 360.0 - 180.0) * cosd * 3600.0
+    dn = (pts[1:, 1] - pts[0, 1]) * 3600.0
+    pa = float(np.degrees(np.arctan2(de[1], dn[1])) % 360.0)
+    return {"jacobian": (float(de[0]), float(de[1]), float(dn[0]), float(dn[1])), "pa_disp": pa}
+
+
+def _add_wavelength_errors(hdul, sigma_trace_pix: float, sigma_pos_pix: float):
+    """Attach 1-sigma wavelength uncertainties of each row to the ``WAVE`` table.
+
+    ``wave_err_sys``: trace-model / self-calibration zero point, common to every
+    source on the SCA.  ``wave_err_pos``: this source's position uncertainty
+    along the dispersion direction.  Both are ``|dlambda/dy| x sigma_y`` in um.
+    """
+
+    from astropy.io import fits
+    from astropy.table import Table
+
+    tab = Table(hdul["WAVE"].data)
+    dldy = np.abs(np.gradient(np.asarray(tab["wavelength"], float)))
+    tab["wave_err_sys"] = dldy * float(sigma_trace_pix)
+    tab["wave_err_pos"] = dldy * float(sigma_pos_pix)
+    tab["wave_err_sys"].unit = tab["wave_err_pos"].unit = "um"
+    new = fits.BinTableHDU(tab, name="WAVE")
+    new.header["SIGDYSYS"] = (round(float(sigma_trace_pix), 5), "trace zero-point sigma along y [pix]")
+    new.header["SIGDYPOS"] = (round(float(sigma_pos_pix), 5), "source position sigma along y [pix]")
+    hdul["WAVE"] = new
+
+
+def trace_jacobian(trace_model, sca: int, x0: float, y0: float, wave_um, step: float = 2.0) -> np.ndarray:
+    """``d(x, y)_trace / d(x0, y0)`` at each wavelength: shape (n, 2, 2).
+
+    Light from a point offset by ``(dx0, dy0)`` from the catalog position lands
+    at the trace position plus ``T @ (dx0, dy0)``.  ``T`` is close to the
+    identity but not equal to it (for the roman_disperser model ``T_yy`` is
+    about 1.04): an extended source is stretched along the dispersion, which
+    a kinematic or shear fit must include.
+    """
+
+    wave_um = np.asarray(wave_um, float)
+    c0 = trace_model.curve(sca, x0, y0)
+    out = np.zeros((wave_um.size, 2, 2))
+    for k, (ddx, ddy) in enumerate(((step, 0.0), (0.0, step))):
+        c = trace_model.curve(sca, x0 + ddx, y0 + ddy)
+        for i, (a0, a1) in enumerate(((c0.dx, c.dx), (c0.dy, c.dy))):
+            pos0 = np.interp(wave_um, c0.wave, a0)
+            pos1 = np.interp(wave_um, c.wave, a1)
+            out[:, i, k] = (pos1 - pos0) / step + (1.0 if i == k else 0.0)
+    return out
+
+
+def _add_trace_jacobian(hdul, jac):
+    """Store the trace Jacobian per row in the ``WAVE`` table (``t_xx, t_xy, t_yx, t_yy``)."""
+
+    from astropy.io import fits
+    from astropy.table import Table
+
+    tab = Table(hdul["WAVE"].data)
+    header = hdul["WAVE"].header
+    for name, (i, k) in (("t_xx", (0, 0)), ("t_xy", (0, 1)), ("t_yx", (1, 0)), ("t_yy", (1, 1))):
+        tab[name] = jac[:, i, k]
+    new = fits.BinTableHDU(tab, name="WAVE")
+    for key in ("SIGDYSYS", "SIGDYPOS"):
+        if key in header:
+            new.header[key] = (header[key], header.comments[key])
+    new.header["COMMENT"] = "t_ij = d(trace position i)/d(source position j), i,j in (x, y)"
+    hdul["WAVE"] = new
+
+
+PLANES = ("SPEC2D", "LINE2D", "CONTAM2D")
+
+
+def _coadd(fits_list, wave_sample):
+    """Inverse-variance coadd of frames on ``wave_sample`` bin edges, with propagated covariances.
+
+    Returns ``(planes, W, coverage, covx, covl, arr_w)``: combined ``SPEC2D``,
+    ``LINE2D``, ``CONTAM2D`` (n_bins x aperture), the inverse variance ``W``,
+    the number of contributing frames, the row (``COVX``) and wavelength-bin
+    (``COVL``) neighbour covariances, and the per-frame weights after clipping.
+    """
+
+    from astropy.stats import SigmaClip
+
+    n_frames = len(fits_list)
+    height = fits_list[0]["SPEC2D"].data.shape[0]
+    shape = (len(wave_sample) - 1, n_frames, height)
+    arr = {name: np.full(shape, np.nan) for name in PLANES}
+    arr_w, arr_cx, arr_cl = np.zeros(shape), np.zeros(shape), np.zeros(shape)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        for f, hdul in enumerate(fits_list):
+            res = _resample_frame_to_grid(hdul, wave_sample)
+            for name in PLANES:
+                arr[name][:, f] = res[name]
+            arr_w[:, f] = np.where(np.isfinite(res["VAR"]) & (res["VAR"] > 0), 1.0 / res["VAR"], 0.0)
+            arr_cx[:, f], arr_cl[:, f] = res["COVX"], res["COVL"]
+        if n_frames > 2:
+            clip = SigmaClip(sigma=2.5, maxiters=5)
+            arr["SPEC2D"] = clip(arr["SPEC2D"], axis=1, masked=False)
+            arr["LINE2D"] = clip(arr["LINE2D"], axis=1, masked=False)
+        arr_w[~np.isfinite(arr["SPEC2D"]) | ~np.isfinite(arr["LINE2D"])] = 0.0
+        W = arr_w.sum(axis=1)
+        combined = {name: np.nansum(np.nan_to_num(arr[name]) * arr_w, axis=1) / W for name in PLANES}
+        # cross-dispersion: rows k, k+1 at the same wavelength bin
+        covx = np.zeros_like(W)
+        covx[:, :-1] = np.sum(arr_w[:, :, :-1] * arr_w[:, :, 1:] * arr_cx[:, :, :-1], axis=1) / (W[:, :-1] * W[:, 1:])
+        # along wavelength: bins j, j+1 in the same row
+        covl = np.zeros_like(W)
+        covl[:-1] = np.sum(arr_w[:-1] * arr_w[1:] * arr_cl[:-1], axis=1) / (W[:-1] * W[1:])
+        coverage = (arr_w > 0).sum(axis=1)
+    return combined, W, coverage, np.nan_to_num(covx), np.nan_to_num(covl), arr_w
+
+
+def roll_groups(rolls, tol_deg: float = 0.5) -> list[list[int]]:
+    """Frame indices grouped by roll angle (angles within ``tol_deg`` are one roll), in order of first appearance."""
+
+    groups: list[tuple[float, list[int]]] = []
+    for idx, roll in enumerate(rolls):
+        r = float(roll) if roll is not None and np.isfinite(roll) else np.nan
+        for ref, members in groups:
+            same = (np.isnan(r) and np.isnan(ref)) or abs(((r - ref) + 180.0) % 360.0 - 180.0) <= tol_deg
+            if same:
+                members.append(idx)
+                break
+        else:
+            groups.append((r, [idx]))
+    return [members for _, members in groups]
+
+
+def _combine_2d_source(source_id, source_row, frames, config):
+    """Coadd frames on a common wavelength grid (SAPPHIRES ``_combine_2d_source``), overall and per roll angle.
+
+    Each frame is resampled with :func:`_resample_frame_to_grid`, which
+    propagates variance and nearest-neighbour covariances.  Frames are combined
+    by inverse-variance weighting with 2.5-sigma clipping across frames when
+    there are more than two; clipped pixels get zero weight.  For combined value
+    ``S = sum_f w_f s_f / W`` with ``w_f = 1/var_f`` and ``W = sum_f w_f``:
+    ``var = 1/W`` and ``cov(S_a, S_b) = sum_f w_fa w_fb cov_f(a, b) / (W_a W_b)``.
+
+    The same coadd is made for the frames of each roll angle
+    (``<PLANE>-ROLL<r>`` extensions); with ``save_frames`` every frame is also
+    kept on its native sampling (``<PLANE>-<i>``).
+    """
+
+    from astropy.io import fits
+    from astropy.table import Table
+
+    step = config.wavelength_step_um
+    wave_sample = np.arange(config.wavelength_min_um, config.wavelength_max_um + step / 2, step)
+    wave_sample_c = wave_sample[:-1] + step / 2.0
+    n_frames = len(frames["fits"])
+    meta = frames.get("meta") or [{} for _ in range(n_frames)]
+    rolls = [m.get("roll", np.nan) for m in meta]
+    groups = roll_groups(rolls)
+    roll_of = {idx: r for r, members in enumerate(groups) for idx in members}
+    combined, W, coverage, covx, covl, arr_w = _coadd(frames["fits"], wave_sample)
+
+    stats_rows = []
+    for idx, hdul in enumerate(frames["fits"]):
+        valid = arr_w[:, idx].sum(axis=-1) > 0
+        stats_rows.append((idx, Path(frames["paths"][idx]).name, int(frames["scas"][idx]), hdul[0].header["x0"], hdul[0].header["y0"],
+                           hdul["SPEC2D"].header["DIFF_X"], hdul["SPEC2D"].header["DIFF_Y"],
+                           np.round(wave_sample_c[valid][0], 4) if np.any(valid) else np.nan,
+                           np.round(wave_sample_c[valid][-1], 4) if np.any(valid) else np.nan,
+                           float(hdul["WAVE"].header.get("SIGDYSYS", np.nan)), float(hdul["WAVE"].header.get("SIGDYPOS", np.nan)),
+                           float(rolls[idx]), int(roll_of[idx]), float(meta[idx].get("pa_disp", np.nan))))
+    stats = Table(rows=stats_rows, names=["index", "name", "sca", "x0", "y0", "DIFF_X", "DIFF_Y", "wave_0", "wave_1",
+                                          "sigma_dy_sys", "sigma_dy_pos", "roll", "roll_index", "pa_disp"])
+
+    hdu = fits.PrimaryHDU()
+    hdu.header["RA0"] = (float(source_row["RA"]), "source RA [deg]")
+    hdu.header["DEC0"] = (float(source_row["DEC"]), "source Dec [deg]")
+    hdu.header["N_coadd"] = (n_frames, "Number of coadded frames")
+    hdu.header["N_ROLL"] = (len(groups), "Number of roll angles (-ROLL<r> coadds)")
+    hdu.header["PIPELINE"] = ("RomanXYZ", "reduction pipeline")
+    hdu.header["PIPEVER"] = (__version__, "pipeline version")
+    hdu.header["COMMENT"] = "RomanXYZ: Roman eXtraction by YZ"
+    hdu.header["date"] = (time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime()), "UTC creation time")
+    hdu.header["filter"] = ("GRISM", "Dispersing element")
+    _copy_source_row_to_header(hdu.header, source_row, source_id)
+    bunit = f"{config.flux_scale:g} erg/s/cm2/A"
+
+    def image(data, name, comment, unit=bunit):
+        h = fits.ImageHDU(np.float32(data.T), name=name)
+        h.header["wave_1"] = (round(float(wave_sample_c[0]), 6), "first-pixel wavelength [um]")
+        h.header["d_wave"] = (float(step), "wavelength step [um]")
+        h.header["COMMENT"] = comment
+        h.header["pixscale"] = (0.11, "cross-dispersion pixel scale [arcsec]")
+        h.header["aperture"] = (int(config.trace_aperture_pix), "aperture half-width [pix]")
+        if unit:
+            h.header["BUNIT"] = unit
+        return h
+
+    def coadd_hdus(planes, Wc, cov, cx, cl, suffix="", what="all frames"):
+        return [image(planes["SPEC2D"], "SPEC2D" + suffix, f"Sky-subtracted 2-D spectrum, {what} (contamination not removed)"),
+                image(np.nan_to_num(Wc), "WHT2D" + suffix, "Inverse variance; ERR = WHT^-0.5", f"({bunit})^-2"),
+                image(cov.astype(float), "COV2D" + suffix, "Coverage: number of frames contributing", ""),
+                image(cx, "COVX2D" + suffix, "Covariance between cross-dispersion rows k and k+1", f"({bunit})^2"),
+                image(cl, "COVL2D" + suffix, "Covariance between wavelength bins j and j+1", f"({bunit})^2"),
+                image(planes["LINE2D"], "LINE2D" + suffix, "Continuum-filtered 2-D spectrum (gapped median along the trace)"),
+                image(planes["CONTAM2D"], "CONTAM2D" + suffix, "Flat-f_nu contamination model from neighbouring sources")]
+
+    hdus = [hdu, *coadd_hdus(combined, W, coverage, covx, covl), fits.BinTableHDU(stats, name="STATS")]
+    for r, members in enumerate(groups):
+        planes, Wr, cov_r, cx_r, cl_r, _ = _coadd([frames["fits"][i] for i in members], wave_sample)
+        roll_hdus = coadd_hdus(planes, Wr, cov_r, cx_r, cl_r, suffix=f"-ROLL{r}", what=f"roll {r}")
+        for h in roll_hdus:
+            h.header["ROLL"] = (_card_value(rolls[members[0]]), "roll angle of this coadd [deg]")
+            h.header["FRAMES"] = (",".join(map(str, members)), "frame indices in this coadd")
+        hdus.extend(roll_hdus)
+    if getattr(config, "save_frames", True):
+        hdus.extend(_frame_hdus(frames))
+    return fits.HDUList(hdus)
+
+
+FRAME_EXTENSIONS = ("SPEC2D", "WHT2D", "COVX2D", "DQ2D", "LINE2D", "CONTAM2D", "WAVE")
+
+
+def _card_value(value):
+    """A float for a FITS card, or ``None`` (undefined) when missing or not finite."""
+
+    try:
+        value = float(value)
+    except (TypeError, ValueError):
+        return None
+    return value if np.isfinite(value) else None
+
+
+def _frame_hdus(frames):
+    """Per-exposure 2-D cutouts before coadding (SAPPHIRES ``store_all_2d_spec``).
+
+    Kept on the native trace sampling -- one column per detector row, with the
+    wavelength, sub-pixel weight and wavelength uncertainties in ``WAVE-i`` --
+    because kinematic lensing fits line tilts in individual exposures taken at
+    different roll angles, which the coadd averages away.
+    """
+
+    out = []
+    meta = frames.get("meta") or [{} for _ in frames["fits"]]
+    for idx, hdul in enumerate(frames["fits"]):
+        for name in FRAME_EXTENSIONS:
+            if name not in hdul:
+                continue
+            h = hdul[name].copy()
+            h.header["EXTNAME"] = f"{name}-{idx}"
+            if name == "SPEC2D":
+                h.header["X0"] = hdul[0].header["x0"]
+                h.header["Y0"] = hdul[0].header["y0"]
+                h.header["SCA"] = int(frames["scas"][idx])
+                h.header["DATAPATH"] = Path(frames["paths"][idx]).name
+                m = meta[idx]
+                h.header["ROLL"] = (_card_value(m.get("roll")), "telescope roll angle [deg]")
+                h.header["PA_DISP"] = (_card_value(m.get("pa_disp")), "PA of +y (dispersion) E of N [deg]")
+                for key, val in zip(("JAC11", "JAC12", "JAC21", "JAC22"), m.get("jacobian", (np.nan,) * 4)):
+                    h.header[key] = (_card_value(val), "d(E,N)/d(x,y) at source [arcsec/px]")
+            out.append(h)
+    return out
+
+
+def _frame_arrays(hdul):
+    """Frame planes as (n_rows, aperture) arrays plus variance, covariance and wavelength."""
+
+    planes = {name: np.asarray(hdul[name].data, dtype=float).T for name in PLANES if name in hdul}
+    planes.setdefault("CONTAM2D", np.zeros_like(planes["SPEC2D"]))
+    wht = np.nan_to_num(np.asarray(hdul["WHT2D"].data, dtype=float).T, posinf=0.0, neginf=0.0)
+    dq = np.asarray(hdul["DQ2D"].data).T
+    covx = np.asarray(hdul["COVX2D"].data, dtype=float).T if "COVX2D" in hdul else np.zeros_like(wht)
+    bad = (dq % 2 == 1) | ~np.isfinite(planes["SPEC2D"]) | (wht <= 0)
+    with np.errstate(divide="ignore"):
+        var = np.where(bad, np.inf, 1.0 / np.where(wht > 0, wht, 1.0))
+    covx = np.where(bad, 0.0, np.nan_to_num(covx))
+    wave = np.asarray(hdul["WAVE"].data["wavelength"], dtype=float)
+    if wave.size and wave[0] > wave[-1]:
+        wave, var, covx = wave[::-1], var[::-1], covx[::-1]
+        planes = {k: v[::-1] for k, v in planes.items()}
+    return wave, planes, var, covx
+
+
+def _resample_frame_to_grid(hdul, wave_sample):
+    """One frame on the common wavelength grid.
+
+    Returns ``{SPEC2D, LINE2D, CONTAM2D, VAR, COVX, COVL}`` with shape
+    ``(n_bins, aperture)``.  For a grid at or finer than the native ~10.5 A/px
+    sampling, each output bin is the linear interpolation of the two bracketing
+    native samples ``(1 - t) a_i + t a_{i+1}``; variance and covariances follow
+    from those weights (``COVL`` is non-zero when neighbouring bins share a
+    native sample).  For a coarser grid, native samples are inverse-variance
+    averaged within each bin (SAPPHIRES's bin sums) and ``COVL = 0``.
+    """
+
+    wave, planes, var, covx = _frame_arrays(hdul)
+    centers = 0.5 * (wave_sample[1:] + wave_sample[:-1])
+    n_bins, height = centers.size, var.shape[1]
+    out = {k: np.full((n_bins, height), np.nan) for k in PLANES}
+    out.update({"VAR": np.full((n_bins, height), np.inf), "COVX": np.zeros((n_bins, height)), "COVL": np.zeros((n_bins, height))})
+    if wave.size < 2:
+        return out
+    native = float(np.median(np.diff(wave)))
+    if np.median(np.diff(wave_sample)) < 1.2 * native:
+        inside = (centers >= wave[0]) & (centers <= wave[-1])
+        j = np.where(inside)[0]
+        i = np.clip(np.searchsorted(wave, centers[j]) - 1, 0, wave.size - 2)
+        t = ((centers[j] - wave[i]) / (wave[i + 1] - wave[i]))[:, None]
+        for k in PLANES:
+            out[k][j] = (1 - t) * planes[k][i] + t * planes[k][i + 1]
+        out["VAR"][j] = (1 - t) ** 2 * var[i] + t ** 2 * var[i + 1]
+        out["COVX"][j] = (1 - t) ** 2 * covx[i] + t ** 2 * covx[i + 1]
+        # bins j and j+1 (both inside) share native samples when their brackets overlap
+        same = (i[1:] == i[:-1])[:, None]
+        nxt = (i[1:] == i[:-1] + 1)[:, None]
+        t0, t1 = t[:-1], t[1:]
+        cl = np.where(same, (1 - t0) * (1 - t1) * var[i[:-1]] + t0 * t1 * var[i[:-1] + 1],
+                      np.where(nxt, t0 * (1 - t1) * var[i[:-1] + 1], 0.0))
+        cl[~np.isfinite(cl)] = 0.0
+        out["COVL"][j[:-1]] = cl
+        out["COVX"][~np.isfinite(out["COVX"])] = 0.0
+        return out
+    starts = np.searchsorted(wave, wave_sample[:-1], side="right")
+    ends = np.searchsorted(wave, wave_sample[1:], side="right")
+    with np.errstate(invalid="ignore", divide="ignore"):
+        w = np.where(np.isfinite(var), 1.0 / var, 0.0)
+        den = _bin_sums(w, starts, ends)
+        for k in PLANES:
+            out[k] = _bin_sums(np.nan_to_num(planes[k]) * w, starts, ends) / den
+        out["VAR"] = np.where(den > 0, 1.0 / den, np.inf)
+        wx = np.zeros_like(w)
+        wx[:, :-1] = w[:, :-1] * w[:, 1:] * covx[:, :-1]
+        dd = np.ones_like(den)
+        dd[:, :-1] = den[:, :-1] * den[:, 1:]
+        out["COVX"] = np.nan_to_num(_bin_sums(wx, starts, ends) / dd)
+    return out
+
+
+def _bin_sums(values, starts, ends):
+    cumulative = np.zeros((values.shape[0] + 1, values.shape[1]), dtype=float)
+    np.cumsum(values, axis=0, out=cumulative[1:])
+    return cumulative[ends] - cumulative[starts]
+
+
+def _copy_source_row_to_header(header, source_row, source_id):
+    header["COMMENTS"] = "Below is information taken from the input catalog:"
+    header["ID"] = int(source_id)
+    for name, value in source_row.items():
+        try:
+            if isinstance(value, float) and not np.isfinite(value):
+                value = str(value)
+            header["HIERARCH " + name] = value
+        except Exception:  # noqa: BLE001 - header-unfriendly values are skipped
+            continue

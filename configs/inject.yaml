@@ -1,0 +1,25 @@
+# Injection test (scripts/validation/make_injection_sim.py): six dithered exposures of
+# one SCA with known continuum + line sources.  Reduce the noisy and the noiseless
+# set with the same settings, e.g.
+#   pixi run romanxyz reduce --config configs/inject.yaml \
+#       --input-root ../test_data/inject/noisy --output-root ../work_inject/noisy
+input_roots: [../../test_data/inject/noisy]
+output_root: ../../work_inject/noisy
+direct_catalog: ../../test_data/inject/direct_catalog.ecsv
+direct_catalog_truth: ../../test_data/inject/direct_catalog_truth.ecsv
+grism:
+  trace:
+    backend: optical_model
+    sigma_dy_pix: 0.0          # the scene is dispersed with the same optical model
+    self_calibrate: false
+  sensitivity:
+    backend: optical_model
+  contamination:
+    orders: ["1"]              # the injection scene is dispersed in order 1 only
+  background:
+    median_min_frames: 1000    # small dithers: a median sky would contain the sources
+  source_selection:
+    min_snr: 0.0               # keep the blank positions
+    min_coverage: 0.3
+  plots:
+    enabled: false
