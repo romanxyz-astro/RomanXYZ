@@ -38,3 +38,18 @@ romanxyz = { path = ".", editable = true }
 roman_disperser = { git = "https://github.com/roman-grs-pit/roman_disperser.git", rev = "be89b07b28a39cac711f32a5d8ea0f0b840b34f8" }
 # Readers for romancal L2 ASDF products.
 roman_datamodels = "*"
+
+# Optional post-processing environment (`pixi run -e post ...`): EAZY photometric
+# redshifts and the placeholder spectral model.  Not needed for the reduction.
+[feature.post.dependencies]
+scikit-learn = "*"
+
+[feature.post.pypi-dependencies]
+eazy = "*"
+
+[feature.post.tasks]
+# eazy-py's templates and filter curves (~220 MB; includes the Roman WFI filters).
+fetch-eazy = "python -c 'import eazy; eazy.fetch_eazy_photoz()'"
+
+[environments]
+post = ["post"]

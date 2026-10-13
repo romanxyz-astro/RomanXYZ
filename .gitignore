@@ -36,3 +36,17 @@ examples/*/output/
 *.png
 *.pdf
 *.log
+
+# restricted calibration assets and model weights never enter the repository
+# (see src/romanxyz/restricted.py and scripts/check_restricted.py)
+*roman_restricted*/
+*OpticalModel*.yaml
+*calibrated*model*
+*.joblib
+*.pkl
+*.pickle
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+*.onnx

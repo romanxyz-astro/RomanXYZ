@@ -140,3 +140,50 @@ def test_truth_path_ignores_masked_manifest_cells(tmp_path):
     col = Table.read(tmp_path / "m.ecsv", format="ascii.ecsv")["truth_file"]
     assert truth_path(col[0]) == "" and truth_path(col[1]) == str(real)
     assert truth_path("--") == "" and truth_path(None) == ""
+
+
+def test_restricted_guard(tmp_path, monkeypatch):
+    """Restricted assets force outputs under the restricted root; public configurations are untouched."""
+
+    from romanxyz.restricted import RestrictedDataError, enforce, restricted_inputs
+
+    root = tmp_path / "restricted"
+    root.mkdir(mode=0o700)
+    (root / "model.yaml").write_text("x")
+    monkeypatch.setenv("ROMANXYZ_RESTRICTED_ROOT", str(root))
+    cfg = {"output_root": str(tmp_path / "work"), "grism": {"trace": {"model_path": str(root / "model.yaml")}}}
+    assert restricted_inputs(cfg) == [f"grism.trace.model_path: {root / 'model.yaml'}"]
+    with pytest.raises(RestrictedDataError):
+        enforce(dict(cfg))
+    inside = dict(cfg, output_root=str(root / "work"))
+    assert enforce(inside) and inside["_restricted"]
+    public = {"output_root": str(tmp_path / "work"), "grism": {"trace": {"model_path": str(tmp_path / "public.yaml")}}}
+    assert not enforce(public) and not public["_restricted"]
+
+
+def test_asdf_l2_reader(tmp_path):
+    """romancal/I-Sim L2 ASDF: grism detection from meta, DN/s -> e-/s with the gain, DO_NOT_USE for bad pixels."""
+
+    datamodels = pytest.importorskip("roman_datamodels.datamodels")
+    from romanxyz.io import read_exposure
+    from romanxyz.metadata import read_rate_metadata
+
+    m = datamodels.ImageModel.create_fake_data(shape=(16, 16))
+    m.meta.instrument.optical_element = "GRISM"
+    m.meta.exposure.type = "WFI_SPECTRAL"
+    m.meta.instrument.detector = "WFI09"
+    data = np.ones((16, 16), np.float32)
+    data[3, 4] = np.nan
+    m.data = data
+    m.err = np.full((16, 16), 0.1, np.float16)
+    m.dq = np.zeros((16, 16), np.uint32)
+    path = tmp_path / "sim_wfi09_l2.asdf"
+    m.save(path)
+    e = read_exposure(path, asdf_options={"gain_e_per_dn": 2.0})
+    assert e.meta["kind"] == "grism" and e.meta["sca"] == 9
+    assert np.nanmedian(e.sci) == pytest.approx(2.0) and np.median(e.err) == pytest.approx(0.2, rel=1e-3)
+    assert e.dq[3, 4] & 1 and not e.dq[0, 0] & 1
+    row = read_rate_metadata(path)
+    assert row["kind"] == "grism" and row["optical_element"] == "GRISM"
+    with pytest.raises(ValueError):
+        read_exposure(path, asdf_options={"crds_path": str(tmp_path)})  # no gain anywhere

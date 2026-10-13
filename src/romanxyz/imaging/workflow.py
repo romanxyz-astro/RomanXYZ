@@ -48,6 +48,9 @@ def run_imaging_group(group_manifest, output_root, config: dict, step: str = "al
                       overwrite: bool = False, n_workers: int = 1) -> dict:
     if step not in VALID_STEPS:
         raise ValueError(f"step must be one of {VALID_STEPS}")
+    from ..restricted import enforce
+
+    enforce({**config, "output_root": str(output_root)})
     table = Table.read(group_manifest, format="ascii.ecsv") if not isinstance(group_manifest, Table) else group_manifest
     group_id = str(table["group_id"][0])
     output_dir = Path(output_root) / group_id / "imaging"
@@ -68,6 +71,7 @@ def run_imaging_group(group_manifest, output_root, config: dict, step: str = "al
             "overwrite": overwrite,
             "cfg": cfg,
             "wcs_from_truth": bool(config.get("simulation", {}).get("wcs_from_truth", True)),
+            "asdf": dict(config.get("asdf", {})),
         }
         for row in direct
     ]
@@ -75,6 +79,11 @@ def run_imaging_group(group_manifest, output_root, config: dict, step: str = "al
         return {"group_id": group_id, "dirs": dirs, "planned": len(tasks)}
 
     if step in ("prepare", "all"):
+        art = dict(cfg.get("artifacts", {}))
+        if art.get("enabled", False):
+            hot = recurring_hot_pixel_files(direct, dirs["prepared"], art, config, kind="direct")
+            for task in tasks:
+                task["hot_mask"] = hot.get(int(direct[direct["filepath"] == task["filepath"]]["sca"][0]))
         for out in map_workers(_prepare_worker, tasks, n_workers):
             rows.append(status_row("prepare", out["input"], out["output"], out["status"], out["notes"]))
 
@@ -96,6 +105,9 @@ def run_imaging_group(group_manifest, output_root, config: dict, step: str = "al
         merged = merge_catalogs([t["catalog"] for t in tasks], [t["pair_key"] for t in tasks],
                                 match_arcsec=float(cfg.get("merge_radius_arcsec", 0.25)))
         merged.write(catalog_path, format="ascii.ecsv", overwrite=True)
+        from .catalog import merge_thumbnails
+
+        merge_thumbnails(merged, {t["pair_key"]: t["catalog"] for t in tasks}, dirs["catalogs"] / "direct_catalog_thumbs.npz")
         if any(truth_path(v) for v in direct["truth_file"]) and len(merged):
             from ..simulation import match_catalog_to_truth
 
@@ -120,14 +132,57 @@ def _prepare_worker(task: dict) -> dict:
     if out.exists() and not task["overwrite"]:
         return {"input": task["filepath"], "output": str(out), "status": "skipped_existing", "notes": ""}
     try:
-        exposure = read_exposure(task["filepath"], wcs_from_truth=task["wcs_from_truth"])
+        exposure = read_exposure(task["filepath"], wcs_from_truth=task["wcs_from_truth"], asdf_options=task.get("asdf"))
+        notes = mask_artifacts(exposure, dict(task["cfg"].get("artifacts", {})), task.get("hot_mask"))
         model, sub = background_subtract(exposure.sci, task["cfg"].get("background", {}))
         exposure.sci = sub.astype(np.float32)
-        write_exposure(exposure, out, history=[f"Background2D subtracted (median level {np.nanmedian(model):.4f} e-/s)"])
-        return {"input": task["filepath"], "output": str(out), "status": "completed",
-                "notes": f"background median {np.nanmedian(model):.4f} e-/s"}
+        notes.append(f"Background2D subtracted (median level {np.nanmedian(model):.4f} e-/s)")
+        write_exposure(exposure, out, history=notes)
+        return {"input": task["filepath"], "output": str(out), "status": "completed", "notes": "; ".join(notes)}
     except Exception as exc:  # noqa: BLE001 - recorded in the status table
         return {"input": task["filepath"], "output": str(out), "status": "error", "notes": f"{exc}; {traceback.format_exc(limit=2)}"}
+
+
+def recurring_hot_pixel_files(table: Table, out_dir: Path, art: dict, config: dict, kind: str) -> dict:
+    """Recurring hot-pixel mask per SCA (two or more exposures), written as ``hotpixels_<kind>_SCAxx.fits``; ``{sca: path}``."""
+
+    from astropy.io import fits
+
+    from .artifacts import recurring_hot_pixels
+
+    out = {}
+    for sca in sorted(set(int(v) for v in table["sca"])):
+        rows = table[table["sca"] == sca]
+        if len(rows) < 2:
+            continue
+        imgs = [read_exposure(str(r["filepath"]), wcs_from_truth=bool(config.get("simulation", {}).get("wcs_from_truth", True)),
+                              asdf_options=dict(config.get("asdf", {}))).sci for r in rows]
+        mask = recurring_hot_pixels(imgs, sigma=float(art.get("sigma", 5.0)), max_area=int(art.get("max_area", 4)),
+                                    num_shot=art.get("num_shot"))
+        path = Path(out_dir) / f"hotpixels_{kind}_SCA{sca:02d}.fits"
+        fits.writeto(path, mask.astype(np.uint8), overwrite=True)
+        out[sca] = str(path)
+    return out
+
+
+def mask_artifacts(exposure, art: dict, hot_mask_path=None) -> list[str]:
+    """Mask spikes (and recurring hot pixels, when a mask file is given) in place; returns history notes."""
+
+    if not art.get("enabled", False):
+        return []
+    from astropy.io import fits
+
+    from .artifacts import apply_mask, spike_mask
+
+    mask = spike_mask(exposure.sci, good=(exposure.dq & 1) == 0, sigma=float(art.get("sigma", 5.0)),
+                      max_area=int(art.get("max_area", 4)), sharpness=float(art.get("sharpness", 5.0)), grow=int(art.get("grow", 1)))
+    notes = [f"artifacts: {int(mask.sum())} spike pixels masked"]
+    if hot_mask_path:
+        hot = fits.getdata(hot_mask_path).astype(bool)
+        mask |= hot
+        notes.append(f"{int(hot.sum())} recurring hot pixels masked")
+    apply_mask(exposure, mask)
+    return notes
 
 
 def _reference_catalog(cfg: dict, direct: Table):

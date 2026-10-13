@@ -44,9 +44,17 @@ with timings per step.
 
 ## `romanxyz.io`
 
-**`read_exposure(path, wcs_from_truth=True, kind=None) -> Exposure`**: reads a rate
-image (FITS `SCI/ERR/DQ` or romancal ASDF). For Wang et al. files with
+**`read_exposure(path, wcs_from_truth=True, kind=None, asdf_options=None) -> Exposure`**: reads a rate
+image (FITS `SCI/ERR/DQ` or romancal / I-Sim L2 ASDF). For Wang et al. files with
 `wcs_from_truth`, the placeholder header WCS is replaced by a fit to the MOT table.
+ASDF rates are converted from DN s⁻¹ to e⁻ s⁻¹ (`asdf_options`: `gain_e_per_dn`,
+`crds_path`), the gwcs becomes a TAN-SIP header, and pixels with non-finite data or
+`err ≤ 0` are flagged `DQ & 1`.
+
+**`asdf_labels(model, path) -> dict`**: kind, field, roll, dither, exposure time and
+sky centre of a `roman_datamodels` model (missing values `-999999` are ignored).
+**`asdf_gain(model, gain=None, crds_path=None) -> ndarray`**: the gain image, from the CRDS
+reference in `meta.ref_file.gain` (under `$CRDS_PATH/references/roman/wfi/`).
 
 **`class Exposure`**: dataclass with `sci, err, dq` (arrays), `header` (holds the
 celestial WCS), `meta` (dict), `path` and an optional `emline`. The properties `wcs`
@@ -99,7 +107,7 @@ kron_flux, kron_fluxerr, snr, mag_ab, a, b, theta, flux_radius, segment_flux, ar
 
 **`run_grism_group(group_manifest, output_root, config, step="all", run=True, overwrite=False, n_workers=1, direct_catalog=None) -> dict`**:
 runs the grism chain for one group. `step` is one of `prepare, source-lists, tracecal,
-contamination, extract2d, extract1d, line-search, plots, all`. Returns
+contamination, extract2d, extract1d, line-search, stamps, plots, all`. Returns
 `{"group_id", "dirs", "status": [status rows]}`.
 
 **`grism_dirs(output_dir) -> dict[str, Path]`**: the output directory layout.
@@ -176,14 +184,31 @@ instead (`extract2d.trace_continuum`).
 
 ## `romanxyz.grism.contamination`
 
-- **`build_contamination_model(header, sca, catalog, trace_model, sensitivity, shape=(4088, 4088), zeropoint_ab=26.435, mag_limit=27.0, extra_orders=()) -> ndarray`** (e⁻ s⁻¹): order 1 from `trace_model`/`sensitivity`; `extra_orders` is a list of `(trace_model, sensitivity)` pairs, e.g. for orders 0 and 2 built with `build_trace_model({"backend": "optical_model", "order": "0"})` and `Sensitivity({"backend": "optical_model", "order": "0"})`
+- **`build_contamination_model(header, sca, catalog, trace_model, sensitivity, shape=(4088, 4088), zeropoint_ab=26.435, mag_limit=27.0, extra_orders=(), sed_uncertainty=0.2, with_error=False) -> ndarray | (ndarray, ndarray)`** (e⁻ s⁻¹; with `with_error`, also the 1σ map √(Σ ε_i² m_i²), see `relative_error2(catalog, sed_uncertainty)`): order 1 from `trace_model`/`sensitivity`; `extra_orders` is a list of `(trace_model, sensitivity)` pairs, e.g. for orders 0 and 2 built with `build_trace_model({"backend": "optical_model", "order": "0"})` and `Sensitivity({"backend": "optical_model", "order": "0"})`
 - **`source_trace_counts(trace_model, sensitivity, sca, x0, y0, mag) -> (rows, x_centres, counts)`**
 - **`deposit(model, rows, xc, counts, sigma, half=4)`**: adds a Gaussian-profile trace in place
 - **`flat_fnu_flambda(mag_ab, wave_um)`**, **`cross_sigma(a, b, theta, floor=0.65)`**
 
+**`build_contamination(header, sca, catalog, trace_model, sensitivity, shape, zeropoint_ab, mag_limit, extra_orders=(), sed_uncertainty=0.2, thumbnails=None, morph_min_snr=20, refine=None, sci=None, err=None) -> {"model", "error", "spectra"}`**:
+the full model (§3.6 of implementation.md); `build_contamination_model` wraps it. Also
+**`source_model(trace_model, sensitivity, sca, x0, y0, mag, sigma=None, kernel=None, coeffs=None) -> (r0, c0, local)`**
+(one source on a local box), **`morphology_kernel(thumb, jac_grism) -> (K, ox, oy)`**,
+**`load_thumbnails(path)`**, **`spectrum_factor(wave_um, coeffs)`**,
+**`rectify_local(r0, c0, local, wave_table, aperture_len)`** and **`add_local(frame, r0, c0, local)`**.
+
+## `romanxyz.imaging.artifacts`
+
+**`spike_mask(img, good=None, sigma=5, max_area=4, sharpness=5, grow=1)`**,
+**`recurring_hot_pixels(images, sigma=5, max_area=4, num_shot=None)`** and **`apply_mask(exposure, mask)`**.
+
+## `romanxyz.grism.linemaps`
+
+**`line_map(stamps, pixscale=0.055, size_arcsec=4.0) -> (map, err, nexp)`** for a list of `GrismStamp`;
+**`write_line_maps(stamp_file, output_path, ...)`** and **`make_line_maps(stamps_dir, output_dir, target, cfg)`**.
+
 ## `romanxyz.grism.extract2d`
 
-**`extract_2d_sources(source_lists, catalog, output_dir, config, trace_config, sens_config, target="group", overwrite=False, n_workers=1, logs_dir=None, continuum_cfg=None, zeropoint_ab=26.435, frame_info=None) -> list[dict]`**:
+**`extract_2d_sources(source_lists, catalog, output_dir, config, trace_config, sens_config, target="group", overwrite=False, n_workers=1, logs_dir=None, continuum_cfg=None, zeropoint_ab=26.435, frame_info=None, sed_uncertainty=0.2) -> list[dict]`**:
 extracts and coadds every source that lands on at least one frame and writes one
 `spec_2d_*_comb.fits` per source, holding the individual exposures, one coadd per roll
 angle and the combined coadd. `config` is a `GrismConfig`; `frame_info` maps each
@@ -197,9 +222,9 @@ at a source, from the frame WCS (arcsec px⁻¹; E towards east).
 **`trace_jacobian(trace_model, sca, x0, y0, wave_um, step=2.0) -> ndarray (n, 2, 2)`**: d(trace x, y)/d(source x0, y0)
 at each wavelength (the `t_*` columns of `WAVE-i`).
 
-**`extract_2d_spec(img, wrange, x0, y0, dxs, dys, wave, img_wht, img_dq, img_line=None, aper=10, npix=4088, edge=4, img_contam=None, continuum=None, filter_continuum=True) -> HDUList`**:
+**`extract_2d_spec(img, wrange, x0, y0, dxs, dys, wave, img_wht, img_dq, img_line=None, aper=10, npix=4088, edge=4, img_contam=None, continuum=None, filter_continuum=True, img_contam_err=None) -> HDUList`**:
 the single-frame cutout along a precomputed trace (counts). Extensions: `PRIMARY` (`X0, Y0`),
-`SPEC2D, WHT2D, COVX2D, DQ2D, LINE2D, CONTAM2D, WAVE`. It raises `ValueError` when fewer than
+`SPEC2D, WHT2D, COVX2D, DQ2D, LINE2D, CONTAM2D, CONTAMERR2D, WAVE`. It raises `ValueError` when fewer than
 21 samples are on the detector.
 
 **`apply_sensitivity(hdul, sens_values, flux_scale=1e-17, min_relative=0.05, continuum=None)`**:
@@ -222,6 +247,84 @@ for i in range(h[0].header["N_COADD"]):
     s, w = h[f"SPEC2D-{i}"].data, h[f"WAVE-{i}"].data
     print(h[f"SPEC2D-{i}"].header["DATAPATH"], w["wavelength"][[0, -1]], w["wave_err_sys"].mean())
 ```
+
+## `romanxyz.grism.stamps`
+
+**`make_stamp_products(targets, frames, catalog, output_dir, cfg, target="group", overwrite=False, n_workers=1) -> list[dict]`**:
+writes `stamps_<target>_ID<id>.fits` for every `{ID: z}` in `targets` that has frames
+(`frames` from `extract2d.source_frame_map`, each entry with a `roll`). `cfg` is the
+`grism.stamps` section plus `trace_cfg`, `sens_cfg`, `continuum`, `zeropoint_ab`,
+`sed_uncertainty`, `astrometry_sigma_pix`. Returns one status dict per target.
+
+**`stamp_targets(targets_path=None, line_candidates=None) -> {ID: z}`**: from a table with `ID, z`, or the best clean line-search candidate per ID.
+
+**`make_stamps(source_id, z, source_row, frames, cfg) -> {"stamps": [...]}`** and
+**`write_stamp_product(path, source_id, z, source_row, stamps, config=None)`**: one target.
+
+**`line_geometry(trace_model, sca, x0, y0, lam_um, jac) -> dict | None`**: `xline, yline, T, M, dxdlam, dydlam` where the trace reaches `lam_um`.
+
+**`native_continuum(...)`**, **`resample_psf(psf, os_in, os_out=5, size_pix=21)`**,
+**`line_psf(sca, x, y, lam_um, os_out=5, size_pix=21)`** (`None` without the PSF cache),
+**`quicklook(stamps, tol_deg=0.5)`**, **`cut(arr, xc, yc, half, fill=nan)`**. `STAMP_LINES` holds the vacuum rest wavelengths (Å).
+
+## `romanxyz.stamp_reader` (standalone: numpy + astropy)
+
+**`read_stamps(path) -> StampProduct`**: `.header` (dict), `.stamps` (list of
+`GrismStamp`), `.quicklook` (list of dicts), `.lines`, `.select(line=None, roll_index=None, exposure=None)`.
+
+**`GrismStamp`**: arrays `sci, var, dq, contam, contam_err, cont, cont_var, psf`;
+`meta` (its `STAMPS` row) and `trace` (its `TRACE` rows).
+- `combined(decontaminate=True, subtract_continuum=True, contam_in_variance=True, indexing="xy") -> (data, var, mask)`:
+  `mask` is True for valid pixels, and invalid ones are set to data 0, var 1.
+  `indexing="ij"` returns `arr[x, y]`.
+- `image_pars(indexing="ij")`, `line_pixel`, `sky_to_pixel` (M), `pixel_to_sky` (J),
+  `trace_jacobian` (T), `dispersion`, `predict_pixel(xi, eta, dlam_A=0)`.
+
+```python
+from stamp_reader import read_stamps      # copy src/romanxyz/stamp_reader.py anywhere
+p = read_stamps("kl_group_001_KL_ID12.fits")
+for st in p.select(line="Halpha"):
+    data, var, mask = st.combined()          # SCI - CONTAM - CONT
+    print(st.meta["roll"], st.line_pixel, st.sky_to_pixel)
+```
+
+## `romanxyz.post`
+
+**`workflow.run_post_group(group_manifest, output_root, config, step="all", overwrite=False, n_workers=1) -> dict`**:
+`step` is one of `photz, lineid, model, all`. `COMMON_COLUMNS` lists the leading
+columns of every redshift table.
+
+**`lineid.identify_spectrum(wave_um, flam, elam, phot=None, detect_snr=4.0, spatial_fwhm_px=None) -> LineIdResult`**:
+`z, anchor, p_best, z_second, anchor_second, p_second, n_lines, gain, logpost,
+prior_terms, meas_snr, flags, modes`.
+**`lineid.PhotPrior(zgrid=None, pz=None, bands={}, weight=0.0, use_break=False)`** holds
+the photo-z and band fluxes. **`lineid.score_redshifts(...)`** scores every redshift mode
+from matched-filter arrays.
+
+**`photz.run_photz(photometry, out_dir, n_proc=1) -> dict`**, **`photz.fit_single_templates(flux, err, setup)`**,
+**`photz.template_setup(bands, n_proc=1)`**, **`photz.load_pz(path) -> {ID: (zgrid, pz)}`**; `FILTER_NUMBER` (Roman bands → eazy filter numbers).
+
+**`model.features(spec1d, spec2d_path=None) -> ndarray`**,
+**`model.load_model(model_cfg, config) -> model`** (raises `RestrictedDataError`
+for weights outside the restricted root), **`model.RandomForestModel(forest, meta).predict(x) -> dict`**, `.save(path)`.
+
+**`lines.REST_LINES`**, **`lines.ROMAN_BANDS`**, **`lines.instrumental_sigma_A(wave_A, d_wave_A=None, spatial_fwhm_px=None)`**.
+
+## `romanxyz.destripe`
+
+**`destripe(img, good=None, n_channels=32, columns=False, mask_cfg=None) -> (clean, model, note)`**:
+per-channel row-stripe removal with sources masked, then optionally column stripes
+(direct images only). Also **`channel_edges(nx, n_channels=32)`** (0, 124, 252, …, 4088
+for the Roman science array), **`stripe_mask(img, good=None, nsigma=3, npixels=10, dilate=2)`**,
+**`remove_channel_stripes(img, good, n_channels)`** and **`remove_column_stripes(img, good)`**.
+
+## `romanxyz.restricted`
+
+**`enforce(config) -> bool`** raises `RestrictedDataError` when the configuration uses
+files under the restricted root but writes outside it. It returns True when restricted
+assets are in use. Also: **`restricted_root(config=None)`**,
+**`restricted_inputs(config, root=None)`**, **`stamp_header(header, config)`**,
+**`is_under(path, root)`**, and `ENV_VAR = "ROMANXYZ_RESTRICTED_ROOT"`.
 
 ## `romanxyz.grism.extract1d`
 

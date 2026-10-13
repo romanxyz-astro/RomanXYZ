@@ -28,6 +28,26 @@ The simulation scripts also need the source catalog and the PSF caches:
 pixi run hydrate-sim --sca 9     # catalog (155 MB) + order-0/1 PSFs for SCA 9 (240 MB); omit --sca for all 18 (4.4 GB)
 ```
 
+Post-processing with EAZY photometric redshifts, and the placeholder spectral model,
+need an optional environment:
+
+```bash
+pixi install -e post            # adds eazy-py and scikit-learn
+pixi run -e post fetch-eazy     # eazy-py templates and filter curves (~220 MB, incl. the Roman WFI filters)
+```
+
+The reduction and line-template redshifts (`post.lineid`) do not need it.
+
+Real-data (romancal / I-Sim L2 ASDF) inputs are converted from DN s⁻¹ with the CRDS
+gain reference named in each file (`meta.ref_file.gain`). RomanXYZ reads it from the
+local CRDS cache and does not download it. Fetch it once with the `crds` tools, or set
+`asdf.gain_e_per_dn` in the configuration:
+
+```bash
+export CRDS_PATH=$HOME/crds_cache CRDS_SERVER_URL=https://roman-crds.stsci.edu
+crds sync --files roman_wfi_gain_0020.asdf      # the file named in your data
+```
+
 To work on roman_disperser itself, point the dependency at a local checkout in
 `pixi.toml`: `roman_disperser = { path = "../roman_disperser", editable = true }`.
 
@@ -99,7 +119,13 @@ used as the direct-image catalog. Each SCA takes about 2 minutes per roll on a C
 pixi run python scripts/validation/make_kl_sim.py ../test_data/kl --n-gal 40
 pixi run romanxyz reduce --config configs/kl.yaml
 pixi run python scripts/validation/kl_fit.py ../work_kl/noisy/group_001_KL ../test_data/kl/truth.ecsv --out ../work_kl/fit
+pixi run python scripts/validation/kl_fit_stamps.py ../work_kl/noisy/group_001_KL ../test_data/kl/truth.ecsv --out ../work_kl/fit_stamps
 ```
+
+`configs/kl.yaml` turns on the kinematic stamps (`grism.stamps`), with the truth table as
+the target list. To redo only that step:
+`pixi run romanxyz run-grism-group --config configs/kl.yaml --manifest ../work_kl/noisy/group_manifests/group_001_KL.ecsv --step stamps --overwrite`.
+`kl_fit.py` fits the per-exposure 2-D spectra and `kl_fit_stamps.py` fits the stamps.
 
 ### c) Wang et al. (2022) HLSS simulations (IRSA)
 
@@ -145,6 +171,18 @@ each group. A step whose status table says it completed is skipped unless
 `--overwrite` is given. When a configuration supplies `direct_catalog`, the imaging
 steps are replaced by that catalog.
 
+Post-processing (redshifts from line templates, with an optional photo-z prior):
+
+```bash
+pixi run romanxyz run-post-group --config configs/rdsim.yaml \
+    --manifest ../work_rdsim/group_manifests/group_001_RDSIM.ecsv --step lineid
+pixi run -e post romanxyz run-post-group --config configs/rdsim.yaml --config my_photz.yaml \
+    --manifest ../work_rdsim/group_manifests/group_001_RDSIM.ecsv       # with post.photz.enabled + photz_catalog
+```
+
+`scripts/validation/make_rdsim_photometry.py` makes a synthetic F106/F129/F158/F184
+photometry table for the roman_disperser simulation.
+
 Single steps of one group:
 
 ```bash
@@ -170,6 +208,7 @@ work_rdsim/
         ├── extract2d/     spec_2d_<group>_GRISM_ID<id>_comb.fits
         ├── extract1d/     spec_1d_<group>_GRISM_ID<id>_comb.dat
         ├── line_search/   line_candidates.ecsv
+        ├── stamps/        stamps_<group>_ID<id>.fits (kinematic stamps, when grism.stamps is enabled)
         ├── plots/         diagnostic PNGs
         └── status/        grism_status_<step>.ecsv
 ```
@@ -195,6 +234,9 @@ with fits.open("spec_2d_group_001_RDSIM_GRISM_ID7841_comb.fits") as h:
     wave0 = h["WAVE-0"].data["wavelength"]
     dwave0 = h["WAVE-0"].data["wave_err_sys"]   # wavelength-zero-point uncertainty [um]
 ```
+
+Kinematic stamps are read with the standalone `src/romanxyz/stamp_reader.py`; see
+[stamps.md](stamps.md).
 
 All fluxes are f_λ in 10⁻¹⁷ erg s⁻¹ cm⁻² Å⁻¹ and wavelengths are in µm. The full
 product description is in [implementation.md §4](implementation.md#4-data-products).

@@ -4,9 +4,11 @@ Roman traces are ~850 px long and tilted by up to a few degrees, so in a deep
 field a faint source's aperture is crossed by the spectra of neighbours offset
 along the trace.  SAPPHIRES leans on median filtering and multiple
 orientations; with a single roll that is not enough, so -- as aXe and grizli do
--- every catalogued source is dispersed with a flat f_nu spectrum at its
-direct-image magnitude and a Gaussian cross-dispersion profile set by its
-shape.  Besides order 1, the compact order-0 image (~40 rows, ~1700 px from
+-- every catalogued source is dispersed at its direct-image magnitude: with its
+own direct-image cutout as the spatial profile when one is available (grizli),
+otherwise a Gaussian set by its shape, and with a flat f_nu spectrum that is
+refined for bright sources by fitting a smooth multiplier to the frame
+(grizli's ``refine_list``).  Besides order 1, the compact order-0 image (~40 rows, ~1700 px from
 the source along -y, as bright per row as a good part of the order-1 peak)
 and the faint order 2 are added when the trace backend provides them; an
 order-0 knot crossing another spectrum otherwise looks like an emission line.
@@ -47,8 +49,8 @@ def source_trace_counts(trace_model, sensitivity, sca, x0, y0, mag):
     return np.rint(y0 + dys).astype(int), x0 + dxs, counts
 
 
-def deposit(model, rows, xc, counts, sigma, half: int = 4):
-    """Add a Gaussian-profile trace into ``model`` (in place)."""
+def deposit(model, rows, xc, counts, sigma, half: int = 4, square: bool = False):
+    """Add a Gaussian-profile trace into ``model`` (in place); ``square`` adds its squared pixel values instead."""
 
     ny, nx = model.shape
     ok = (rows >= 0) & (rows < ny)
@@ -60,35 +62,349 @@ def deposit(model, rows, xc, counts, sigma, half: int = 4):
     prof = np.exp(-0.5 * ((cols - xc[:, None]) / sigma) ** 2)
     prof /= prof.sum(axis=1, keepdims=True)
     vals = counts[:, None] * prof
+    if square:
+        vals = vals**2
     good = (cols >= 0) & (cols < nx)
     np.add.at(model, (np.broadcast_to(rows[:, None], cols.shape)[good], cols[good]), vals[good])
 
 
 def build_contamination_model(header, sca: int, catalog, trace_model, sensitivity, shape=(4088, 4088),
-                              zeropoint_ab: float = 26.435, mag_limit: float = 27.0, extra_orders=()) -> np.ndarray:
+                              zeropoint_ab: float = 26.435, mag_limit: float = 27.0, extra_orders=(),
+                              sed_uncertainty: float = 0.2, with_error: bool = False, **kwargs):
     """Flat-f_nu model of every catalogued source's traces on one grism frame (e-/s).
 
     ``trace_model``/``sensitivity`` give order 1; ``extra_orders`` is a list of
     ``(trace_model, sensitivity)`` pairs for further orders (0 and 2).  Sources
     whose trace of a given order can reach the detector are included; the
     margins come from that order's trace extent at the detector centre.
+
+    With ``with_error`` also returns the 1-sigma model uncertainty per pixel,
+    ``sqrt(sum_i (eps_i m_i)^2)`` over the contributing sources i, where
+    ``eps_i^2 = (sigma_F / F)_i^2 + sed_uncertainty^2``: the catalog flux error
+    plus the error of assuming a flat f_nu spectrum (0.2 by default; the
+    order-0 model is 0.98-1.27 x the simulation, see docs/validation.md).
+    Keyword arguments of :func:`build_contamination` (``thumbnails``, ``refine``,
+    ``sci``, ``err``) switch on the morphology model and the refinement.
     """
 
+    out = build_contamination(header, sca, catalog, trace_model, sensitivity, shape=shape, zeropoint_ab=zeropoint_ab,
+                              mag_limit=mag_limit, extra_orders=extra_orders, sed_uncertainty=sed_uncertainty, **kwargs)
+    if with_error:
+        return out["model"], out["error"]
+    return out["model"]
+
+
+# ---------------------------------------------------------------------------
+# Source models: morphology (grizli-style dispersed thumbnails) and spectra
+# ---------------------------------------------------------------------------
+
+#: Legendre basis for the refined spectra: s(lambda) = sum_k c_k P_k((lambda - LAM_MID) / LAM_HALF).
+LAM_MID, LAM_HALF = 1.45, 0.5
+
+
+def spectrum_factor(wave_um, coeffs, clip: bool = True) -> np.ndarray:
+    """Multiplier of the flat-f_nu spectrum (clipped at 0 unless ``clip`` is False, as for the fit basis); None means 1."""
+
+    if coeffs is None:
+        return np.ones(np.shape(wave_um))
+    from numpy.polynomial import legendre
+
+    s = legendre.legval((np.asarray(wave_um, float) - LAM_MID) / LAM_HALF, np.asarray(coeffs, float))
+    return np.clip(s, 0.0, None) if clip else s
+
+
+def morphology_kernel(thumb: dict, jac_grism) -> tuple:
+    """A source's direct-image cutout mapped into a grism frame: ``(K, ox, oy)``.
+
+    ``thumb`` holds the segmentation-masked direct-image cutout (``img``), its corner
+    (``bx, by``), the source position (``xc, yc``) and the direct image's local
+    Jacobian ``jac`` = (dE/dx, dE/dy, dN/dx, dN/dy).  Pixel (j, i) of ``K`` lies at
+    offset (ox + i, oy + j) from the source in the grism frame.  When both frames
+    share their orientation the cutout is used as is (exact); otherwise every
+    cutout pixel is mapped with ``Jg^-1 Jd`` and spread bilinearly.
+    """
+
+    img = np.clip(np.asarray(thumb["img"], float), 0.0, None)
+    if img.sum() <= 0:
+        return None
+    jd = np.array(thumb["jac"], float).reshape(2, 2)
+    jg = np.array(jac_grism, float).reshape(2, 2)
+    A = np.linalg.solve(jg, jd)
+    ny, nx = img.shape
+    ox0, oy0 = thumb["bx"] - thumb["xc"], thumb["by"] - thumb["yc"]
+    if np.allclose(A, np.eye(2), atol=2e-3):
+        return img / img.sum(), float(ox0), float(oy0)
+    jj, ii = np.mgrid[:ny, :nx]
+    d = A @ np.vstack([(ox0 + ii).ravel(), (oy0 + jj).ravel()])
+    fx, fy = np.floor(d[0].min()), np.floor(d[1].min())
+    gx, gy = d[0] - fx, d[1] - fy
+    ix, iy = np.floor(gx).astype(int), np.floor(gy).astype(int)
+    wx, wy = gx - ix, gy - iy
+    K = np.zeros((iy.max() + 2, ix.max() + 2))
+    v = img.ravel()
+    for dx, dy, w in ((0, 0, (1 - wx) * (1 - wy)), (1, 0, wx * (1 - wy)), (0, 1, (1 - wx) * wy), (1, 1, wx * wy)):
+        np.add.at(K, (iy + dy, ix + dx), v * w)
+    return K / K.sum(), float(fx), float(fy)
+
+
+def source_model(trace_model, sensitivity, sca, x0, y0, mag, sigma=None, kernel=None, coeffs=None, half: int = 4, clip: bool = True):
+    """One source's dispersed model on a local box: ``(r0, c0, array)`` in e-/s, or None.
+
+    Without ``kernel`` the cross-dispersion profile is a Gaussian of width ``sigma``
+    on columns ``rint(x) +- half`` (the historical model, reproduced exactly).  With
+    a :func:`morphology_kernel` the point-source trace is deposited at the kernel's
+    origin and convolved with the cutout, i.e. every cutout pixel is dispersed.
+    ``coeffs`` multiplies the flat-f_nu spectrum by :func:`spectrum_factor`.
+    """
+
+    if kernel is None:
+        out = source_trace_counts(trace_model, sensitivity, sca, x0, y0, mag)
+        if out is None:
+            return None
+        rows, xc, counts = out
+        dxs, dys, wavs = trace_model.trace(sca, x0, y0)
+        counts = counts * spectrum_factor(wavs, coeffs, clip)
+        r0 = int(rows.min())
+        c0 = int(np.rint(xc).min()) - half
+        local = np.zeros((int(rows.max()) - r0 + 1, int(np.rint(xc).max()) + half - c0 + 1))
+        deposit(local, rows - r0, xc - c0, counts, sigma=float(sigma), half=half)
+        return r0, c0, local
+    from scipy.signal import fftconvolve
+
+    K, ox, oy = kernel
+    bx, by = x0 + ox, y0 + oy
+    dxs, dys, wavs = trace_model.trace(sca, bx, by)
+    if dxs.size < 2:
+        return None
+    dlam = np.abs(np.gradient(wavs)) * 1e4
+    counts = flat_fnu_flambda(mag, wavs) * sensitivity(sca, wavs) * dlam * spectrum_factor(wavs, coeffs, clip)
+    rows = np.rint(by + dys).astype(int)
+    xs = bx + dxs
+    fl = np.floor(xs).astype(int)
+    w = xs - fl
+    r0, c0 = int(rows.min()), int(fl.min())
+    T = np.zeros((int(rows.max()) - r0 + 1, int(fl.max()) - c0 + 2))
+    np.add.at(T, (rows - r0, fl - c0), counts * (1 - w))
+    np.add.at(T, (rows - r0, fl - c0 + 1), counts * w)
+    local = fftconvolve(T, K, mode="full")
+    if clip:
+        local = np.clip(local, 0.0, None)
+    else:   # the fit basis can be negative; remove only the FFT round-off
+        local[np.abs(local) < 1e-12 * np.abs(local).max()] = 0.0
+    return r0, c0, local
+
+
+def add_local(frame, r0: int, c0: int, local, scale: float = 1.0) -> None:
+    """``frame[r0:, c0:] += scale * local`` where they overlap (in place)."""
+
+    ny, nx = frame.shape
+    ly, lx = local.shape
+    ys, xs = max(r0, 0), max(c0, 0)
+    ye, xe = min(r0 + ly, ny), min(c0 + lx, nx)
+    if ye > ys and xe > xs:
+        frame[ys:ye, xs:xe] += scale * local[ys - r0:ye - r0, xs - c0:xe - c0]
+
+
+def rectify_local(r0: int, c0: int, local, wave_table, aperture_len: int) -> np.ndarray:
+    """Sample a local model like ``extract_2d_spec`` samples the frame: (n_rows, aperture_len), counts."""
+
+    xs = np.asarray(wave_table["xs"], float)
+    ys = np.rint(np.asarray(wave_table["ys"], float)).astype(int)
+    half = (aperture_len - 1) // 2
+    base = np.floor(xs).astype(int)[:, None] - half + np.arange(aperture_len)[None, :]
+    w = (xs - np.floor(xs))[:, None]
+    rr = (ys - r0)[:, None]
+    ly, lx = local.shape
+
+    def at(cols):
+        ok = (rr >= 0) & (rr < ly) & (cols - c0 >= 0) & (cols - c0 < lx)
+        return np.where(ok, local[np.clip(rr, 0, ly - 1), np.clip(cols - c0, 0, lx - 1)], 0.0)
+
+    return (1 - w) * at(base) + w * at(base + 1)
+
+
+def load_thumbnails(path) -> dict:
+    """``{ID: thumb}`` from ``direct_catalog_thumbs.npz`` (written by the imaging catalog step)."""
+
+    from pathlib import Path
+
+    if not path or not Path(path).exists():
+        return {}
+    with np.load(path) as f:   # read every array once: indexing the lazy archive re-reads it each time
+        d = {name: f[name] for name in f.files}
+    out = {}
+    for k, sid in enumerate(d["ids"]):
+        ny, nx = (int(v) for v in d["shape"][k])
+        a = int(d["offset"][k])
+        out[int(sid)] = {"img": d["data"][a:a + ny * nx].reshape(ny, nx), "bx": float(d["box"][k, 0]), "by": float(d["box"][k, 1]),
+                         "xc": float(d["center"][k, 0]), "yc": float(d["center"][k, 1]), "jac": d["jac"][k]}
+    return out
+
+
+def build_contamination(header, sca: int, catalog, trace_model, sensitivity, shape=(4088, 4088), zeropoint_ab: float = 26.435,
+                        mag_limit: float = 27.0, extra_orders=(), sed_uncertainty: float = 0.2, thumbnails=None,
+                        morph_min_snr: float = 20.0, refine: dict | None = None, sci=None, err=None) -> dict:
+    """Contamination model of one grism frame: ``{"model", "error", "spectra"}``.
+
+    * **morphology** (``thumbnails``, grizli-style): sources with a direct-image cutout
+      and S/N >= ``morph_min_snr`` are dispersed with their own image; the others
+      keep the Gaussian profile.
+    * **refinement** (``refine`` and the frame's ``sci``/``err``, grizli's
+      ``refine_list``): sources brighter than ``refine["mag_limit"]``, brightest
+      first, get their flat-f_nu spectrum multiplied by a Legendre polynomial of
+      order ``refine["poly_order"]`` fitted to the frame (all other sources'
+      models subtracted, 3-sigma clipping against lines and residuals); their
+      SED error drops to ``refine["sed_uncertainty"]`` plus the fit error.  A fitted
+      amplitude <= 0 (no light where the flat-f_nu model predicts some) sets that
+      source's model to zero.
+
+    ``spectra`` is a table (ID, morph, refined, c0..cN, eps2) from which every
+    source's model can be rebuilt with :func:`source_model` (the own-trace
+    subtraction in extract2d and stamps does this).
+    """
+
+    from astropy.table import Table
     from astropy.wcs import WCS
 
-    model = np.zeros(shape, dtype=np.float64)
+    refine = dict(refine or {})
+    do_refine = bool(refine.get("enabled", False)) and sci is not None and err is not None
+    order = int(refine.get("poly_order", 2))
     x, y = WCS(header).world_to_pixel_values(np.asarray(catalog["RA"], float), np.asarray(catalog["DEC"], float))
     with np.errstate(invalid="ignore", divide="ignore"):
         mag = -2.5 * np.log10(np.asarray(catalog["kron_flux"], float)) + zeropoint_ab
     sigma = cross_sigma(catalog["a"], catalog["b"], catalog["theta"])
+    ids = np.asarray(catalog["ID"], int) if "ID" in catalog.colnames else np.arange(len(catalog)) + 1
+    snr = np.asarray(catalog["snr"], float) if "snr" in catalog.colnames else np.full(len(catalog), np.inf)
     bright = np.isfinite(mag) & (mag < mag_limit)
-    for tm, sens in ((trace_model, sensitivity), *extra_orders):
+    eps2 = np.asarray(relative_error2(catalog, sed_uncertainty), float)
+    coeffs = {}
+    kernels = {}
+    if thumbnails:
+        from .extract2d import sky_orientation
+
+        for i in np.where(bright & (snr >= morph_min_snr))[0]:
+            th = thumbnails.get(int(ids[i]))
+            if th is not None and 0 <= x[i] < shape[1] + 2000 and -3000 < y[i] < shape[0] + 3000:
+                jac = sky_orientation(header, float(x[i]), float(y[i]))["jacobian"]
+                if np.all(np.isfinite(jac)):
+                    k = morphology_kernel(th, jac)
+                    if k is not None:
+                        kernels[i] = k
+    orders = [(trace_model, sensitivity), *extra_orders]
+    near = []
+    for tm, sens in orders:
         c = tm.curve(sca, shape[1] / 2.0, shape[0] / 2.0)
         x_lo, x_hi = float(np.min(c.dx)) - 100, float(np.max(c.dx)) + 100  # + field variation
         y_lo, y_hi = float(np.min(c.dy)) - 100, float(np.max(c.dy)) + 100
-        near = bright & (x + x_hi > 0) & (x + x_lo < shape[1]) & (y + y_hi > 0) & (y + y_lo < shape[0])
-        for i in np.where(near)[0]:
-            out = source_trace_counts(tm, sens, sca, x[i], y[i], mag[i])
-            if out is not None:
-                deposit(model, *out, sigma=float(sigma[i]))
-    return model.astype(np.float32)
+        near.append(bright & (x + x_hi > 0) & (x + x_lo < shape[1]) & (y + y_hi > 0) & (y + y_lo < shape[0]))
+    model = np.zeros(shape)
+    var = np.zeros(shape)
+
+    def models_of(i, cf):
+        out = []
+        for k, (tm, sens) in enumerate(orders):
+            if near[k][i]:
+                m = source_model(tm, sens, sca, x[i], y[i], mag[i], sigma=sigma[i], kernel=kernels.get(i), coeffs=cf)
+                if m is not None:
+                    out.append(m)
+        return out
+
+    for i in np.where(np.any(near, axis=0))[0]:
+        for r0, c0, loc in models_of(i, None):
+            add_local(model, r0, c0, loc)
+            add_local(var, r0, c0, eps2[i] * loc ** 2)
+    refined = np.zeros(len(catalog), bool)
+    if do_refine:
+        sci = np.asarray(sci, float)
+        err = np.asarray(err, float)
+        lim = float(refine.get("mag_limit", 24.0))
+        f_ref = float(refine.get("sed_uncertainty", 0.05))
+        cand = np.where(near[0] & (mag < lim))[0]
+        for _ in range(int(refine.get("iterations", 1))):
+            for i in cand[np.argsort(mag[cand])]:
+                fit = _refine_one(i, models_of, coeffs.get(i), model, sci, err, order, trace_model, sensitivity, sca,
+                                  x[i], y[i], mag[i], sigma[i], kernels.get(i))
+                if fit is None:
+                    continue
+                cf, rel2 = fit
+                for r0, c0, loc in models_of(i, coeffs.get(i)):
+                    add_local(model, r0, c0, loc, -1.0)
+                    add_local(var, r0, c0, eps2[i] * loc ** 2, -1.0)
+                coeffs[i] = cf
+                eps2[i] = rel2 + f_ref ** 2
+                for r0, c0, loc in models_of(i, cf):
+                    add_local(model, r0, c0, loc)
+                    add_local(var, r0, c0, eps2[i] * loc ** 2)
+                refined[i] = True
+    nc = order + 1
+    cols = np.array([np.pad(np.asarray(coeffs.get(i, [1.0]), float), (0, max(0, nc - len(coeffs.get(i, [1.0])))))[:nc]
+                     for i in range(len(catalog))]) if len(catalog) else np.zeros((0, nc))
+    spectra = Table({"ID": ids, "morph": [i in kernels for i in range(len(catalog))], "refined": refined, "eps2": eps2})
+    for k in range(nc):
+        spectra[f"c{k}"] = cols[:, k]
+    spectra.meta.update({"lam_mid": LAM_MID, "lam_half": LAM_HALF, "basis": "legendre", "zeropoint_ab": zeropoint_ab})
+    return {"model": model.astype(np.float32), "error": np.sqrt(np.clip(var, 0, None)).astype(np.float32), "spectra": spectra}
+
+
+def _refine_one(i, models_of, cf_old, model, sci, err, order, tm, sens, sca, x0, y0, mag, sigma, kernel):
+    """Fit one source's spectrum multiplier to the frame; ``(coeffs, (sigma_c0/c0)^2)`` or None."""
+
+    basis = []
+    for k in range(order + 1):
+        e = np.zeros(order + 1)
+        e[k] = 1.0
+        m = source_model(tm, sens, sca, x0, y0, mag, sigma=sigma, kernel=kernel, coeffs=e, clip=False)
+        if m is None:
+            return None
+        basis.append(m)
+    r0, c0, b0 = basis[0]
+    ny, nx = model.shape
+    ys, xs = max(r0, 0), max(c0, 0)
+    ye, xe = min(r0 + b0.shape[0], ny), min(c0 + b0.shape[1], nx)
+    if ye - ys < 20 or xe <= xs:
+        return None
+    sl_f = np.s_[ys:ye, xs:xe]
+    sl_l = np.s_[ys - r0:ye - r0, xs - c0:xe - c0]
+    old = np.zeros_like(b0)
+    for rr, cc, loc in models_of(i, cf_old):
+        if rr == r0 and cc == c0 and loc.shape == b0.shape:
+            old = loc
+            break
+    target = sci[sl_f] - model[sl_f] + old[sl_l]
+    X = np.stack([b[2][sl_l] for b in basis], axis=-1)
+    use = (np.abs(b0[sl_l]) > 0.05 * np.abs(b0[sl_l]).max()) & np.isfinite(target) & np.isfinite(err[sl_f]) & (err[sl_f] > 0)
+    if use.sum() < 10 * (order + 1):
+        return None
+    w = 1.0 / err[sl_f] ** 2
+    for _ in range(3):
+        A = X[use] * w[use][:, None]
+        G = X[use].T @ A
+        try:
+            c = np.linalg.solve(G, A.T @ target[use])
+        except np.linalg.LinAlgError:
+            return None
+        res = (target - X @ c) * np.sqrt(w)
+        use &= np.abs(res) < 3.0
+    if not np.isfinite(c).all():
+        return None
+    if c[0] <= 0:   # the frame holds no light of this source's predicted spectrum: drop its model
+        return np.zeros_like(c), 0.0
+    cov = np.linalg.inv(G)
+    return c, float(cov[0, 0] / c[0] ** 2)
+
+
+def relative_error2(catalog, sed_uncertainty: float = 0.2) -> np.ndarray:
+    """Squared fractional error of each source's flat-f_nu model: catalog flux error plus SED-shape error."""
+
+    flux = np.asarray(catalog["kron_flux"], float)
+    ferr = np.asarray(catalog["kron_fluxerr"], float) if "kron_fluxerr" in catalog.colnames else np.zeros_like(flux)
+    return relative_error2_of(flux, ferr, sed_uncertainty)
+
+
+def relative_error2_of(flux, fluxerr, sed_uncertainty: float = 0.2):
+    """``(sigma_F / F)^2 + sed_uncertainty^2`` (the flux term is 0 where it is undefined)."""
+
+    flux, ferr = np.asarray(flux, float), np.asarray(fluxerr, float)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        rel = np.where((flux > 0) & np.isfinite(ferr), ferr / flux, 0.0)
+    return rel**2 + float(sed_uncertainty) ** 2

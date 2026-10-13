@@ -10,7 +10,7 @@ whole RomanXYZ chain one step at a time, exactly as ``romanxyz reduce`` would:
 
     imaging:  prepare -> astrometry -> catalog            (direct images -> source catalog)
     grism:    prepare -> source-lists -> tracecal -> contamination
-              -> extract2d -> extract1d -> line-search -> plots
+              -> extract2d -> extract1d -> line-search -> stamps -> linemaps -> plots
 
 Everything is written to examples/quickstart/output/ (git-ignored):
 
@@ -57,11 +57,14 @@ GRISM_STEPS = [
     ("source-lists", "project the catalog into each exposure; keep sources whose trace lands on the SCA",
      "grism/source_lists/*_sources.ecsv"),
     ("tracecal", "skipped here (self_calibrate: false): the simulation uses the exact trace model", None),
-    ("contamination", "model every catalogued source's trace (flat f_nu) on each exposure", "grism/prepared/*_contam.fits"),
+    ("contamination", "model every source's traces: its direct-image cutout dispersed, bright spectra refined", "grism/prepared/*_contam.fits"),
     ("extract2d", "cut 2-D spectra along each trace; flux-calibrate; coadd per roll angle and over all exposures",
      "grism/extract2d/spec_2d_*.fits"),
     ("extract1d", "boxcar (+-2 px) and optimal 1-D spectra with errors and covariances", "grism/extract1d/spec_1d_*.dat"),
     ("line-search", "find emission lines and identify the redshift", "grism/line_search/line_candidates.ecsv"),
+    ("stamps", "51x51 native-pixel stamps at each emission line, per exposure, for kinematic fits",
+     "grism/stamps/stamps_*.fits"),
+    ("linemaps", "emission-line maps on the sky from the stamps, all exposures combined", "grism/linemaps/linemap_*.fits"),
     ("plots", "diagnostic figure for each line candidate", "grism/plots/*.png"),
 ]
 
@@ -157,6 +160,20 @@ def summarize(root):
     with fits.open(f2) as h:
         print(f"\n   {Path(f2).name}: {h[0].header['N_COADD']} exposures, {h[0].header['N_ROLL']} roll angles; extensions:")
         print("   " + " ".join(x.name for x in h))
+    stp = glob.glob(str(root / f"grism/stamps/stamps_*_ID{sid}.fits"))
+    if stp:
+        sys.path.insert(0, str(REPO / "src" / "romanxyz"))
+        from stamp_reader import read_stamps
+
+        prod = read_stamps(stp[0])
+        print(f"\n   {Path(stp[0]).name}: z = {prod.header['Z']:.3f}, {len(prod.stamps)} native stamps ({', '.join(prod.lines)}):")
+        for st in prod.stamps:
+            data, var, mask = st.combined()             # SCI - CONTAM - CONT and its variance
+            yy, xx = np.mgrid[:data.shape[0], :data.shape[1]]
+            ap = mask & (np.hypot(xx - st.line_pixel[0], yy - st.line_pixel[1]) <= 4)
+            snr = np.sum(data[ap]) / np.sqrt(np.sum(var[ap]))
+            print(f"     exposure {st.meta['exposure']} roll {st.meta['roll']:5.1f}  {st.meta['line']:<10s} at detector "
+                  f"({st.meta['xline']:.1f}, {st.meta['yline']:.1f}); line S/N (r < 4 px) {snr:5.1f}")
     make_figure(root, sid, by_id[sid], f2, f1, res)
 
 

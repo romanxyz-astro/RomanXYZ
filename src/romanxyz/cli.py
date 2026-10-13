@@ -36,12 +36,16 @@ def main(argv=None):
     p.add_argument("--groups", nargs="*")
     p.add_argument("--scas", nargs="*", type=int, help="restrict to these SCAs (testing)")
     for name, steps in (("run-imaging-group", ["prepare", "astrometry", "catalog", "all"]),
-                        ("run-grism-group", ["prepare", "source-lists", "tracecal", "contamination", "extract2d", "extract1d", "line-search", "plots", "all"])):
+                        ("run-grism-group", ["prepare", "source-lists", "tracecal", "contamination", "extract2d", "extract1d", "line-search", "stamps", "linemaps", "plots", "all"])):
         p = sub.add_parser(name)
         _common(p)
         p.add_argument("--manifest", required=True)
         p.add_argument("--step", default="all", choices=steps)
         p.add_argument("--dry-run", action="store_true")
+    p = sub.add_parser("run-post-group", help="post-processing: photo-z, line-template redshifts, learned model")
+    _common(p)
+    p.add_argument("--manifest", required=True)
+    p.add_argument("--step", default="all", choices=["photz", "lineid", "model", "all"])
     args = parser.parse_args(argv)
     config = _config(args)
 
@@ -61,6 +65,12 @@ def main(argv=None):
                                 overwrite=args.overwrite, n_workers=args.n_workers or 1)
         for row in out.get("status", []):
             print(row["step"], row["status"], row["notes"][:120])
+    elif args.command == "run-post-group":
+        from .post.workflow import run_post_group
+
+        out = run_post_group(args.manifest, config["output_root"], config, step=args.step, overwrite=args.overwrite,
+                             n_workers=args.n_workers or 1)
+        print(json.dumps({k: str(v) for k, v in out.items() if k != "dirs"}, indent=2))
     elif args.command == "run-grism-group":
         from .grism.workflow import run_grism_group
 

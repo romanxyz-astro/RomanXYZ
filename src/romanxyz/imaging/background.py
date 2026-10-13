@@ -2,7 +2,9 @@
 
 Two-pass Background2D: a first mesh, a 3-sigma source mask dilated by a
 circular footprint, then a second mesh with the mask.  Falls back to a
-sigma-clipped constant when the mesh cannot be built.
+sigma-clipped constant when the mesh cannot be built.  Optionally removes
+correlated read noise (``one_over_f_channels``, ``one_over_f_columns``; see
+:mod:`romanxyz.destripe`) and folds it into the background model.
 """
 
 from __future__ import annotations
@@ -52,6 +54,13 @@ def background_subtract(image: np.ndarray, config: dict | None = None) -> tuple[
     except Exception:
         return _constant_background(image, sigma_clip, mask=mask)
     model = np.asarray(bkg.background, dtype=float)
+    n_channels = int(config.get("one_over_f_channels", 0) or 0)
+    if n_channels > 0 or config.get("one_over_f_columns", False):
+        from ..destripe import destripe
+
+        _, stripes, _ = destripe(image - model, good=~coverage, n_channels=max(n_channels, 1),
+                                 columns=bool(config.get("one_over_f_columns", False)))
+        model = model + stripes
     return model, image - model
 
 

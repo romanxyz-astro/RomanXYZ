@@ -29,7 +29,8 @@ import numpy as np
 from .. import __version__
 
 COLUMNS = ["wavelength_um", "flux", "fluxerr", "line_flux", "contam", "flux_cov",
-           "flux_opt", "fluxerr_opt", "line_flux_opt", "contam_opt", "flux_cov_opt"]
+           "flux_opt", "fluxerr_opt", "line_flux_opt", "contam_opt", "flux_cov_opt",
+           "contam_err", "contam_err_opt"]
 
 
 def cross_dispersion_center(spec2d, wht2d, nominal: float, max_shift: float = 3.0, min_snr: float = 5.0) -> tuple[float, float]:
@@ -159,6 +160,7 @@ def extract_1d_spectrum(spec2d_path, output_path=None, aperture: int = 2, recent
         spec2d = np.asarray(hdul["SPEC2D"].data, dtype=float)
         line2d = np.asarray(hdul["LINE2D"].data, dtype=float)
         contam2d = np.asarray(hdul["CONTAM2D"].data, dtype=float) if "CONTAM2D" in hdul else np.zeros_like(line2d)
+        contamerr2d = np.asarray(hdul["CONTAMERR2D"].data, dtype=float) if "CONTAMERR2D" in hdul else np.zeros_like(line2d)
         wht2d = np.nan_to_num(np.asarray(hdul["WHT2D"].data, dtype=float))
         covx = np.nan_to_num(np.asarray(hdul["COVX2D"].data, dtype=float)) if "COVX2D" in hdul else np.zeros_like(spec2d)
         covl = np.nan_to_num(np.asarray(hdul["COVL2D"].data, dtype=float)) if "COVL2D" in hdul else np.zeros_like(spec2d)
@@ -170,7 +172,7 @@ def extract_1d_spectrum(spec2d_path, output_path=None, aperture: int = 2, recent
         return None
     with np.errstate(divide="ignore"):
         var = np.where(wht2d > 0, 1.0 / np.where(wht2d > 0, wht2d, 1.0), np.inf)
-    planes = {"flux": spec2d, "line_flux": line2d, "contam": contam2d}
+    planes = {"flux": spec2d, "line_flux": line2d, "contam": contam2d, "contam_err": contamerr2d}  # contam_err: correlated, summed linearly
 
     nominal = (spec2d.shape[0] - 1) / 2.0
     center, prof_snr = cross_dispersion_center(spec2d, wht2d, nominal, recenter_max) if recenter else (nominal, 0.0)
@@ -181,7 +183,8 @@ def extract_1d_spectrum(spec2d_path, output_path=None, aperture: int = 2, recent
     complete = np.sum((box > 0) & np.isfinite(var) & (wht2d > 0), axis=0) == (2 * aperture + 1)
     columns = {"wavelength_um": wave, "flux": res["flux"], "fluxerr": np.sqrt(bvar), "line_flux": res["line_flux"],
                "contam": res["contam"], "flux_cov": bcov}
-    for name in ("flux", "fluxerr", "line_flux", "contam", "flux_cov"):
+    columns["contam_err"] = res["contam_err"]
+    for name in ("flux", "fluxerr", "line_flux", "contam", "flux_cov", "contam_err"):
         columns[name] = np.where(complete & has_data, columns[name], np.nan)
 
     if optimal:
@@ -195,9 +198,10 @@ def extract_1d_spectrum(spec2d_path, output_path=None, aperture: int = 2, recent
         ok = (den > 0) & has_data
         columns.update({"flux_opt": np.where(ok, ores["flux"], np.nan), "fluxerr_opt": np.where(ok, np.sqrt(ovar), np.nan),
                         "line_flux_opt": np.where(ok, ores["line_flux"], np.nan), "contam_opt": np.where(ok, ores["contam"], np.nan),
+                        "contam_err_opt": np.where(ok, ores["contam_err"], np.nan),
                         "flux_cov_opt": np.where(ok, ocov, np.nan)})
     else:
-        columns.update({name: np.full(wave.size, np.nan) for name in COLUMNS[6:]})
+        columns.update({name: np.full(wave.size, np.nan) for name in COLUMNS[6:] if name not in columns})
 
     table = Table([columns[name] for name in COLUMNS], names=COLUMNS)
     table["wavelength_um"].info.format = ".5f"
@@ -212,6 +216,7 @@ def extract_1d_spectrum(spec2d_path, output_path=None, aperture: int = 2, recent
         f"Boxcar: rows {max(yc - aperture, 0)}-{yc + aperture} (nominal centre {nominal:.0f}; profile S/N {prof_snr:.1f})",
         "Optimal: Horne (1986) weights from the contamination-subtracted profile over the full aperture",
         "flux: total (contamination NOT removed); line_flux: continuum-filtered; contam: neighbour model in the same weights",
+        "contam_err: 1-sigma systematic uncertainty of contam (decontaminated flux - contam has error fluxerr (+) contam_err)",
         "flux_cov: covariance with the next wavelength bin",
         f"Produced with RomanXYZ {__version__}: Roman eXtraction by YZ, {time.strftime('%Y-%m-%d')}",
         "-" * 70,

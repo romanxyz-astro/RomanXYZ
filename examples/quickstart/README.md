@@ -19,11 +19,13 @@ pixi run python examples/quickstart/run_quickstart.py
    - **imaging:** `prepare` (sky) → `astrometry` (against the simulated star list) →
      `catalog` (SEP detection, merged over both rolls);
    - **grism:** `prepare` → `source-lists` → `tracecal` (skipped here) →
-     `contamination` → `extract2d` → `extract1d` → `line-search` → `plots`.
+     `contamination` → `extract2d` → `extract1d` → `line-search` → `stamps` →
+     `linemaps` → `plots`. `stamps` writes 51 × 51 native-pixel stamps at the emission lines of
+     every clean line candidate, per exposure, for kinematic fits.
 3. **Summarises:**
    - matches the catalog to the input sources and prints measured against true
      redshifts;
-   - lists the extensions of one 2-D product;
+   - lists the extensions of one 2-D product and its kinematic line stamps;
    - writes `output/quickstart_summary.png`, which shows the direct and dispersed
      image of one source at both rolls, its 2-D spectrum at each product level
      (exposure, roll coadd, combined coadd), its 1-D spectrum, and the redshift

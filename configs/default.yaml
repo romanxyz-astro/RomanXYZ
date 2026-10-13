@@ -3,11 +3,17 @@
 
 input_roots: []
 output_root: work
-file_patterns: ["*_slitless_final.fits", "*_direct_final.fits", "*_cal.asdf", "*_grism_rate.fits"]
+file_patterns: ["*_slitless_final.fits", "*_direct_final.fits", "*_cal.asdf", "*_l2.asdf", "*_grism_rate.fits"]
 n_workers: null          # null = half the cores
 
 grouping:
   radius_arcmin: 30.0    # only used when files carry no field label
+
+asdf:
+  # romancal / I-Sim L2 inputs are in DN/s; the gain comes from the CRDS reference
+  # named in each file (looked up in $CRDS_PATH) unless set here (e-/DN).
+  gain_e_per_dn: null
+  crds_path: null           # null = $CRDS_PATH
 
 simulation:
   # The Wang et al. 2022 sims have a placeholder header WCS; fit one from the
@@ -18,6 +24,15 @@ imaging:
   background:
     box_size: [128, 128]
     filter_size: [5, 5]
+    one_over_f_channels: 0      # 1/f: per-channel row stripes (32 for real H4RG data; 0 for simulations without it)
+    one_over_f_columns: false   # 1/f: also remove column stripes (direct images only)
+  artifacts:                    # hot pixels / cosmic-ray spikes (imaging/artifacts.py); on for real data
+    enabled: false
+    sigma: 5.0                  # island threshold
+    max_area: 4                 # compact islands only (px)
+    sharpness: 5.0              # peak / (median of 8 neighbours + 1 sigma); stars ~2-4, spikes >> 5
+    grow: 1                     # dilate the mask (px)
+    num_shot: null              # recurring hot pixels: in >= min(3, N) exposures of one SCA (N >= 2)
   astrometry:
     enabled: true
     # Path to an ECSV/FITS with ra/dec (Gaia for real data), or "truth" for sims.
@@ -55,11 +70,26 @@ grism:
     box_size: [128, 128]
     filter_size: [5, 5]
     exclude_percentile: 80.0
-    one_over_f_channels: 0      # 32 for real H4RG data with correlated read noise
+    one_over_f_channels: 0      # 1/f: per-channel row stripes (32 for real H4RG data); never columns in grism frames
+  artifacts:                    # as imaging.artifacts; off by default (check compact line knots first)
+    enabled: false
+    sigma: 5.0
+    max_area: 4
+    sharpness: 8.0
+    grow: 1
   contamination:
     enabled: true
     orders: ["1", "0", "2"]    # order 0 is a compact knot that mimics emission lines; aXe backend: order 1 only
     mag_limit: 27.0
+    sed_uncertainty: 0.2        # fractional error of the flat-f_nu assumption, added to each source's flux error
+    morphology: true            # disperse each source's direct-image cutout (grizli-style); Gaussian otherwise
+    morphology_min_snr: 20.0    # direct-image S/N needed to use the cutout
+    refine:                     # fit the bright sources' spectra to the frame (grizli refine_list); use with morphology
+      enabled: true
+      mag_limit: 24.0
+      poly_order: 2             # Legendre order of the multiplier of the flat-f_nu spectrum
+      iterations: 1
+      sed_uncertainty: 0.05     # residual SED error of a refined source
   continuum:
     l_box: 25
     l_mask: 5
@@ -89,6 +119,23 @@ grism:
     min_sources: 3
     search_pix: 250
   line_search: true
+  stamps:                    # kinematic stamps at the emission lines (step stamps; docs/stamps.md)
+    enabled: false              # also run within --step all
+    targets: null               # table with ID, z; null = best clean line-search candidate per ID
+    lines: ["Halpha", "[OIII]5008", "Hbeta", "[OII]3728", "[SIII]9533"]   # stamps for those that fall on the trace
+    size_pix: 51                # odd; native detector pixels
+    continuum_mask_rows: 20     # rows masked around the line when filtering the continuum (extended sources)
+    min_valid_frac: 0.5
+    psf: true                   # needs the PSF cache (pixi run hydrate-sim); skipped if absent
+    psf_oversample: 5           # odd
+    psf_size_pix: 21            # odd; native pixels
+    quicklook: true             # per-roll line-centred coadds (QL_*)
+  linemaps:                     # emission-line maps on the sky from the stamps (step linemaps; needs stamps)
+    enabled: false
+    pixscale: 0.055             # arcsec per map pixel
+    size_arcsec: 4.0
+    aperture_arcsec: 1.0        # radius of the LFLUX aperture (header)
+    lines: null                 # null = every line with stamps
   plots:
     enabled: true
     max: 60
@@ -96,3 +143,21 @@ grism:
     estimator: optimal          # 1-D spectrum searched: optimal | boxcar
     max_contam_frac: 0.3        # candidates above are flagged clean=False
     max_fwhm_A: 100.0
+
+post:                           # romanxyz run-post-group (and reduce, when enabled)
+  enabled: false
+  lineid:
+    enabled: true
+    estimator: optimal          # 1-D spectrum used: optimal | boxcar (continuum-filtered line columns)
+    detect_snr: 4.0
+    photz_weight: 0.5           # w of the photo-z term; 0 = lines only
+    lyman_break: true           # one-sided Lyman-break term from the photometry table
+  photz:
+    enabled: false              # EAZY; needs `pixi run -e post` and `pixi run -e post fetch-eazy`
+    photz_catalog: null         # table with ID, f_<band>, e_<band> (uJy) in Roman bands F062-F213
+    photz_pz: null              # or an external p(z): npz with ids, zgrid, pz
+  model:
+    enabled: false              # learned spectral model; weights are restricted (never shipped or downloaded)
+    kind: rf_placeholder
+    weights: null               # must lie under restricted_root
+

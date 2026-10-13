@@ -19,3 +19,7 @@ grism:
     min_snr: 0.0
   plots:
     enabled: false
+  stamps:
+    enabled: true
+    targets: ../../test_data/kl/truth.ecsv   # ID, z of the simulated disks
+    lines: ["Halpha"]          # the scene has Halpha only

@@ -20,6 +20,10 @@ grism:
     median_min_frames: 1000     # two exposures: no median sky, Background2D only
   source_selection:
     min_snr: 5.0
+  stamps:
+    enabled: true               # stamps at the lines of every clean line-search candidate
+  linemaps:
+    enabled: true               # emission-line maps on the sky from those stamps
   plots:
     enabled: true
     max: 12

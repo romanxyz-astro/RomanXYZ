@@ -13,7 +13,7 @@ from .io import parse_filename, truth_catalog_path
 MANIFEST_COLUMNS = ["filepath", "filename", "kind", "sca", "field", "roll", "dither", "optical_element", "flavour",
                     "exptime", "truth_file", "pair_key", "ra_center", "dec_center"]
 
-DEFAULT_PATTERNS = ("*_slitless_final.fits", "*_direct_final.fits", "*_cal.asdf", "*_grism_rate.fits")
+DEFAULT_PATTERNS = ("*_slitless_final.fits", "*_direct_final.fits", "*_cal.asdf", "*_l2.asdf", "*_grism_rate.fits")
 
 
 def find_rate_files(roots: str | Path | Iterable, patterns: Iterable[str] = DEFAULT_PATTERNS) -> list[Path]:
@@ -87,24 +87,10 @@ def _truth_center(path: Path) -> tuple[float, float]:
 def _asdf_metadata(path: Path) -> dict:
     import roman_datamodels as rdm
 
-    out = {}
+    from .io import asdf_labels
+
     with rdm.open(path) as model:
-        inst = model.meta.instrument
-        out["sca"] = int(str(inst.detector).upper().replace("WFI", ""))
-        element = str(inst.optical_element).upper()
-        # Placeholder metadata in some simulations: trust a 'grism' file name over F158.
-        if out.get("kind") != "grism" and "grism" not in path.name.lower():
-            out["optical_element"] = element
-            out["kind"] = "grism" if element == "GRISM" else ("prism" if element == "PRISM" else "direct")
-        out["exptime"] = float(getattr(model.meta.exposure, "exposure_time", np.nan))
-        out["field"] = str(getattr(model.meta.observation, "visit_id", "") or "romancal")
-        out["roll"] = float(getattr(model.meta.wcsinfo, "roll_ref", np.nan))
-        out["ra_center"] = float(getattr(model.meta.wcsinfo, "ra_ref", np.nan))
-        out["dec_center"] = float(getattr(model.meta.wcsinfo, "dec_ref", np.nan))
-        out["flavour"] = "romancal"
-    if "grism" in path.name.lower():
-        out["kind"], out["optical_element"] = "grism", "GRISM"
-    return out
+        return asdf_labels(model, path)
 
 
 def scan_rate_files(roots, patterns: Iterable[str] = DEFAULT_PATTERNS) -> Table:

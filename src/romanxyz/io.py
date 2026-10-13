@@ -9,8 +9,12 @@ flavours are understood:
   truth catalog sits next to the image a TAN-SIP WCS is fitted from its
   pixel/sky pairs (``wcs_from_truth``) -- the simulation release notes direct
   users to the catalog for positions.
-* romancal / romanisim L2 ASDF (``roman_datamodels``): ``data``, ``err``,
-  ``dq`` plus a gwcs, converted to an approximate FITS-SIP header.
+* romancal / romanisim (I-Sim) L2 ASDF (``roman_datamodels`` ``ImageModel``):
+  ``data``/``err``/``dq`` in DN/s (MJy/sr once romancal's flux step has run),
+  converted to e-/s with the per-pixel gain reference named in
+  ``meta.ref_file.gain`` (looked up in ``$CRDS_PATH``) or a configured gain;
+  the gwcs becomes an approximate FITS-SIP header.  Labels (grism vs direct,
+  SCA, field, roll, exposure) come from ``meta`` (see :func:`asdf_labels`).
 
 Intermediate products are written back as FITS with the same layout plus an
 optional ``EMLINE`` extension (continuum-filtered map), mirroring SAPPHIRES's
@@ -135,13 +139,18 @@ def fit_wcs_from_truth(truth: Table, shape=(4088, 4088), sip_degree: int = 3) ->
 # ---------------------------------------------------------------------------
 
 
-def read_exposure(path: str | Path, wcs_from_truth: bool = True, kind: str | None = None) -> Exposure:
-    """Read a rate image (FITS or ASDF) into an :class:`Exposure`."""
+def read_exposure(path: str | Path, wcs_from_truth: bool = True, kind: str | None = None, asdf_options: dict | None = None) -> Exposure:
+    """Read a rate image (FITS or ASDF) into an :class:`Exposure` (SCI/ERR in e-/s).
+
+    ``asdf_options``: ``gain_e_per_dn`` (overrides the CRDS gain reference) and
+    ``crds_path`` (defaults to ``$CRDS_PATH``).
+    """
 
     path = Path(path)
     meta = parse_filename(path)
     if path.suffix == ".asdf":
-        exposure = _read_asdf(path, meta)
+        opts = asdf_options or {}
+        exposure = _read_asdf(path, meta, gain=opts.get("gain_e_per_dn"), crds_path=opts.get("crds_path"))
     else:
         exposure = _read_fits(path, meta, wcs_from_truth=wcs_from_truth)
     if kind:
@@ -185,28 +194,93 @@ _META_KEYS = {
 }
 
 
-def _read_asdf(path: Path, meta: dict) -> Exposure:
+_MISSING = {"", "?", "-999999", "None", "none", "N/A"}
+
+
+def _valid(value) -> bool:
+    return value is not None and str(value).strip() not in _MISSING
+
+
+def asdf_labels(model, path: Path) -> dict:
+    """Manifest labels of a roman_datamodels L2 image.
+
+    ``kind`` follows ``exposure.type`` (``WFI_SPECTRAL`` -> grism/prism by
+    ``optical_element``) and the optical element.  ``field`` is the APT
+    program/plan/pass/segment/observation/visit when set, else empty (the
+    grouping then falls back to sky position).  ``roll`` is the V3 position
+    angle ``wcsinfo.roll_ref``; ``dither`` is the exposure number.
+    """
+
+    meta = model.meta
+    element = str(meta.instrument.optical_element).upper()
+    etype = str(getattr(meta.exposure, "type", "")).upper()
+    if element in ("GRISM", "PRISM"):
+        kind = element.lower()
+    elif etype == "WFI_SPECTRAL":
+        kind = "prism" if "prism" in path.name.lower() else "grism"
+    else:
+        kind = "grism" if "grism" in path.name.lower() else "direct"  # some simulations carry placeholder metadata
+    obs = meta.observation
+    parts = [getattr(obs, k, None) for k in ("program", "execution_plan", "pass", "segment", "observation", "visit")]
+    field = "_".join(str(v) for v in parts) if all(_valid(v) for v in parts) else ""
+    exposure = getattr(obs, "exposure", None)
+    roll = getattr(meta.wcsinfo, "roll_ref", None)
+    return {"kind": kind, "optical_element": element if kind == "direct" else kind.upper(),
+            "sca": int(str(meta.instrument.detector).upper().replace("WFI", "")),
+            "field": field, "roll": float(roll) if _valid(roll) else np.nan,
+            "dither": f"e{exposure}" if _valid(exposure) else re.sub(r"[^0-9T]", "", str(getattr(meta.exposure, "start_time", ""))),
+            "exptime": float(getattr(meta.exposure, "exposure_time", np.nan)),
+            "ra_center": float(getattr(meta.wcsinfo, "ra_ref", np.nan)), "dec_center": float(getattr(meta.wcsinfo, "dec_ref", np.nan)),
+            "flavour": "romancal"}
+
+
+def asdf_gain(model, gain=None, crds_path=None) -> np.ndarray | float:
+    """Gain in e-/DN: ``gain`` if given, else the reference file named in ``meta.ref_file.gain`` under ``$CRDS_PATH``."""
+
+    import os
+
+    if gain is not None:
+        return float(gain)
+    ref = str(getattr(getattr(model.meta, "ref_file", None), "gain", "") or "")
+    root = crds_path or os.environ.get("CRDS_PATH")
+    if ref.startswith("crds://") and root:
+        path = Path(root) / "references" / "roman" / "wfi" / ref[len("crds://"):]
+        if path.exists():
+            import asdf
+
+            with asdf.open(path, lazy_load=False, memmap=False) as af:
+                data = np.asarray(af.tree["roman"]["data"], dtype=np.float32)
+            ny, nx = model.data.shape
+            if data.shape != (ny, nx):  # reference files include the 4-pixel reference border
+                b = (data.shape[0] - ny) // 2
+                data = data[b:b + ny, b:b + nx]
+            return data
+    raise ValueError(f"no gain for {getattr(model.meta, 'filename', 'ASDF file')}: set asdf.gain_e_per_dn, or CRDS_PATH "
+                     f"with the reference {ref or '(none named)'}")
+
+
+def _read_asdf(path: Path, meta: dict, gain=None, crds_path=None) -> Exposure:
     import roman_datamodels as rdm
 
     with rdm.open(path) as model:
-        sci = np.asarray(model.data, dtype=np.float32)
-        err = np.asarray(model.err, dtype=np.float32)
+        meta.update({k: v for k, v in asdf_labels(model, path).items() if k not in meta or not meta[k]})
+        scale = np.asarray(asdf_gain(model, gain, crds_path), dtype=np.float32)  # e- per DN
+        cal = getattr(model.meta, "cal_step", None)
+        flux_done = str(getattr(cal, "flux", "")).upper() == "COMPLETE" if cal is not None else False
+        if flux_done:  # MJy/sr -> DN/s
+            scale = scale / np.float32(model.meta.photometry.conversion_megajanskys)
+        sci = np.asarray(model.data, dtype=np.float32) * scale
+        err = np.asarray(model.err, dtype=np.float32) * scale
         dq = np.asarray(model.dq, dtype=np.uint32)
-        inst = model.meta.instrument
-        meta.setdefault("sca", int(str(inst.detector).upper().replace("WFI", "")))
-        element = str(inst.optical_element).upper()
-        meta.setdefault("optical_element", element)
-        meta.setdefault("kind", "grism" if element == "GRISM" else ("prism" if element == "PRISM" else "direct"))
-        meta.setdefault("exptime", float(getattr(model.meta.exposure, "exposure_time", np.nan)))
-        meta.setdefault("field", str(getattr(model.meta.observation, "visit_id", "")) or "romancal")
-        meta.setdefault("roll", float(getattr(model.meta.pointing, "pa_aperture", getattr(model.meta.wcsinfo, "roll_ref", 0.0))))
-        meta.setdefault("dither", "")
+        meta["gain_median"] = float(np.median(scale))
         header = fits.Header()
         gwcs_obj = model.meta.wcs
         if gwcs_obj is not None:
             ny, nx = sci.shape
             sip_header = gwcs_obj.to_fits_sip(bounding_box=((0, nx - 1), (0, ny - 1)), max_pix_error=0.05, degree=None)
             header.update(sip_header)
+    bad = ~np.isfinite(sci) | ~np.isfinite(err) | (err <= 0)
+    dq = dq | np.where(bad, np.uint32(1), np.uint32(0))  # DO_NOT_USE
     sci = np.where(np.isfinite(sci), sci, np.nan).astype(np.float32)
     return Exposure(sci=sci, err=err, dq=dq, header=header, meta=meta, path=path)
 

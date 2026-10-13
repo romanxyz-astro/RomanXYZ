@@ -257,3 +257,29 @@ def test_sky_orientation_of_rotated_wcs():
         o = extract2d.sky_orientation(w.to_header(), 2000.0, 2100.0)
         assert o["pa_disp"] == pytest.approx(roll % 360.0, abs=1e-3)
         assert np.allclose(o["jacobian"], np.ravel(w.wcs.cd * 3600), atol=2e-5)
+
+
+def test_contamination_error_map():
+    """The model error adds the sources' terms in quadrature: sqrt(sum (eps_i m_i)^2), eps^2 = (dF/F)^2 + sed^2."""
+
+    from astropy.table import Table
+    from astropy.wcs import WCS
+
+    from romanxyz.grism import contamination
+
+    w = WCS(naxis=2)
+    w.wcs.ctype = ["RA---TAN", "DEC--TAN"]
+    w.wcs.crpix, w.wcs.crval, w.wcs.cdelt = [200.5, 200.5], [10.0, 0.0], [-0.11 / 3600, 0.11 / 3600]
+    ra, dec = w.pixel_to_world_values([200.0, 201.0], [220.0, 240.0])  # two neighbours whose traces overlap
+    cat = Table({"RA": ra, "DEC": dec, "kron_flux": [50.0, 20.0], "kron_fluxerr": [5.0, 4.0],
+                 "a": [0.6, 0.6], "b": [0.6, 0.6], "theta": [0.0, 0.0]})
+    tm = TiltedTrace(wave_range=(1.36, 1.64))
+    sens = lambda sca, wl: np.full(np.shape(wl), SENS)  # noqa: E731
+    kw = dict(shape=(NPIX, NPIX), sed_uncertainty=0.2)
+    total, err = contamination.build_contamination_model(w.to_header(), 1, cat, tm, sens, with_error=True, **kw)
+    m1 = contamination.build_contamination_model(w.to_header(), 1, cat[:1], tm, sens, **kw)
+    m2 = contamination.build_contamination_model(w.to_header(), 1, cat[1:], tm, sens, **kw)
+    assert np.allclose(total, m1 + m2, rtol=1e-5, atol=1e-6)
+    expected = np.sqrt((0.1**2 + 0.2**2) * m1.astype(float) ** 2 + (0.2**2 + 0.2**2) * m2.astype(float) ** 2)
+    assert np.allclose(err, expected, rtol=1e-4, atol=1e-6)
+    assert np.sum((m1 > 0) & (m2 > 0)) > 50  # the test does exercise overlapping pixels

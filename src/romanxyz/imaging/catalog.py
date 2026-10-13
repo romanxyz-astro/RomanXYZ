@@ -39,6 +39,8 @@ DEFAULT_DETECTION = {
     "min_area": 0,
     "edge_margin": 0,
     "save_segmap": False,
+    # Segmentation-masked cutouts of every source (for the morphology contamination model).
+    "save_thumbnails": True,
     "pixstack": 10_000_000,
     "sub_object_limit": 4096,
     # AB zero point for e-/s (F158 in the Wang et al. sims, measured against MOT magnitudes).
@@ -74,6 +76,8 @@ def build_direct_catalog(sci: np.ndarray, header, output_path: str | Path, confi
             catalog["mag_ab"] = -2.5 * np.log10(np.asarray(catalog["kron_flux"], float)) + float(zp)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     catalog.write(output_path, format="ascii.ecsv", overwrite=True)
+    if cfg.get("save_thumbnails") and detection.get("segmap") is not None and len(catalog):
+        write_thumbnails(thumbnail_path(output_path), detection, catalog, header)
     if cfg.get("save_segmap") and detection.get("segmap") is not None:
         _write_segmap(output_path, detection["segmap"], header, fits)
     return output_path
@@ -167,6 +171,8 @@ def _detect_with_sep(sci: np.ndarray, cfg: dict) -> dict:
         "peak": np.asarray(objects["peak"], dtype=float),
         "flag": np.asarray(objects["flag"], dtype=int),
         "segmap": np.asarray(segmap, dtype=np.int32),
+        "data_sub": data_sub,
+        "label": np.arange(1, len(x) + 1),
         "shape": sci.shape,
         "cfg": cfg,
     }
@@ -290,6 +296,8 @@ def _detect_with_photutils(sci: np.ndarray, cfg: dict) -> dict:
         "peak": np.asarray(cat.max_value, dtype=float),
         "flag": np.zeros(len(cat), dtype=int),
         "segmap": np.asarray(segment.data, dtype=np.int32),
+        "data_sub": data_sub,
+        "label": np.asarray(cat.label, dtype=int),
         "shape": sci.shape,
         "cfg": cfg,
     }
@@ -341,6 +349,8 @@ def _build_table(detection: dict, header, wcs) -> Table:
     for name in SHAPE_COLUMNS:
         if name in detection:
             catalog[name] = np.asarray(detection[name])[keep]
+    if "label" in detection:
+        catalog["seg_id"] = np.asarray(detection["label"], dtype=int)[keep]
 
     catalog.meta["detection"] = {
         key: value for key, value in cfg.items() if key not in ("pixstack", "sub_object_limit")
@@ -348,6 +358,83 @@ def _build_table(detection: dict, header, wcs) -> Table:
     catalog.meta["n_detected"] = int(len(detection["x"]))
     catalog.meta["n_kept"] = int(len(x))
     return catalog
+
+
+def thumbnail_path(catalog_path) -> Path:
+    return Path(catalog_path).with_name(Path(catalog_path).stem + "_thumbs.npz")
+
+
+def write_thumbnails(path, detection: dict, catalog: Table, header) -> Path:
+    """Segmentation-masked, background-subtracted cutout of every catalogued source, with the local Jacobian.
+
+    Arrays: ``ids`` (catalog ID), ``box`` (x, y of the cutout corner), ``center``
+    (source x, y), ``shape``, ``offset`` into the flat ``data``, ``jac`` (dE/dx,
+    dE/dy, dN/dx, dN/dy in arcsec/px).
+    """
+
+    from scipy import ndimage
+
+    from ..grism.extract2d import local_jacobians
+
+    seg = detection["segmap"]
+    data = np.asarray(detection["data_sub"], np.float32)
+    slices = ndimage.find_objects(seg)
+    rows, flat, off = [], [], 0
+    for r in catalog:
+        sl = slices[int(r["seg_id"]) - 1] if int(r["seg_id"]) - 1 < len(slices) else None
+        if sl is None:
+            continue
+        ys, xs = slice(max(sl[0].start - 1, 0), sl[0].stop + 1), slice(max(sl[1].start - 1, 0), sl[1].stop + 1)
+        cut = np.where(seg[ys, xs] == int(r["seg_id"]), data[ys, xs], 0.0).clip(0.0)
+        rows.append((int(r["ID"]), xs.start, ys.start, float(r["x"]), float(r["y"]), cut.shape[0], cut.shape[1], off))
+        flat.append(cut.ravel())
+        off += cut.size
+    if not rows:
+        return Path(path)
+    r = np.array(rows, dtype=float)
+    jac = local_jacobians(header, r[:, 3], r[:, 4])
+    np.savez(path, ids=r[:, 0].astype(int), box=r[:, 1:3], center=r[:, 3:5], shape=r[:, 5:7].astype(int),
+             offset=r[:, 7].astype(int), data=np.concatenate(flat).astype(np.float32), jac=jac)
+    return Path(path)
+
+
+def merge_thumbnails(merged: Table, catalogs: dict, out_path) -> Path | None:
+    """Thumbnails of the merged catalog: each source's cutout from its detecting exposure, keyed by the merged ID.
+
+    ``catalogs`` maps ``src_exposure`` (pair key) to that exposure's catalog path.
+    """
+
+    parts, n = {}, 0
+    ids, box, center, shape, offset, jac, data = [], [], [], [], [], [], []
+    for row in merged:
+        key = str(row["src_exposure"])
+        if key not in parts:
+            tp = thumbnail_path(catalogs.get(key, ""))
+            parts[key] = None
+            if catalogs.get(key) and tp.exists():
+                with np.load(tp) as f:   # read every array once: indexing the lazy archive re-reads it each time
+                    z = {name: f[name] for name in f.files}
+                parts[key] = {"npz": z, "index": {int(v): k for k, v in enumerate(z["ids"])}}
+        part = parts[key]
+        if part is None or int(row["exp_id"]) not in part["index"]:
+            continue
+        k = part["index"][int(row["exp_id"])]
+        z = part["npz"]
+        ny, nx = (int(v) for v in z["shape"][k])
+        a = int(z["offset"][k])
+        ids.append(int(row["ID"]))
+        box.append(z["box"][k])
+        center.append(z["center"][k])
+        shape.append((ny, nx))
+        offset.append(n)
+        jac.append(z["jac"][k])
+        data.append(z["data"][a:a + ny * nx])
+        n += ny * nx
+    if not ids:
+        return None
+    np.savez(out_path, ids=np.array(ids), box=np.array(box), center=np.array(center), shape=np.array(shape),
+             offset=np.array(offset), data=np.concatenate(data).astype(np.float32), jac=np.array(jac))
+    return Path(out_path)
 
 
 def _write_segmap(output_path: Path, segmap: np.ndarray, header, fits) -> Path:

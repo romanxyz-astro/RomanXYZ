@@ -27,7 +27,8 @@ from pathlib import Path
 import numpy as np
 
 from .. import __version__
-from ..parallel import worker_pool_initializer
+from ..parallel import pool_context, worker_pool_initializer
+from .contamination import relative_error2_of
 
 _STATE: dict = {}
 
@@ -37,7 +38,8 @@ SOURCES_PER_TASK = 64
 
 
 def extract_2d_spec(img, wrange, x0, y0, dxs, dys, wave, img_wht, img_dq, img_line=None, aper: int = 10, npix: int = 4088,
-                    edge: int = 4, img_contam=None, continuum: dict | None = None, filter_continuum: bool = True):
+                    edge: int = 4, img_contam=None, continuum: dict | None = None, filter_continuum: bool = True,
+                    img_contam_err=None):
     """Extract a single-frame 2-D spectrum along a precomputed trace (GRISMC branch).
 
     Each detector row ``y0 + dys`` gives one sample; across the trace the
@@ -56,7 +58,11 @@ def extract_2d_spec(img, wrange, x0, y0, dxs, dys, wave, img_wht, img_dq, img_li
     cutout instead).  ``img_contam`` (the contamination model) is cut out with
     the same weights.
 
-    Returns an HDUList with ``SPEC2D, WHT2D, COVX2D, DQ2D, LINE2D, CONTAM2D``
+    ``img_contam_err`` (the model's 1-sigma uncertainty) is cut out with the
+    same weights into ``CONTAMERR2D``: within one contaminating source the model
+    error is systematic, so it is interpolated, not added in quadrature.
+
+    Returns an HDUList with ``SPEC2D, WHT2D, COVX2D, DQ2D, LINE2D, CONTAM2D, CONTAMERR2D``
     (shape ``aperture x n_rows``) and a ``WAVE`` table (one row per sample).
     """
 
@@ -66,6 +72,7 @@ def extract_2d_spec(img, wrange, x0, y0, dxs, dys, wave, img_wht, img_dq, img_li
     filter_in_trace = img_line is None
     img_line = img if img_line is None else img_line
     img_contam = np.zeros_like(img) if img_contam is None else img_contam
+    img_contam_err = np.zeros_like(img) if img_contam_err is None else img_contam_err
     with np.errstate(divide="ignore", invalid="ignore"):
         img_var = np.where(np.isfinite(img_wht) & (img_wht > 0), 1.0 / np.asarray(img_wht, dtype=np.float64), np.inf)
     w_min, w_max = wrange
@@ -97,7 +104,7 @@ def extract_2d_spec(img, wrange, x0, y0, dxs, dys, wave, img_wht, img_dq, img_li
         lo, hi = gather(plane, fill)
         return (1.0 - frac) * lo + frac * hi
 
-    spec, line, contam = blend(img), blend(img_line), blend(img_contam, 0.0)
+    spec, line, contam, contam_err = blend(img), blend(img_line), blend(img_contam, 0.0), blend(img_contam_err, 0.0)
     v_lo, v_hi = gather(img_var, np.inf)
     var = (1.0 - frac) ** 2 * v_lo + frac ** 2 * v_hi
     covx = np.zeros_like(var)
@@ -124,7 +131,8 @@ def extract_2d_spec(img, wrange, x0, y0, dxs, dys, wave, img_wht, img_dq, img_li
     tb_wave["wavelength"].unit, tb_wave["dlam"].unit = "um", "Angstrom/pix"
     return fits.HDUList([hdu, hdu_sci, fits.ImageHDU(np.float32(wht.T), name="WHT2D"), fits.ImageHDU(np.float32(covx.T), name="COVX2D"),
                          fits.ImageHDU(np.int32(dq.T), name="DQ2D"), fits.ImageHDU(np.float32(line.T), name="LINE2D"),
-                         fits.ImageHDU(np.float32(contam.T), name="CONTAM2D"), fits.BinTableHDU(tb_wave, name="WAVE")])
+                         fits.ImageHDU(np.float32(contam.T), name="CONTAM2D"),
+                         fits.ImageHDU(np.float32(contam_err.T), name="CONTAMERR2D"), fits.BinTableHDU(tb_wave, name="WAVE")])
 
 
 def trace_continuum(spec, config: dict | None = None):
@@ -182,15 +190,16 @@ def apply_sensitivity(hdul, sens_values, flux_scale: float = 1e-17, min_relative
         inv = np.where(conv > 0, 1.0 / conv, np.nan)
     hdul["SPEC2D"].data = (hdul["SPEC2D"].data * inv).astype(np.float32)
     hdul["LINE2D"].data = (hdul["LINE2D"].data * inv).astype(np.float32)
-    if "CONTAM2D" in hdul:
-        hdul["CONTAM2D"].data = (hdul["CONTAM2D"].data * inv).astype(np.float32)
+    for ext in ("CONTAM2D", "CONTAMERR2D"):
+        if ext in hdul:
+            hdul[ext].data = (hdul[ext].data * inv).astype(np.float32)
     if continuum is not None:
         spec = np.asarray(hdul["SPEC2D"].data, dtype=float).T  # (n_wave, aperture)
         hdul["LINE2D"].data = (spec - trace_continuum(spec, continuum)).T.astype(np.float32)
     hdul["WHT2D"].data = np.nan_to_num(hdul["WHT2D"].data * np.where(conv > 0, conv, 0.0) ** 2).astype(np.float32)
     if "COVX2D" in hdul:
         hdul["COVX2D"].data = np.nan_to_num(hdul["COVX2D"].data * np.where(conv > 0, inv, 0.0) ** 2).astype(np.float32)
-    for ext in ("SPEC2D", "LINE2D", "CONTAM2D"):
+    for ext in ("SPEC2D", "LINE2D", "CONTAM2D", "CONTAMERR2D"):
         if ext in hdul:
             hdul[ext].header["BUNIT"] = (f"{flux_scale:g} erg/s/cm2/A", "f_lambda per pixel")
 
@@ -221,7 +230,8 @@ def source_frame_map(source_lists: dict[str, Path]) -> dict[str, list[dict]]:
 
 def extract_2d_sources(source_lists: dict[str, Path], catalog, output_dir, config, trace_config: dict, sens_config: dict,
                        target: str = "group", overwrite: bool = False, n_workers: int = 1, logs_dir=None,
-                       continuum_cfg: dict | None = None, zeropoint_ab: float = 26.435, frame_info: dict | None = None) -> list[dict]:
+                       continuum_cfg: dict | None = None, zeropoint_ab: float = 26.435, frame_info: dict | None = None,
+                       sed_uncertainty: float = 0.2, thumbnails: str | None = None) -> list[dict]:
     """Extract and coadd 2-D spectra for every source that lands on at least one grism frame.
 
     ``frame_info`` maps each grism file to ``{"roll": deg}``; frames are coadded
@@ -252,13 +262,15 @@ def extract_2d_sources(source_lists: dict[str, Path], catalog, output_dir, confi
              "sens_config": sens_config, "output_dir": str(output_dir), "target": target,
              "continuum_cfg": continuum_cfg or {}, "continuum_mode": str((continuum_cfg or {}).get("mode", "trace")),
              "zeropoint_ab": zeropoint_ab, "astrometry_sigma_pix": float(getattr(config, "astrometry_sigma_pix", 0.0)),
-             "frame_info": {str(k): dict(v) for k, v in (frame_info or {}).items()}}
+             "frame_info": {str(k): dict(v) for k, v in (frame_info or {}).items()}, "sed_uncertainty": float(sed_uncertainty),
+             "thumbnails": thumbnails}
     if n_workers <= 1 or len(tasks) <= 1:
         _init_worker(state)
         for task in tasks:
             results.extend(_worker(task))
         return results
-    with ProcessPoolExecutor(max_workers=min(n_workers, len(tasks)), initializer=_init_worker, initargs=(state,)) as pool:
+    with ProcessPoolExecutor(max_workers=min(n_workers, len(tasks)), initializer=_init_worker, initargs=(state,),
+                             mp_context=pool_context()) as pool:
         for future in as_completed([pool.submit(_worker, task) for task in tasks]):
             results.extend(future.result())
     return results
@@ -274,6 +286,9 @@ def _init_worker(state: dict):
     _STATE["frame_cache"] = OrderedDict()
     _STATE["trace_model"] = build_trace_model(state["trace_config"])
     _STATE["sensitivity"] = Sensitivity(state["sens_config"])
+    from .contamination import load_thumbnails
+
+    _STATE["thumbs"] = load_thumbnails(state.get("thumbnails"))
 
 
 def _load_frame(path: str) -> dict:
@@ -292,9 +307,16 @@ def _load_frame(path: str) -> dict:
         header = hdul["SCI"].header.copy()
     contam_path = Path(path).with_name(Path(path).name.replace("_prep.fits", "_contam.fits"))
     contam = fits.getdata(contam_path).astype(np.float32) if contam_path.exists() else None
+    contam_err = None
+    spectra = {}
+    if contam_path.exists():
+        with fits.open(contam_path, memmap=False) as ch:
+            contam_err = np.asarray(ch["ERR"].data, dtype=np.float32) if "ERR" in ch else None
+        spectra = read_contam_spectra(Path(path).with_name(Path(path).name.replace("_prep.fits", "_contam_spectra.ecsv")))
     with np.errstate(divide="ignore", invalid="ignore"):
         wht = np.where(np.isfinite(err) & (err > 0), err.astype(np.float64) ** -2, 0.0).astype(np.float32)
-    cache[path] = {"image": image, "wht": wht, "dq": dq, "line": line, "contam": contam, "header": header}
+    cache[path] = {"image": image, "wht": wht, "dq": dq, "line": line, "contam": contam, "contam_err": contam_err, "header": header,
+                   "spectra": spectra}
     while len(cache) > FRAME_CACHE_MAX_ENTRIES:
         cache.popitem(last=False)
     return cache[path]
@@ -324,6 +346,54 @@ def _worker(task: dict) -> list[dict]:
                 handle.write(traceback.format_exc())
                 out_rows.append({"source_id": source_id, "output_file": str(output), "status": "error", "notes": str(exc)})
     return out_rows
+
+
+def read_contam_spectra(path) -> dict:
+    """``{ID: (morph, coeffs, eps2)}`` from a frame's ``*_contam_spectra.ecsv`` ({} if absent)."""
+
+    from astropy.table import Table
+
+    if not Path(path).exists():
+        return {}
+    t = Table.read(path, format="ascii.ecsv")
+    cols = sorted((c for c in t.colnames if c.startswith("c") and c[1:].isdigit()), key=lambda c: int(c[1:]))
+    return {int(r["ID"]): (bool(r["morph"]), np.array([r[c] for c in cols], float) if bool(r["refined"]) else None, float(r["eps2"]))
+            for r in t}
+
+
+def own_source_model(source_id, source_row, frame, data, trace_model=None, sens=None, thumbs=None, zeropoint=None,
+                     sed_uncertainty=None):
+    """The source's own order-1 model exactly as the contamination step built it: ``((r0, c0, local) or None, eps2)``."""
+
+    from .contamination import cross_sigma, morphology_kernel, source_model
+
+    trace_model = trace_model or _STATE["trace_model"]
+    sens = sens or _STATE["sensitivity"]
+    thumbs = _STATE.get("thumbs", {}) if thumbs is None else thumbs
+    zp = float(_STATE.get("zeropoint_ab", 26.435) if zeropoint is None else zeropoint)
+    sed = float(_STATE.get("sed_uncertainty", 0.2) if sed_uncertainty is None else sed_uncertainty)
+    flux = float(source_row.get("kron_flux", np.nan))
+    eps2 = float(relative_error2_of(flux, source_row.get("kron_fluxerr", np.nan), sed))
+    if not np.isfinite(flux) or flux <= 0:
+        return None, eps2
+    morph, coeffs, e2 = data.get("spectra", {}).get(int(source_id), (False, None, eps2))
+    kernel = None
+    if morph and int(source_id) in thumbs:
+        kernel = morphology_kernel(thumbs[int(source_id)], sky_orientation(data["header"], frame["x0"], frame["y0"])["jacobian"])
+    sigma = float(cross_sigma(source_row.get("a", 0.0), source_row.get("b", 0.0), source_row.get("theta", 0.0)))
+    mag = -2.5 * np.log10(flux) + zp
+    return source_model(trace_model, sens, frame["sca"], frame["x0"], frame["y0"], mag, sigma=sigma, kernel=kernel, coeffs=coeffs), e2
+
+
+def own_model_rectified(source_id, source_row, frame, data, wave_table, aperture_len):
+    """:func:`own_source_model` sampled onto the cutout (n_rows, aperture_len) and its eps^2."""
+
+    from .contamination import rectify_local
+
+    m, eps2 = own_source_model(source_id, source_row, frame, data)
+    if m is None:
+        return np.zeros((len(wave_table), aperture_len)), eps2
+    return rectify_local(*m, wave_table, aperture_len), eps2
 
 
 def _own_model(source_row, wave_table, aperture_len, sens_values, half: int = 4):
@@ -393,7 +463,7 @@ def _extract_source_frames(source_id: str) -> dict:
             hdul = extract_2d_spec(data["image"], config.wavelength_range, frame["x0"], frame["y0"], dxs, dys, wavs,
                                    data["wht"], data["dq"], data["line"], aper=int(config.trace_aperture_pix),
                                    npix=int(config.detector_npix), edge=int(config.edge_pix), img_contam=data["contam"],
-                                   continuum=_STATE.get("continuum_cfg"), filter_continuum=False)
+                                   continuum=_STATE.get("continuum_cfg"), filter_continuum=False, img_contam_err=data["contam_err"])
         except ValueError as exc:
             if "No spectrum can be extracted" in str(exc):
                 continue
@@ -401,8 +471,11 @@ def _extract_source_frames(source_id: str) -> dict:
         wl = np.asarray(hdul["WAVE"].data["wavelength"], dtype=float)
         sens_values = sens(frame["sca"], wl)
         if data["contam"] is not None:
-            own = _own_model(source_row, hdul["WAVE"].data, hdul["CONTAM2D"].data.shape[0], sens_values)
+            own, eps2 = own_model_rectified(source_id, source_row, frame, data, hdul["WAVE"].data, hdul["CONTAM2D"].data.shape[0])
             hdul["CONTAM2D"].data = np.clip(hdul["CONTAM2D"].data - np.asarray(own).T, 0.0, None).astype(np.float32)
+            if data["contam_err"] is not None:  # remove the source's own term from the quadrature sum
+                own_var = eps2 * np.asarray(own).T ** 2
+                hdul["CONTAMERR2D"].data = np.sqrt(np.clip(hdul["CONTAMERR2D"].data.astype(float) ** 2 - own_var, 0.0, None)).astype(np.float32)
         refilter = (_STATE.get("continuum_cfg") or {}) if data["line"] is None else None
         apply_sensitivity(hdul, sens_values, float(config.flux_scale), continuum=refilter)
         _add_wavelength_errors(hdul, trace_model.sigma_dy(frame["sca"]), sigma_pos)
@@ -437,6 +510,23 @@ def sky_orientation(header, x0: float, y0: float) -> dict:
     dn = (pts[1:, 1] - pts[0, 1]) * 3600.0
     pa = float(np.degrees(np.arctan2(de[1], dn[1])) % 360.0)
     return {"jacobian": (float(de[0]), float(de[1]), float(dn[0]), float(dn[1])), "pa_disp": pa}
+
+
+def local_jacobians(header, x, y) -> np.ndarray:
+    """(n, 4) local detector-to-sky Jacobians (dE/dx, dE/dy, dN/dx, dN/dy) in arcsec/px, vectorised :func:`sky_orientation`."""
+
+    from astropy.wcs import WCS
+
+    x, y = np.atleast_1d(np.asarray(x, float)), np.atleast_1d(np.asarray(y, float))
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        wcs = WCS(header).celestial
+    r0, d0 = wcs.all_pix2world(x, y, 0)
+    r1, d1 = wcs.all_pix2world(x + 1.0, y, 0)
+    r2, d2 = wcs.all_pix2world(x, y + 1.0, 0)
+    cosd = np.cos(np.deg2rad(d0))
+    dE = lambda ra: ((ra - r0 + 180.0) % 360.0 - 180.0) * cosd * 3600.0  # noqa: E731
+    return np.stack([dE(r1), dE(r2), (d1 - d0) * 3600.0, (d2 - d0) * 3600.0], axis=1)
 
 
 def _add_wavelength_errors(hdul, sigma_trace_pix: float, sigma_pos_pix: float):
@@ -501,7 +591,7 @@ def _add_trace_jacobian(hdul, jac):
     hdul["WAVE"] = new
 
 
-PLANES = ("SPEC2D", "LINE2D", "CONTAM2D")
+PLANES = ("SPEC2D", "LINE2D", "CONTAM2D", "CONTAMERR2D")
 
 
 def _coadd(fits_list, wave_sample):
@@ -608,6 +698,8 @@ def _combine_2d_source(source_id, source_row, frames, config):
     hdu.header["PIPELINE"] = ("RomanXYZ", "reduction pipeline")
     hdu.header["PIPEVER"] = (__version__, "pipeline version")
     hdu.header["COMMENT"] = "RomanXYZ: Roman eXtraction by YZ"
+    if getattr(config, "restricted", False):
+        hdu.header["RESTRICT"] = (True, "restricted calibration: do not share")
     hdu.header["date"] = (time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime()), "UTC creation time")
     hdu.header["filter"] = ("GRISM", "Dispersing element")
     _copy_source_row_to_header(hdu.header, source_row, source_id)
@@ -631,7 +723,8 @@ def _combine_2d_source(source_id, source_row, frames, config):
                 image(cx, "COVX2D" + suffix, "Covariance between cross-dispersion rows k and k+1", f"({bunit})^2"),
                 image(cl, "COVL2D" + suffix, "Covariance between wavelength bins j and j+1", f"({bunit})^2"),
                 image(planes["LINE2D"], "LINE2D" + suffix, "Continuum-filtered 2-D spectrum (gapped median along the trace)"),
-                image(planes["CONTAM2D"], "CONTAM2D" + suffix, "Flat-f_nu contamination model from neighbouring sources")]
+                image(planes["CONTAM2D"], "CONTAM2D" + suffix, "Flat-f_nu contamination model from neighbouring sources"),
+                image(planes["CONTAMERR2D"], "CONTAMERR2D" + suffix, "1-sigma uncertainty of CONTAM2D (systematic, linear)")]
 
     hdus = [hdu, *coadd_hdus(combined, W, coverage, covx, covl), fits.BinTableHDU(stats, name="STATS")]
     for r, members in enumerate(groups):
@@ -646,7 +739,7 @@ def _combine_2d_source(source_id, source_row, frames, config):
     return fits.HDUList(hdus)
 
 
-FRAME_EXTENSIONS = ("SPEC2D", "WHT2D", "COVX2D", "DQ2D", "LINE2D", "CONTAM2D", "WAVE")
+FRAME_EXTENSIONS = ("SPEC2D", "WHT2D", "COVX2D", "DQ2D", "LINE2D", "CONTAM2D", "CONTAMERR2D", "WAVE")
 
 
 def _card_value(value):
@@ -695,6 +788,7 @@ def _frame_arrays(hdul):
 
     planes = {name: np.asarray(hdul[name].data, dtype=float).T for name in PLANES if name in hdul}
     planes.setdefault("CONTAM2D", np.zeros_like(planes["SPEC2D"]))
+    planes.setdefault("CONTAMERR2D", np.zeros_like(planes["SPEC2D"]))
     wht = np.nan_to_num(np.asarray(hdul["WHT2D"].data, dtype=float).T, posinf=0.0, neginf=0.0)
     dq = np.asarray(hdul["DQ2D"].data).T
     covx = np.asarray(hdul["COVX2D"].data, dtype=float).T if "COVX2D" in hdul else np.zeros_like(wht)

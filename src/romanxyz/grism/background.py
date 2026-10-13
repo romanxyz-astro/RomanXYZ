@@ -6,11 +6,10 @@ Order of operations is SAPPHIRES's:
    same SCA (needs ``median_min_frames`` exposures; Roman sky flats will
    replace this once delivered),
 2. subtract a SExtractor-estimator Background2D, with traces masked,
-3. optionally remove row stripes per readout channel ("1/f").  Roman H4RGs read
-   out in 32 channels of 128 columns; dispersion runs along columns, so a
-   per-channel row median (traces masked) leaves the spectra untouched.  The
-   NIRCam ``amplifiers=4`` branch of ``one_over_f_subtraction`` generalises to
-   ``n_channels``.
+3. optionally remove row stripes per readout channel ("1/f", :mod:`romanxyz.destripe`).
+   Roman H4RGs read out in 32 channels of 128 columns (boundaries at x = 128 k - 4 in
+   the science array); dispersion runs along columns, so a per-channel row median
+   (traces masked) leaves the spectra untouched.
 """
 
 from __future__ import annotations
@@ -48,7 +47,9 @@ def one_over_f_subtraction(sci_data, backg_mask=None, n_channels: int = 1):
         backg_mask = np.ones(sci_data.shape, dtype=bool)
     backg_mask = np.asarray(backg_mask, dtype=bool)
     model = np.zeros_like(sci_data)
-    edges = np.linspace(0, sci_data.shape[1], int(n_channels) + 1).astype(int)
+    from ..destripe import channel_edges
+
+    edges = channel_edges(sci_data.shape[1], int(n_channels))
     for c0, c1 in zip(edges[:-1], edges[1:]):
         block = np.where(backg_mask[:, c0:c1], sci_data[:, c0:c1], np.nan)
         with np.errstate(all="ignore"):
@@ -87,9 +88,8 @@ def subtract_background(sci: np.ndarray, median_sky: np.ndarray | None = None, c
 
     n_channels = int(config.get("one_over_f_channels", 0) or 0)
     if n_channels > 0:
-        _, _, rms = sigma_clipped_stats(img[200:-200:4, 200:-200:4])
-        segment = detect_sources(np.nan_to_num(img), rms * 5.0, n_pixels=20)
-        good = np.ones(img.shape, bool) if segment is None else (segment.data == 0)
-        img, _ = one_over_f_subtraction(img, backg_mask=good, n_channels=n_channels)
-        notes.append(f"row stripes removed in {n_channels} channels")
+        from ..destripe import destripe
+
+        img, _, note = destripe(img, n_channels=n_channels, columns=False)   # never columns: they are the spectra
+        notes.append(note)
     return img.astype(np.float32), "; ".join(notes)

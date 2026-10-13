@@ -13,6 +13,9 @@ Steps (``--step`` selects one; ``all`` runs them in order)::
                   per-frame cutouts kept
     extract1d     boxcar (re-centred) and optimal 1-D spectra with covariances
     line-search   emission-line search and redshift
+    linemaps      emission-line maps on the sky from the stamps (``grism.linemaps``)
+    stamps     native detector stamps centred on each emission line of the
+                  emission-line targets (``grism.stamps``)
     plots         diagnostics for line candidates and the brightest sources
 """
 
@@ -29,11 +32,11 @@ from ..parallel import map_workers
 from ..status import status_row, write_status
 from .config import build_grism_config
 
-VALID_STEPS = ["prepare", "source-lists", "tracecal", "contamination", "extract2d", "extract1d", "line-search", "plots", "all"]
+VALID_STEPS = ["prepare", "source-lists", "tracecal", "contamination", "extract2d", "extract1d", "line-search", "stamps", "linemaps", "plots", "all"]
 
 
 def grism_dirs(output_dir: Path) -> dict[str, Path]:
-    names = ("prepared", "background", "source_lists", "tracecal", "extract2d", "extract1d", "line_search", "plots", "status", "logs")
+    names = ("prepared", "background", "source_lists", "tracecal", "extract2d", "extract1d", "line_search", "stamps", "linemaps", "plots", "status", "logs")
     return {name: output_dir / name for name in names}
 
 
@@ -45,6 +48,10 @@ def run_grism_group(group_manifest, output_root, config: dict, step: str = "all"
                     n_workers: int = 1, direct_catalog=None) -> dict:
     if step not in VALID_STEPS:
         raise ValueError(f"step must be one of {VALID_STEPS}")
+    from ..restricted import enforce
+
+    if enforce({**config, "output_root": str(output_root)}):
+        config["_restricted"] = True
     table = Table.read(group_manifest, format="ascii.ecsv") if not isinstance(group_manifest, Table) else group_manifest
     group_id = str(table["group_id"][0])
     root = Path(output_root) / group_id
@@ -52,7 +59,7 @@ def run_grism_group(group_manifest, output_root, config: dict, step: str = "all"
     for directory in dirs.values():
         directory.mkdir(parents=True, exist_ok=True)
     gcfg_raw = dict(config.get("grism", {}))
-    gcfg = build_grism_config(gcfg_raw)
+    gcfg = build_grism_config({**gcfg_raw, "restricted": bool(config.get("_restricted", False))})
     trace_cfg = dict(gcfg_raw.get("trace", {}))
     sens_cfg = dict(gcfg_raw.get("sensitivity", {}))
     offsets_file = dirs["tracecal"] / "trace_offsets.ecsv"
@@ -73,10 +80,17 @@ def run_grism_group(group_manifest, output_root, config: dict, step: str = "all"
         offsets = _astrometry_offsets(root / "imaging" / "astrometry" / "astrometry_offsets.ecsv")
         bkg_cfg = dict(gcfg_raw.get("background", {}))
         sky = _median_skies(grism, dirs["background"], int(bkg_cfg.get("median_min_frames", 5)), config)
+        art = dict(gcfg_raw.get("artifacts", {}))
+        hot = {}
+        if art.get("enabled", False):
+            from ..imaging.workflow import recurring_hot_pixel_files
+
+            hot = recurring_hot_pixel_files(grism, dirs["background"], art, config, kind="grism")
         tasks = [{"filepath": str(row["filepath"]), "output": str(prepared[str(row["filepath"])]), "sky": sky.get(int(row["sca"])),
                   "astrometry": offsets.get(str(row["pair_key"])), "bkg_cfg": bkg_cfg,
                   "cont_cfg": dict(gcfg_raw.get("continuum", {})), "overwrite": overwrite,
-                  "wcs_from_truth": bool(config.get("simulation", {}).get("wcs_from_truth", True))} for row in grism]
+                  "wcs_from_truth": bool(config.get("simulation", {}).get("wcs_from_truth", True)),
+                  "asdf": dict(config.get("asdf", {})), "artifacts": art, "hot_mask": hot.get(int(row["sca"]))} for row in grism]
         for out in map_workers(_prepare_worker, tasks, n_workers):
             rows.append(status_row("prepare", out["input"], out["output"], out["status"], out["notes"]))
 
@@ -118,12 +132,17 @@ def run_grism_group(group_manifest, output_root, config: dict, step: str = "all"
     if _enabled("contamination", step) and gcfg_raw.get("contamination", {}).get("enabled", True):
         full = Table.read(direct_catalog, format="ascii.ecsv")
         contam_cfg = dict(gcfg_raw.get("contamination", {}))
+        thumbs_path = thumbnails_for(direct_catalog)
         orders = [str(o) for o in contam_cfg.get("orders", ["1"])]
         if str(trace_cfg.get("backend", "optical_model")) != "optical_model":
             orders = ["1"]  # the aXe backend parses beam A (order 1) only
         tasks = [{"prepared": str(prepared[k]), "catalog": full, "trace_cfg": trace_cfg, "sens_cfg": sens_cfg,
                   "zeropoint": zeropoint, "mag_limit": float(contam_cfg.get("mag_limit", 27.0)),
-                  "extra_orders": [o for o in orders if o != "1"], "overwrite": overwrite} for k in prepared]
+                  "extra_orders": [o for o in orders if o != "1"], "overwrite": overwrite,
+                  "sed_uncertainty": float(contam_cfg.get("sed_uncertainty", 0.2)),
+                  "thumbnails": thumbs_path if contam_cfg.get("morphology", True) else None,
+                  "morph_min_snr": float(contam_cfg.get("morphology_min_snr", 20.0)),
+                  "refine": dict(contam_cfg.get("refine", {}))} for k in prepared]
         for out in map_workers(_contam_worker, tasks, n_workers):
             rows.append(status_row("contamination", out["input"], out["output"], out["status"], out["notes"]))
 
@@ -135,7 +154,9 @@ def run_grism_group(group_manifest, output_root, config: dict, step: str = "all"
                                      trace_cfg, sens_cfg, target=group_id, overwrite=overwrite, n_workers=n_workers,
                                      logs_dir=dirs["logs"] / "extract2d", continuum_cfg=dict(gcfg_raw.get("continuum", {})),
                                      zeropoint_ab=zeropoint,
-                                     frame_info={str(prepared[str(r["filepath"])]): {"roll": float(r["roll"])} for r in grism})
+                                     frame_info={str(prepared[str(r["filepath"])]): {"roll": float(r["roll"])} for r in grism},
+                                     sed_uncertainty=float(gcfg_raw.get("contamination", {}).get("sed_uncertainty", 0.2)),
+                                     thumbnails=thumbnails_for(direct_catalog))
         counts = {}
         for r in results:
             counts[r["status"]] = counts.get(r["status"], 0) + 1
@@ -177,6 +198,48 @@ def run_grism_group(group_manifest, output_root, config: dict, step: str = "all"
         cand_t.write(line_path, format="ascii.ecsv", overwrite=True)
         rows.append(status_row("line-search", dirs["extract1d"], line_path, "completed", f"{len(cand)} candidates from {len(files)} spectra"))
 
+    # -- kinematic stamps --------------------------------------------------------
+    stamp_cfg = dict(gcfg_raw.get("stamps", {}))
+    if step == "stamps" or (step == "all" and stamp_cfg.get("enabled", False)):
+        from .extract2d import source_frame_map
+        from .stamps import stamp_targets, make_stamp_products
+
+        targets = stamp_targets(stamp_cfg.get("targets"), line_path)
+        frames = source_frame_map({str(prepared[k]): lists[k] for k in prepared})
+        roll_of = {str(prepared[str(r["filepath"])]): float(r["roll"]) for r in grism}
+        for flist in frames.values():
+            for f in flist:
+                f["roll"] = roll_of.get(f["grism_file"], np.nan)
+        full = Table.read(direct_catalog, format="ascii.ecsv")
+        kcfg = {**stamp_cfg, "trace_cfg": trace_cfg, "sens_cfg": sens_cfg, "continuum": dict(gcfg_raw.get("continuum", {})),
+                "zeropoint_ab": zeropoint, "sed_uncertainty": float(gcfg_raw.get("contamination", {}).get("sed_uncertainty", 0.2)),
+                "thumbnails": thumbnails_for(direct_catalog),
+                "astrometry_sigma_pix": gcfg.astrometry_sigma_pix, "z_source": "targets" if stamp_cfg.get("targets") else "line-search",
+                "_restricted": bool(config.get("_restricted", False))}
+        results = make_stamp_products(targets, frames, full, dirs["stamps"], kcfg, target=group_id, overwrite=overwrite, n_workers=n_workers)
+        counts = {}
+        for r in results:
+            counts[r["status"]] = counts.get(r["status"], 0) + 1
+        rows.append(status_row("stamps", line_path if not stamp_cfg.get("targets") else stamp_cfg["targets"], dirs["stamps"],
+                               "error" if counts.get("error") else "completed",
+                               f"{len(targets)} targets: " + ", ".join(f"{k}={v}" for k, v in sorted(counts.items()))))
+        for r in results:
+            if r["status"] == "error":
+                print(f"stamps ID{r['source_id']}: {r['notes']}")
+
+    # -- line maps (from the kinematic stamps) -------------------------------------
+    lm_cfg = dict(gcfg_raw.get("linemaps", {}))
+    if step == "linemaps" or (step == "all" and lm_cfg.get("enabled", False)):
+        from .linemaps import make_line_maps
+
+        res = make_line_maps(dirs["stamps"], dirs["linemaps"], group_id, {**lm_cfg, "_restricted": bool(config.get("_restricted", False))},
+                             overwrite=overwrite)
+        counts = {}
+        for r in res:
+            counts[r["status"]] = counts.get(r["status"], 0) + 1
+        rows.append(status_row("linemaps", dirs["stamps"], dirs["linemaps"], "error" if counts.get("error") else "completed",
+                               ", ".join(f"{k}={v}" for k, v in sorted(counts.items())) or "no stamp products"))
+
     # -- plots -------------------------------------------------------------
     if _enabled("plots", step):
         n = _make_plots(dirs, root, line_path, gcfg, gcfg_raw.get("plots", {}), table)
@@ -213,7 +276,7 @@ def _median_skies(grism: Table, out_dir: Path, min_frames: int, config: dict) ->
         files = [str(r["filepath"]) for r in grism if int(r["sca"]) == sca]
         if len(files) < max(min_frames, 2):
             continue
-        arrays = [read_exposure(f, wcs_from_truth=False).sci for f in files]
+        arrays = [read_exposure(f, wcs_from_truth=False, asdf_options=config.get("asdf", {})).sci for f in files]
         skies[sca] = str(create_median_sky(arrays, sca, out_dir))
     return {k: fits.getdata(v) for k, v in skies.items()}
 
@@ -227,8 +290,10 @@ def _prepare_worker(task: dict) -> dict:
     if out.exists() and not task["overwrite"]:
         return {"input": task["filepath"], "output": str(out), "status": "skipped_existing", "notes": ""}
     try:
-        exposure = read_exposure(task["filepath"], wcs_from_truth=task["wcs_from_truth"], kind="grism")
-        history = []
+        exposure = read_exposure(task["filepath"], wcs_from_truth=task["wcs_from_truth"], kind="grism", asdf_options=task.get("asdf"))
+        from ..imaging.workflow import mask_artifacts
+
+        history = mask_artifacts(exposure, task.get("artifacts", {}), task.get("hot_mask"))
         if task["astrometry"]:
             exposure.header = apply_wcs_correction(exposure.header, task["astrometry"])
             history.append("direct-image astrometric solution applied")
@@ -264,7 +329,7 @@ def _source_list_worker(task: dict) -> dict:
 def _contam_worker(task: dict) -> dict:
     from astropy.io import fits
 
-    from .contamination import build_contamination_model
+    from .contamination import build_contamination, load_thumbnails
     from .sensitivity import Sensitivity
     from .trace import build_trace_model
 
@@ -275,20 +340,44 @@ def _contam_worker(task: dict) -> dict:
         with fits.open(task["prepared"], memmap=False) as hdul:
             header = hdul["SCI"].header.copy()
             sca = int(hdul[0].header["RG_SCA"])
-            shape = hdul["SCI"].data.shape
+            sci = np.asarray(hdul["SCI"].data, float)
+            err = np.asarray(hdul["ERR"].data, float)
+            shape = sci.shape
         extra = [(build_trace_model({**task["trace_cfg"], "order": o}), Sensitivity({**task["sens_cfg"], "order": o}))
                  for o in task.get("extra_orders", [])]
-        model = build_contamination_model(header, sca, task["catalog"], build_trace_model(task["trace_cfg"]),
-                                          Sensitivity(task["sens_cfg"]), shape=shape, zeropoint_ab=task["zeropoint"],
-                                          mag_limit=task["mag_limit"], extra_orders=extra)
+        res = build_contamination(header, sca, task["catalog"], build_trace_model(task["trace_cfg"]), Sensitivity(task["sens_cfg"]),
+                                  shape=shape, zeropoint_ab=task["zeropoint"], mag_limit=task["mag_limit"], extra_orders=extra,
+                                  sed_uncertainty=task["sed_uncertainty"], thumbnails=load_thumbnails(task.get("thumbnails")),
+                                  morph_min_snr=task.get("morph_min_snr", 20.0), refine=task.get("refine"), sci=sci, err=err)
+        model, error, spectra = res["model"], res["error"], res["spectra"]
+        spectra.write(spectra_path(task["prepared"]), format="ascii.ecsv", overwrite=True)
         hdu = fits.PrimaryHDU(model, header=header)
         hdu.header["BUNIT"] = "e-/s"
         hdu.header["ORDERS"] = (",".join(["1", *task.get("extra_orders", [])]), "spectral orders in the model")
-        hdu.header["COMMENT"] = "flat-f_nu contamination model of all catalogued sources"
-        hdu.writeto(out, overwrite=True)
-        return {"input": task["prepared"], "output": str(out), "status": "completed", "notes": f"model total {model.sum():.1f} e-/s"}
+        hdu.header["SEDUNC"] = (task["sed_uncertainty"], "fractional flat-f_nu SED uncertainty")
+        hdu.header["NMORPH"] = (int(np.sum(spectra["morph"])), "sources dispersed with their direct-image cutout")
+        hdu.header["NREFINE"] = (int(np.sum(spectra["refined"])), "sources with a fitted spectrum")
+        hdu.header["COMMENT"] = "contamination model of all catalogued sources (spectra in *_contam_spectra.ecsv)"
+        err = fits.ImageHDU(error, header=header, name="ERR")
+        err.header["BUNIT"] = "e-/s"
+        err.header["COMMENT"] = "1-sigma model uncertainty: sqrt(sum_i (eps_i m_i)^2)"
+        fits.HDUList([hdu, err]).writeto(out, overwrite=True)
+        return {"input": task["prepared"], "output": str(out), "status": "completed",
+                "notes": f"model total {model.sum():.1f} e-/s; {int(np.sum(spectra['morph']))} with morphology, "
+                         f"{int(np.sum(spectra['refined']))} refined"}
     except Exception as exc:  # noqa: BLE001
         return {"input": task["prepared"], "output": str(out), "status": "error", "notes": f"{exc}; {traceback.format_exc(limit=3)}"}
+
+
+def spectra_path(prepared) -> Path:
+    """Per-frame table of the contamination model's source spectra (``*_contam_spectra.ecsv``)."""
+
+    return Path(str(prepared).replace("_prep.fits", "_contam_spectra.ecsv"))
+
+
+def thumbnails_for(direct_catalog) -> str | None:
+    p = Path(direct_catalog).with_name(Path(direct_catalog).stem + "_thumbs.npz")
+    return str(p) if p.exists() else None
 
 
 def _extract1d_chunk(tasks: list[dict]) -> dict:

@@ -1,6 +1,6 @@
 # Validation
 
-The pipeline was tested on three simulated data sets. Every number below comes from
+The pipeline was tested on four simulated data sets, and its reader on an I-Sim L2 file. Every number below comes from
 the scripts in [`scripts/validation/`](../scripts/validation/README.md), and the
 quick start shows how to reproduce them.
 
@@ -10,6 +10,7 @@ quick start shows how to reproduce them.
 | [2. roman_disperser, two rolls](#2-roman_disperser-full-field-two-roll-angles) | coadd, redshifts, flux calibration and trace self-calibration on a realistic full field |
 | [3. Wang et al. 2022](#3-wang-et-al-2022-hlss-simulations) | imaging, trace geometry, crowding, computing cost at HLSS density |
 | [4. Kinematic lensing](#4-kinematic-lensing-sheared-rotating-disks) | whether shear and rotation can be recovered from the per-exposure 2-D products |
+| [5. I-Sim L2 ASDF](#5-i-sim-l2-asdf-input) | reading the real-data format: metadata, units, WCS |
 
 ## 1. Injection test
 
@@ -157,6 +158,45 @@ Adding orders 0 and 2 to the model:
 - flags the order-0 false lines (`contam_frac` = 1.0);
 - reduces wrong `clean` candidates from 21 to 17 (two rolls), with the 41 correct ones unchanged;
 - raises clean purity from 66 % to 71 %.
+
+### Post-processing redshifts (`post`: line templates and photo-z prior)
+
+`post.lineid` (SAPPHIRES's v2 template scorer) was run on the same two-roll 1-D
+spectra, alone and with an EAZY p(z). The p(z) came from synthetic F106/F129/F158/F184
+photometry (`make_rdsim_photometry.py`): the roman_disperser SEDs through the eazy-py
+Roman filters, with HLWAS-like 5σ depths of 26.5/26.4/26.3/25.8. The synthetic F158
+agrees with the catalog magnitude to 0.001 mag.
+
+The four-band photo-z is coarse: NMAD of Δz/(1+z) is 0.12, 0.32 and 0.58 for
+F158 < 23, 23–24.5 and 24.5–26. With no optical band, the Balmer break sits at the
+blue edge of F106. That is still enough to tell Hα from [OIII] and [OII].
+
+| galaxies (two rolls) | redshifts | correct | purity |
+|---|---|---|---|
+| `line_search`, all candidates | 88 | 43 | 0.49 |
+| `lineid`, lines only | 77 | 43 | 0.56 |
+| `lineid` + photo-z (w = 0.5) + Lyman break | 77 | 42 | 0.55 |
+| lines only, `p_best` ≥ 0.8 | 25 | 18 | 0.72 |
+| + photo-z, `p_best` ≥ 0.8 | 42 | 32 | 0.76 |
+| `clean` and `p_best` ≥ 0.8, lines only | 18 | 18 | 1.00 |
+| `clean` and `p_best` ≥ 0.8, + photo-z | 32 | 31 | **0.97** |
+| for comparison: `clean`, S/N ≥ 10 (`line_search`) | 21 | 21 | 1.00 |
+
+What the table shows:
+- `lineid` finds the same number of correct redshifts as `line_search`, with 11 fewer
+  wrong ones.
+- Its posterior is a usable quality measure.
+- The photo-z prior turns more of the 5 ≤ S/N < 10 spectra into confident
+  identifications: 13 such clean spectra reach `p_best` ≥ 0.8, 12 of them correctly.
+  A 97 %-pure sample is therefore 50 % larger than the S/N ≥ 10 cut.
+- The prior does not add correct redshifts overall. With four bands it mainly
+  sharpens or flattens the posterior.
+- The anchor priors and the photo-z weight are SAPPHIRES's (NIRCam) values and have
+  not been tuned on Roman simulations yet.
+
+The placeholder learned model (`post.model`, a random forest on 344 training
+galaxies) is correct for 24 % of galaxies, train and test together. It exists to
+exercise the interface and the restricted-weights handling, not for science.
 
 ### Flux calibration
 
@@ -336,3 +376,136 @@ Two bugs in the first version of the fitter were found with this test:
 Both are fixed in `kl_fit.py`. On the pipeline side, the test led to two additions to
 the products: the per-exposure orientation keywords (`ROLL`, `PA_DISP`, `JAC*`) and the
 trace Jacobian (`t_*` in `WAVE-i`).
+
+### Fits to the kinematic stamps (`kl_fit_stamps.py`)
+
+`stamps` was run on the same reductions, with the truth redshifts as targets. The
+fits used only the 51 × 51 Hα stamps of the four exposures, read with `stamp_reader.py`.
+The forward model renders the same disk directly on native pixels:
+- the sky → pixel map is `(xline, yline) + M (ξ, η) + (dxdlam, dydlam) Δλ`, with
+  `M = T J⁻¹`;
+- the stamp's 5× PSF;
+- one line flux;
+- data `SCI − CONTAM − CONT` with variance `VAR + CONTAMERR² + CONTVAR`.
+
+Starting values and scoring are those of `kl_fit.py`.
+
+| | stamps | full 2-D spectra |
+|---|---|---|
+| noiseless, two rolls + TF: Δg× median / rms (F ≥ 10⁻¹⁵) | +0.000 / 0.020 | +0.001 / 0.021 |
+| noiseless, without the trace Jacobian: Δg× median / rms | +0.011 / 0.031 | +0.013 / 0.022 |
+| noiseless, one roll + TF: Δg× rms | 0.094 | 0.101 |
+| noisy, two rolls + TF: χ²/dof median | 0.97 | 0.96 |
+| noisy, two rolls + TF: Δg× median; pull width (1.48 MAD) | +0.009; 1.11 | +0.028; 0.92 |
+| noisy, two rolls, no prior: pull width | 0.80 | 0.90 |
+| Fisher σ(g×), two rolls, at F = 2.5 / 5 / 10 / 20 / 40 × 10⁻¹⁶ | 0.96 / 0.47 / 0.22 / 0.145 / 0.076 | 0.82 / 0.40 / 0.18 / 0.12 / 0.065 |
+
+What the comparison shows:
+- The stamps reproduce the systematics floor of the full 2-D fit.
+- Without T, the stamps show the same cross-shear bias as the full 2-D fit. `M` and
+  the dispersion vector therefore carry the geometry that a shear measurement needs.
+- The stamp errors are 15–20 % larger. This is not information lost by cutting
+  stamps. In the 2-D cutout every sample interpolates two detector pixels, which
+  lowers its variance to (1−w)² + w² of the pixel's, 2/3 on average, and correlates
+  neighbouring samples. A diagonal likelihood on `WHT2D-i` ignores that covariance and
+  so overstates the information by about √1.5. Native-pixel stamps have independent
+  pixels, and their errors are the honest ones.
+- Fitting the stamps is cheap: the four 51 × 51 Hα stamps of a galaxy are 0.6 MB
+  against 4 MB for its 2-D spectra. A fit takes about as long as one on the 2-D
+  cutouts (3.4 min for the 160 noisy fits on 56 cores).
+
+## 5. I-Sim L2 ASDF input
+
+Real Roman L2 products have the format of romanisim (I-Sim) output: `roman_datamodels`
+`ImageModel` files in DN s⁻¹. One roman_disperser grism exposure (SCA 9, PA 0) was
+passed through romanisim's L2 path. This needs CRDS context `roman_0058`: references
+from `roman_0060` on are in a newer datamodels format than romanisim's pinned
+`roman_datamodels` can read. `io.read_exposure` read the file as follows:
+- **Metadata**: kind `grism` (`optical_element` = `GRISM`, `exposure.type` =
+  `WFI_SPECTRAL`), SCA, roll from `wcsinfo.roll_ref`, exposure time and sky centre.
+  The observation identifiers were the `-999999` placeholders, so the field falls
+  back to the sky position and the dither to the start time.
+- **Units**: the CRDS gain reference named in the file (`roman_wfi_gain_0020`,
+  median 1.84 e⁻/DN, 4096² cropped to the science array) converts the rates to e⁻ s⁻¹.
+  The median science rate is 3.71 e⁻ s⁻¹.
+- **WCS**: the gwcs is fitted by a TAN-SIP header that reproduces `ra_ref`/`dec_ref`
+  at the reference pixel.
+- **Flags**: non-finite pixels and pixels with `err ≤ 0` get `DQ & 1`.
+
+`tests/test_core.py::test_asdf_l2_reader` covers the same path on a
+`create_fake_data` model.
+
+**Open issue (simulation chain, not the reader).** romanisim places the scene with
+the CRDS distortion. roman_disperser disperses it with its own sky → SCA geometry.
+The two differ by (+134, −258) px at the centre of SCA 9, and by 60–330 px across the
+field. An I-Sim file built from a roman_disperser scene therefore cannot be
+extracted with the roman_disperser trace model. Each half is consistent on its own,
+so the end-to-end test waits for a consistent pair:
+- either roman_disperser adopts the CRDS distortion;
+- or a native I-Sim grism simulation is used.
+
+CRDS `roman_0073` (2026-10-02) delivered the first WSM grism and prism `optmodel`,
+`absflux`, `relflux`, `sflat` and `specpsf` references. They are a candidate trace
+and sensitivity backend once their format is fixed.
+
+### First external L2 simulation (CyVerse, F. Hervas Peters)
+
+This test used one grism and one F106 `WfiImage` (SCA 1, roll 60°) containing 20
+galaxies with only Hα at z = 1.5, without 1/f or artefact cleaning. Setup, figures
+and numbers are in `test_data/cyverse_first_sims/README.md`.
+- **I/O**: everything read correctly, including the CRDS gain `roman_wfi_gain_0022`.
+- **Trace offset**: the Hα knots sit at a constant (−58, +42) px from the direct-image
+  positions. Relative to the roman_disperser trace that is about −50 px across and
+  −4 px along the dispersion. The ±10 px aperture misses it and `tracecal` cannot
+  detect it.
+- **After an offset fit on the knots**: the line search finds 11–12 of 20 at
+  z = 1.5. The other 8–9 pick the Hα of the galaxy one grid row below, which lands
+  in the trace at 1.067 µm.
+- **1/f** (`romanxyz.destripe`): see §3.2 of implementation.md.
+
+### Contamination model, artifact masking and line maps (13 Oct 2026)
+
+**Contamination model** (implementation.md §3.6). The figure of merit is
+(data − model)/σ on the pixels each model covers.
+
+Quick-start scene (33 sources, SCA 9, both exposures), excess χ² over pure noise:
+
+| | everywhere the model > 0.3σ | model > 2σ |
+|---|---|---|
+| no model | 0.45 | – |
+| Gaussian, flat f_ν | 0.14 | 0.64 |
+| direct-image cutout, flat f_ν | 0.22 | 1.6–1.9 |
+| Gaussian, refined spectra | 0.04 | 0.09–0.13 |
+| **cutout, refined spectra** (default) | **0.03** | **0.03–0.07** |
+
+Wang+22 SCA 9, roll 0 (11,388 sources, 1,421 refined), robust scatter of (data − model)/σ:
+
+| model brightness | Gaussian, flat | cutout, flat | cutout, refined |
+|---|---|---|---|
+| 1–3σ | 1.47 | 1.44 | 1.26 |
+| 3–10σ | 3.50 | 3.44 | 1.73 |
+| 10–100σ | 10.4 | 18.5 | 5.4 |
+| > 100σ (2 % of pixels) | 92 | 119 | 122 |
+
+What the tables show:
+- The cutout helps only together with the refinement.
+- Over 1–100σ the default model halves the residuals.
+- The brightest star cores are worse: the direct image is sharper than the grism PSF.
+- The own-model cancellation in `CONTAM2D` is exact in all variants
+  (`tests/test_morphology.py`).
+
+**Artifacts** (F. Hervas Peters' L2 test, F106).
+
+| | detections | single-pixel detections |
+|---|---|---|
+| before | 359 | 302 |
+| after | 54 | 2 |
+
+All 20 galaxies were kept, with no masked pixel within 4 px of any of them.
+
+**Line maps.**
+- *Two rolls*: an elongated test galaxy seen at 0° and 170° maps back to the right sky
+  position, orientation and flux (2 %; `tests/test_linemaps.py`).
+- *L2 test*: the 20 galaxies have resolved Hα maps at a median S/N of 182. Over
+  matched apertures, map flux / 1-D optimal line flux = 0.99 ± 0.07.
+

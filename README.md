@@ -11,11 +11,18 @@ images and produces:
 - source catalogs from the matching direct images,
 - flux-calibrated 2-D spectra for every catalogued source at three levels: each
   exposure, a coadd per roll angle, and the combined coadd. Exposures carry their sky
-  orientation and trace Jacobian for kinematic-lensing fits,
-- 1-D spectra with both boxcar and optimal extraction, a contamination estimate and
-  exact error and covariance propagation,
+  orientation and trace Jacobian for kinematic fits,
+- 1-D spectra with both boxcar and optimal extraction, a contamination estimate with
+  its uncertainty, and exact error and covariance propagation,
 - per-exposure wavelength uncertainties (trace zero point and source position),
-- emission-line redshifts and diagnostic plots.
+- emission-line redshifts and diagnostic plots, and redshift posteriors from a
+  constrained line-template fit with an optional EAZY photo-z prior (post-processing),
+- emission-line maps on the sky for every target (all exposures combined),
+- a grizli-style contamination model (dispersed direct-image cutouts, refined spectra
+  of bright neighbours) with its uncertainty,
+- kinematic stamps: native-pixel cutouts centred on each emission line in
+  every exposure, with contamination and continuum models, the PSF and the sky →
+  pixel geometry, plus a standalone reader.
 
 The step sequence, products and CLI follow the JWST/NIRCam WFSS reduction written for
 the SAPPHIRES survey. Spectral traces and sensitivities come from the
@@ -31,6 +38,7 @@ from aXe configuration files for the Wang et al. (2022) simulations.
 - [docs/implementation.md](docs/implementation.md): algorithms, data products, noise model, wavelength uncertainties, configuration keys
 - [docs/api.md](docs/api.md): Python API
 - [docs/validation.md](docs/validation.md): results on the injection, roman_disperser and Wang et al. simulations
+- [docs/stamps.md](docs/stamps.md): the kinematic stamps, for kinematics pipelines
 
 ## Quick start
 
@@ -59,16 +67,19 @@ plots)`. Every step writes an ECSV status table and is skipped on re-runs unless
 
 ```
 RomanXYZ/
-├── configs/          default.yaml + overlays (inject, rdsim, wang2022)
+├── configs/          default.yaml + overlays (inject, rdsim, wang2022, kl)
 ├── src/romanxyz/
 │   ├── cli.py, reduce.py, config.py
-│   ├── io.py                  rate-image readers (FITS, romancal ASDF), WCS from truth tables
+│   ├── io.py                  rate-image readers (FITS, romancal / I-Sim L2 ASDF), WCS from truth tables
+│   ├── stamp_reader.py           standalone reader of the kinematic stamp products (numpy + astropy)
+│   ├── restricted.py          guard for restricted (commissioning-based) calibration assets
 │   ├── metadata.py, grouping.py, status.py, parallel.py
 │   ├── simulation.py          truth matching; roman_disperser → rate-image adapter
 │   ├── imaging/               background, astrometry, SEP catalog
+│   ├── post/                  line-template redshifts (lineid), EAZY photo-z, learned-model interface
 │   └── grism/                 trace, tracecal, sensitivity, background, continuum,
 │                              contamination, source_lists, extract2d, extract1d,
-│                              line_search, plots, workflow
+│                              line_search, klstamps, plots, workflow
 ├── examples/         quickstart/: one-SCA end-to-end example (outputs git-ignored)
 ├── scripts/
 │   ├── prepare_rdsim.py       roman_disperser pointings → rate images + truth catalog

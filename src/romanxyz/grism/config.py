@@ -20,7 +20,7 @@ class GrismConfig:
     extract1d_recenter_max_pix: float = 3.0
     extract1d_min_valid_pixels: int = 150
     min_frames: int = 1
-    # Keep each exposure's 2-D cutout next to the coadd (needed for kinematic lensing).
+    # Keep each exposure's 2-D cutout next to the coadd (needed for kinematic fits).
     save_frames: bool = True
     # Direct-to-grism astrometric uncertainty added to each source's centroid error (pixels).
     astrometry_sigma_pix: float = 0.0
@@ -35,6 +35,8 @@ class GrismConfig:
     # Flux unit of extracted spectra: f_lambda in units of 1e-17 erg/s/cm^2/A.
     flux_scale: float = 1e-17
     line_search: bool = True
+    # Set by the workflow when restricted calibration assets are in use (products get RESTRICT = T).
+    restricted: bool = False
     trace: dict = field(default_factory=dict)
     sensitivity: dict = field(default_factory=dict)
 

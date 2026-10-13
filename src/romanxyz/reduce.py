@@ -25,6 +25,9 @@ def run_reduce(config: dict, groups: list[str] | None = None, steps=("imaging", 
     from .grism.workflow import run_grism_group
     from .imaging.workflow import run_imaging_group
 
+    from .restricted import enforce
+
+    enforce(config)  # restricted calibration assets -> outputs must stay under the restricted root
     n_workers = int(n_workers or config.get("n_workers") or default_workers())
     output_root = Path(config["output_root"])
     group_paths = scan(config)
@@ -51,10 +54,21 @@ def run_reduce(config: dict, groups: list[str] | None = None, steps=("imaging", 
             run_imaging_group(table, output_root, config, overwrite=overwrite, n_workers=n_workers)
             timings["imaging_s"] = round(time.time() - t0, 1)
         if "grism" in steps:
-            for step in ("prepare", "source-lists", "tracecal", "contamination", "extract2d", "extract1d", "line-search", "plots"):
+            grism_steps = ["prepare", "source-lists", "tracecal", "contamination", "extract2d", "extract1d", "line-search", "plots"]
+            if config.get("grism", {}).get("stamps", {}).get("enabled", False):
+                grism_steps.insert(-1, "stamps")
+                if config.get("grism", {}).get("linemaps", {}).get("enabled", False):
+                    grism_steps.insert(-1, "linemaps")
+            for step in grism_steps:
                 t0 = time.time()
                 run_grism_group(table, output_root, config, step=step, overwrite=overwrite, n_workers=n_workers)
                 timings[f"grism_{step}_s"] = round(time.time() - t0, 1)
+        if "grism" in steps and config.get("post", {}).get("enabled", False):
+            from .post.workflow import run_post_group
+
+            t0 = time.time()
+            run_post_group(table, output_root, config, overwrite=overwrite, n_workers=n_workers)
+            timings["post_s"] = round(time.time() - t0, 1)
         summary = {"group_id": group_id, "n_exposures": len(table), "n_workers": n_workers, **timings}
         (output_root / group_id / "timings.json").write_text(json.dumps(summary, indent=2))
         summaries.append(summary)
