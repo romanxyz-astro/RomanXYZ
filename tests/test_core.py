@@ -118,6 +118,41 @@ def test_tracecal_field_fit_recovers_plane():
     assert coef[0] == pytest.approx(-40, abs=2) and coef[2] == pytest.approx(-70, abs=3) and n >= 35
 
 
+def test_tracecal_gate_survives_wild_measurements_and_rejects_bad_scas():
+    """A third of the stars wild (as on Wang+22 SCAs 3/15/18 before the fix): the plane is still found; pure noise is rejected."""
+
+    rng = np.random.default_rng(1)
+    x, y = rng.uniform(0, 4088, 60), rng.uniform(0, 4088, 60)
+    dy = 20 + 170 * x / 4088 - 190 * y / 4088 + rng.normal(0, 3, 60)
+    dy[:20] = rng.uniform(-250, 250, 20)
+    sol = tracecal.solve_sca(x, y, np.zeros(60), dy)
+    assert sol["status"] == "linear" and sol["dy"][1] == pytest.approx(170, abs=8) and sol["dy"][2] == pytest.approx(-190, abs=8)
+    assert 2.5 < sol["dy_sigma"] < 4.5 and sol["dy_sigma_raw"] > 50     # uncorrected, the trace is off by tens of pixels
+    bad = tracecal.solve_sca(x, y, np.zeros(60), rng.uniform(-250, 250, 60))
+    assert bad["status"] == "rejected" and bad["dy_sigma"] == bad["dy_sigma_raw"] > 50
+    good_model = tracecal.solve_sca(x, y, np.zeros(60), rng.normal(-1.4, 1.5, 60))   # exact model: only the estimator bias
+    assert good_model["status"] == "small" and 1.5 < good_model["dy_sigma"] < 3.0
+
+
+def test_trace_offsets_apply_reject_and_sigma_only(tmp_path):
+    from astropy.table import Table
+
+    from romanxyz.grism.trace import TraceOffsets
+
+    path = tmp_path / "trace_offsets.ecsv"
+    t = Table(rows=[(1, 0.1, 0, 0, 0.2, 10.0, 5.0, -5.0, 4.0, 40, 30, 35, 4.1, 30.0, "linear"),
+                    (2, 0.0, 0, 0, 0.2, 99.0, 0.0, 0.0, 80.0, 20, 5, 20, 60.0, 60.0, "rejected"),
+                    (3, 0.0, 0, 0, 0.2, -1.4, 0.0, 0.0, 1.5, 40, 35, 40, 2.0, 2.0, "small")],
+              names=["sca", "dx_c0", "dx_cx", "dx_cy", "dx_rms", "dy_c0", "dy_cx", "dy_cy", "dy_rms", "n_sources", "n_used_dy",
+                     "n_measured_dy", "dy_sigma", "dy_sigma_raw", "status"])
+    t.write(path, format="ascii.ecsv")
+    on = TraceOffsets.read(path)
+    assert on.get(1, 0, 0)[1] == pytest.approx(10.0) and on.get(2)[1] == 0.0 == on.get(3)[1]   # rejected / small: not corrected
+    assert on.dy_sigma == {1: pytest.approx(4.1), 2: pytest.approx(60.0), 3: pytest.approx(2.0)} and on.default_sigma == pytest.approx(4.1)
+    off = TraceOffsets.read(path, apply=False)
+    assert off.get(1, 0, 0) == (0.0, 0.0) and off.dy_sigma == {1: pytest.approx(30.0), 2: pytest.approx(60.0), 3: pytest.approx(2.0)}
+
+
 def test_config_merge_and_paths(tmp_path):
     assert deep_merge({"a": {"b": 1, "c": 2}}, {"a": {"c": 3}}) == {"a": {"b": 1, "c": 3}}
     overlay = tmp_path / "o.yaml"
@@ -187,3 +222,91 @@ def test_asdf_l2_reader(tmp_path):
     assert row["kind"] == "grism" and row["optical_element"] == "GRISM"
     with pytest.raises(ValueError):
         read_exposure(path, asdf_options={"crds_path": str(tmp_path)})  # no gain anywhere
+
+
+def test_trace_offsets_relabel_wavelength_on_tilted_trace():
+    """dy relabels wavelengths along the model path (as tracecal measures it); the path itself moves only by dx."""
+
+    from romanxyz.grism.trace import TraceCurve, TraceModel, TraceOffsets
+
+    class Tilted(TraceModel):
+        def curve(self, sca, x0, y0):
+            dy = np.linspace(-200, 1200, 1401)
+            return TraceCurve(dx=0.05 * dy, dy=dy, wave=0.9 + dy / 1000.0)
+
+    plain = Tilted(wave_range=(0.95, 1.95))
+    shifted = Tilted(wave_range=(0.95, 1.95), offsets=TraceOffsets(dx={1: (0.3, 0, 0)}, dy={1: (60.0, 0, 0)}))
+    dx0, dy0, w0 = plain.trace(1, 2000.0, 1000.0)
+    dx1, dy1, w1 = shifted.trace(1, 2000.0, 1000.0)
+    assert np.allclose(dx0, 0.05 * dy0) and np.allclose(w0, 0.9 + dy0 / 1000.0)
+    assert np.allclose(dx1, 0.05 * dy1 + 0.3)                     # same path across the dispersion, plus dx
+    assert np.allclose(w1, 0.9 + (dy1 - 60.0) / 1000.0)            # wavelength of row y = model's at y - dy
+    assert dy1[0] == pytest.approx(dy0[0] + 60.0) and w1.min() >= 0.95 - 1e-9 and w1.max() <= 1.95 + 1e-9
+
+
+def _frame(line_at_A=None, xcen=0.0, amp=50.0, n=900, shift_px=0.0):
+    """One exposure's 2-D cut-out (LINE2D, WHT2D, WAVE) with an optional line at ``line_at_A`` (+ shift_px)."""
+
+    from astropy.io import fits
+
+    w = 9600.0 + 10.8 * np.arange(n)
+    rows = np.arange(21)[:, None] - 10
+    L = np.random.default_rng(0).normal(0, 1, (21, n))
+    if line_at_A is not None:
+        j = (line_at_A - w[0]) / 10.8 + shift_px
+        L += amp * np.exp(-0.5 * ((np.arange(n)[None, :] - j) / 1.2) ** 2) * np.exp(-0.5 * ((rows - xcen) / 1.0) ** 2)
+    tab = np.zeros(n, dtype=[("wavelength", "f8")])
+    tab["wavelength"] = w / 1e4
+    return fits.HDUList([fits.PrimaryHDU(), fits.ImageHDU(L, name="LINE2D"), fits.ImageHDU(np.ones((21, n)), name="WHT2D"),
+                         fits.BinTableHDU(tab, name="WAVE")])
+
+
+def test_roll_check_statuses():
+    """Agreeing exposures pass; a split line, a line in one exposure only, and a line off the trace are flagged."""
+
+    from romanxyz.grism.rollcheck import roll_consistency
+
+    lam = 14000.0
+    assert roll_consistency([_frame(lam), _frame(lam, shift_px=1.0)])[1]["status"] == "ok"
+    per, s = roll_consistency([_frame(lam), _frame(lam, shift_px=12.9)])           # the ID 1831 case
+    assert s["status"] == "shift" and s["max_shift_pix"] == pytest.approx(12.9, abs=0.5)
+    assert roll_consistency([_frame(lam), _frame(None)])[1]["status"] == "missing"
+    assert roll_consistency([_frame(lam, xcen=4.0), _frame(lam, xcen=4.0)])[1]["status"] == "offtrace"
+    assert roll_consistency([_frame(lam)])[1]["status"] == "single"
+    assert roll_consistency([_frame(None), _frame(None)])[1]["status"] == "none"
+    assert roll_consistency([_frame(9700.0), _frame(None)])[1]["status"] == "none"   # band-edge zone is not tested
+
+
+def test_line_search_ignores_band_edges(monkeypatch):
+    from romanxyz.grism import line_search
+
+    wave = np.arange(9600.0, 19500.0, 10.0)
+    flux = np.zeros_like(wave)
+    for c, a in ((9750.0, 30.0), (16400.0, 8.0)):              # an edge residual and a real line
+        flux += a * np.exp(-0.5 * ((wave - c) / 9.2) ** 2)
+    err = np.full_like(wave, 0.3)
+    monkeypatch.setattr(line_search, "read_1d_spectrum", lambda path, est: (wave, flux, err, flux, np.zeros_like(wave), np.zeros_like(wave)))
+    best, lines = line_search.search_lines_in_file("x", edge_A=500.0)
+    assert best["center_A"] == pytest.approx(16400.0, abs=5) and all(9600 + 500 < ln[0] < 19490 - 500 for ln in lines)
+    best0, _ = line_search.search_lines_in_file("x", edge_A=0.0)
+    assert best0["center_A"] == pytest.approx(9750.0, abs=5)   # without the cut, the edge residual wins
+
+
+def test_optical_model_path_per_sca(tmp_path):
+    """model_path with {sca} loads one roman_disperser model file per SCA (in-flight per-SCA rebuilds)."""
+
+    import shutil
+
+    from roman_disperser import paths
+
+    from romanxyz.grism.trace import build_trace_model
+
+    for sca in (3, 9):
+        shutil.copy(paths.optical_model_path(), tmp_path / f"model_SCA{sca}.yaml")
+    per = build_trace_model({"backend": "optical_model", "model_path": str(tmp_path / "model_SCA{sca}.yaml")})
+    ref = build_trace_model({"backend": "optical_model"})
+    for sca in (3, 9):
+        a, b = per.trace(sca, 1500.0, 2500.0), ref.trace(sca, 1500.0, 2500.0)
+        assert all(np.allclose(u, v) for u, v in zip(a, b))
+    with pytest.raises(FileNotFoundError):
+        per.trace(5, 1500.0, 2500.0)

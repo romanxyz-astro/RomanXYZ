@@ -118,9 +118,11 @@ def native_continuum(img, var, r0: int, c0: int, xs_rows, rows, stamp_rows, stam
     pixels.  Rows within ``mask_rows`` of ``line_row`` (the line, whose light a
     spatially extended source spreads over many rows) are masked before
     filtering, so the continuum there is interpolated from both sides instead of
-    absorbing the line's wings.  The variance is the running median of the sampled variance times
-    pi / (2 short_box), that of a median of ``short_box`` samples (correlated
-    along the trace).
+    absorbing the line's wings: a straight line between the medians of the
+    ``short_box // 2`` rows on either side (:func:`_bridge`), with that
+    interpolation's variance.  Elsewhere the variance is the running median of
+    the sampled variance times pi / (2 short_box), that of a median of
+    ``short_box`` samples (correlated along the trace).
     """
 
     from scipy import ndimage
@@ -139,13 +141,18 @@ def native_continuum(img, var, r0: int, c0: int, xs_rows, rows, stamp_rows, stam
     rect = ndimage.map_coordinates(filled, [rr, xx], order=3, mode="nearest")
     flag = ndimage.map_coordinates(bad.astype(float), [rr, xx], order=1, mode="nearest") > 0
     rect[flag | (xx < 0) | (xx > img.shape[1] - 1)] = np.nan
-    if line_row is not None and mask_rows > 0:
-        rect[np.abs(rows - float(line_row)) <= mask_rows] = np.nan
     vfill = np.where(np.isfinite(var), var, np.nanmedian(var) if np.isfinite(var).any() else 0.0)
     rvar = ndimage.map_coordinates(vfill, [rr, xx], order=1, mode="nearest")
-    cont = trace_continuum(rect, cfg)
     short = int(cfg.get("short_box", 51))
+    gap = None
+    if line_row is not None and mask_rows > 0:
+        gap = np.abs(rows - float(line_row)) <= mask_rows
+        gap_val, gap_var = _bridge(rect, rvar, gap, short // 2)
+        rect[gap] = gap_val
+    cont = trace_continuum(rect, cfg)
     cvar = ndimage.median_filter(rvar, size=(short, 1), mode="reflect") * np.pi / (2.0 * short)
+    if gap is not None:
+        cont[gap], cvar[gap] = gap_val, gap_var
     sel = np.searchsorted(rows, stamp_rows)
     out, outv = np.full((stamp_rows.size, stamp_cols.size), np.nan), np.full((stamp_rows.size, stamp_cols.size), np.nan)
     for j, (k, r) in enumerate(zip(sel, stamp_rows)):
@@ -154,6 +161,35 @@ def native_continuum(img, var, r0: int, c0: int, xs_rows, rows, stamp_rows, stam
             out[j] = np.interp(off, offs, cont[k], left=np.nan, right=np.nan)
             outv[j] = np.interp(off, offs, cvar[k], left=np.nan, right=np.nan)
     return out, outv
+
+
+def _bridge(rect, rvar, gap, n_side: int):
+    """Fill the rows ``gap`` of ``rect`` (rows x along-trace samples) with a straight line between the medians of
+    the ``n_side`` finite rows on either side; returns the values and their variance (pi/2 var/n per median)."""
+
+    rows = np.arange(rect.shape[0])
+    idx = np.where(gap)[0]
+    lo, hi = idx.min(), idx.max()
+    left, right = rows[max(lo - n_side, 0):lo], rows[hi + 1:hi + 1 + n_side]
+    vals = np.full((idx.size, rect.shape[1]), np.nan)
+    vars_ = np.full_like(vals, np.nan)
+    with np.errstate(invalid="ignore"), warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        sides = []
+        for side in (left, right):
+            if side.size:
+                n = np.isfinite(rect[side]).sum(axis=0)
+                sides.append((side.mean(), np.nanmedian(rect[side], axis=0),
+                              np.pi / 2 * np.nanmedian(rvar[side], axis=0) / np.maximum(n, 1), n > 0))
+        if len(sides) == 2 and sides[1][0] > sides[0][0]:
+            (ya, ma, va, oka), (yb, mb, vb, okb) = sides
+            w = ((idx - ya) / (yb - ya))[:, None]
+            both = oka & okb
+            vals = np.where(both, (1 - w) * ma + w * mb, np.where(oka, ma, mb))
+            vars_ = np.where(both, (1 - w) ** 2 * va + w ** 2 * vb, np.where(oka, va, vb))
+        elif sides:
+            vals[:], vars_[:] = sides[0][1], sides[0][2]
+    return vals, vars_
 
 
 def resample_psf(psf, os_in: int, os_out: int = 5, size_pix: int = 21):

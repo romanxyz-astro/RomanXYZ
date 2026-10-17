@@ -8,11 +8,12 @@ grism:
   trace:
     backend: axe_conf
     conf_dir: ../../test_data/wang2022a/configuration
-    # tracecal still runs and reports per-SCA offsets.  It is not applied here:
-    # the stars' along-dispersion offsets (~-85 px vs the conf zero point) cannot
-    # be checked against galaxies in this release, whose grism positions do not
-    # follow the truth table (see docs/validation.md).
-    apply_self_calibration: false
+    # The stars show a field-dependent along-dispersion offset against the conf
+    # zero point (tens of px, 50-190 px across an SCA); tracecal corrects it.  The
+    # same stars seen in both rolls agree to 5 px corrected instead of 19 px, and
+    # bright two-roll emitters to 1.1 px instead of 4.8 px rms (docs/validation.md).
+    # work_wang2022 was re-reduced with it on 2026-10-17.
+    apply_self_calibration: true
   sensitivity:
     backend: axe
     file: ../../test_data/wang2022a/configuration/sens_0720_2020.fits

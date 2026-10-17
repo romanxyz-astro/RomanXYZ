@@ -60,7 +60,8 @@ class TraceOffsets:
 
     dx: dict = field(default_factory=dict)  # sca -> (c0, cx, cy)
     dy: dict = field(default_factory=dict)
-    dy_sigma: dict = field(default_factory=dict)  # sca -> 1-sigma error of the fitted dy zero point (pix)
+    dy_sigma: dict = field(default_factory=dict)  # sca -> 1-sigma along-dispersion error of a source (pix)
+    default_sigma: float | None = None  # for SCAs without calibrators, when a calibration ran
 
     def get(self, sca: int, x: float = 2044.0, y: float = 2044.0) -> tuple[float, float]:
         out = []
@@ -73,21 +74,50 @@ class TraceOffsets:
         return out[0], out[1]
 
     @classmethod
-    def read(cls, path: str | Path | None) -> "TraceOffsets":
+    def read(cls, path: str | Path | None, apply: bool = True) -> "TraceOffsets":
+        """Offsets from ``trace_offsets.ecsv``.
+
+        ``apply=False`` keeps only the wavelength errors (``dy_sigma_raw``, what the
+        uncorrected model is off by) and no correction.  SCAs the calibration
+        ``rejected`` or found ``small`` get no correction and their raw error either way.
+        """
+
         if not path or not Path(path).exists():
             return cls()
         from astropy.table import Table
 
         table = Table.read(path, format="ascii.ecsv")
+        new_format = "status" in table.colnames
         dx, dy, dys = {}, {}, {}
         for row in table:
             sca = int(row["sca"])
+            if new_format:
+                use = apply and str(row["status"]) in ("linear", "constant")
+                dys[sca] = float(row["dy_sigma"] if use else row["dy_sigma_raw"])
+                if not use:
+                    continue
+            elif not apply:
+                continue
             dx[sca] = (float(row["dx_c0"]), float(row["dx_cx"]), float(row["dx_cy"]))
             dy[sca] = (float(row["dy_c0"]), float(row["dy_cx"]), float(row["dy_cy"]))
-            if "dy_rms" in table.colnames:
+            if not new_format and "dy_rms" in table.colnames:
                 n = max(int(row["n_used_dy"]) if "n_used_dy" in table.colnames else 1, 1)
                 dys[sca] = float(row["dy_rms"]) / np.sqrt(n)
-        return cls(dx=dx, dy=dy, dy_sigma=dys)
+        finite = [v for v in dys.values() if np.isfinite(v)]
+        default = float(np.median(finite)) if new_format and finite else None
+        return cls(dx=dx, dy=dy, dy_sigma=dys, default_sigma=default)
+
+
+def _interp_linear_ends(x, xp, fp, n_end: int = 5):
+    """``np.interp`` that continues the end slopes (over ``n_end`` samples) instead of holding the end values."""
+
+    out = np.interp(x, xp, fp)
+    if xp.size >= 2:
+        k = min(n_end, xp.size - 1)
+        lo, hi = x < xp[0], x > xp[-1]
+        out[lo] = fp[0] + (x[lo] - xp[0]) * (fp[k] - fp[0]) / (xp[k] - xp[0])
+        out[hi] = fp[-1] + (x[hi] - xp[-1]) * (fp[-1] - fp[-1 - k]) / (xp[-1] - xp[-1 - k])
+    return out
 
 
 class TraceModel:
@@ -101,14 +131,17 @@ class TraceModel:
         self.sigma_dy_pix = float(sigma_dy_pix)
 
     def sigma_dy(self, sca: int) -> float:
-        """1-sigma along-dispersion zero-point uncertainty of this trace model on ``sca`` (pixels).
+        """1-sigma along-dispersion (wavelength zero-point) uncertainty of a source on ``sca`` (pixels).
 
-        The self-calibration's statistical error when offsets for ``sca`` are
-        applied, else the configured ``sigma_dy_pix`` (an assumption about the
-        uncalibrated model; set 0 for simulations made with the same model).
+        From the trace calibration when it ran: the calibrators' residual scatter
+        when its correction is applied, their scatter about zero when it is not
+        (or the SCA was rejected), and the median over SCAs for an SCA without
+        calibrators.  Otherwise the configured ``sigma_dy_pix`` (an assumption
+        about the uncalibrated model; set 0 for simulations made with the same model).
         """
 
-        return float(self.offsets.dy_sigma.get(int(sca), self.sigma_dy_pix))
+        fallback = self.offsets.default_sigma if self.offsets.default_sigma is not None else self.sigma_dy_pix
+        return float(self.offsets.dy_sigma.get(int(sca), fallback))
 
     def curve(self, sca: int, x0: float, y0: float) -> TraceCurve:  # pragma: no cover - abstract
         raise NotImplementedError
@@ -118,21 +151,26 @@ class TraceModel:
 
         Same contract as SAPPHIRES ``grism_conf_preparation`` for pupil C:
         ``y0 + dys`` is an integer row for every sample.
+
+        The calibration offsets are applied the way ``tracecal`` measures them:
+        ``dx`` moves the trace across the dispersion at each detector row, and
+        ``dy`` relabels the wavelengths along it (row ``y`` gets the model's
+        wavelength at ``y - dy``).  Sliding the whole curve by ``dy`` instead would
+        also move a tilted trace sideways by slope x ``dy`` (a few pixels for
+        offsets of ~100 px).
         """
 
         curve = self.curve(sca, x0, y0)
         off_x, off_y = self.offsets.get(sca, x0, y0)
-        keep = (curve.wave >= self.wave_range[0]) & (curve.wave <= self.wave_range[1])
-        dy = curve.dy[keep] + off_y
-        dx = curve.dx[keep] + off_x
-        wave = curve.wave[keep]
-        if dy.size < 2:
+        order = np.argsort(curve.dy)
+        dy, dx, wave = curve.dy[order], curve.dx[order], curve.wave[order]
+        keep = (wave >= self.wave_range[0]) & (wave <= self.wave_range[1])
+        if keep.sum() < 2:
             return np.array([]), np.array([]), np.array([])
-        order = np.argsort(dy)
-        dy, dx, wave = dy[order], dx[order], wave[order]
-        rows = np.arange(np.ceil(y0 + dy[0]), np.floor(y0 + dy[-1]) + 1)
+        lo, hi = dy[keep][0] + off_y, dy[keep][-1] + off_y
+        rows = np.arange(np.ceil(y0 + lo), np.floor(y0 + hi) + 1)
         dys = rows - y0
-        return np.interp(dys, dy, dx), dys, np.interp(dys, dy, wave)
+        return _interp_linear_ends(dys, dy, dx) + off_x, dys, np.interp(dys - off_y, dy, wave)
 
     def trace_extent(self, sca: int, x: np.ndarray, y: np.ndarray):
         """Blue and red trace end points for many sources: ``(xb, yb, xr, yr)``."""
@@ -246,7 +284,11 @@ class AxeConfTrace(TraceModel):
 
 
 class OpticalModelTrace(TraceModel):
-    """Trace from the roman_disperser optical model (order 1 by default)."""
+    """Trace from the roman_disperser optical model (order 1 by default).
+
+    ``model_path`` may contain ``{sca}`` (e.g. ``..._SCA{sca}.yaml``): one model file per SCA, each in
+    roman_disperser's format (an in-flight rebuild fitted SCA by SCA, see RomanXYZ_cal ``--per-sca``).
+    """
 
     name = "optical_model"
 
@@ -256,22 +298,25 @@ class OpticalModelTrace(TraceModel):
         self.order = str(order)
         self.wave_grid = np.arange(0.9, 2.0 + wave_step, wave_step)
         self._funcs: dict[int, object] = {}
-        self._model = None
+        self._model = {}
 
     def __getstate__(self):
         # Compiled JAX functions do not pickle; workers rebuild them on first use.
         state = self.__dict__.copy()
-        state["_funcs"], state["_model"] = {}, None
+        state["_funcs"], state["_model"] = {}, {}
         return state
 
-    def _load_model(self):
-        if self._model is None:
-            from roman_disperser import paths
+    def _load_model(self, sca: int | None = None):
+        from roman_disperser import paths
+
+        path = str(self.model_path or paths.optical_model_path())
+        if "{sca" in path:
+            path = path.format(sca=int(sca))
+        if path not in self._model:
             from roman_disperser.optical_model import RomanOpticalModel
 
-            path = self.model_path or paths.optical_model_path()
-            self._model = RomanOpticalModel(str(path))
-        return self._model
+            self._model[path] = RomanOpticalModel(path)
+        return self._model[path]
 
     def _func(self, sca: int):
         sca = int(sca)
@@ -280,7 +325,7 @@ class OpticalModelTrace(TraceModel):
             import jax.numpy as jnp
             from roman_disperser import optical_model_jax as omj
 
-            payload = omj.make_sca_payload(self._load_model(), sca=sca, order=self.order)
+            payload = omj.make_sca_payload(self._load_model(sca), sca=sca, order=self.order)
             wl = jnp.asarray(self.wave_grid)
             n_wave = wl.shape[0]
 
@@ -325,7 +370,7 @@ def build_trace_model(config: dict) -> TraceModel:
 
     config = dict(config or {})
     backend = str(config.pop("backend", "optical_model")).lower()
-    offsets = TraceOffsets.read(config.pop("offsets_file", None))
+    offsets = TraceOffsets.read(config.pop("offsets_file", None), apply=bool(config.pop("offsets_apply", True)))
     wave_range = tuple(config.pop("wave_range_um", (0.95, 1.95)))
     sigma_dy = float(config.pop("sigma_dy_pix", 1.0))
     # The merged config carries both backends' keys; pass each only its own.

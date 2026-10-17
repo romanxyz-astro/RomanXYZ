@@ -39,6 +39,8 @@ class GrismConfig:
     restricted: bool = False
     trace: dict = field(default_factory=dict)
     sensitivity: dict = field(default_factory=dict)
+    # Do the exposures agree on the lines before they are coadded (grism/rollcheck.py)?
+    roll_check: dict = field(default_factory=dict)
 
     @property
     def wavelength_range(self) -> tuple[float, float]:
@@ -50,7 +52,7 @@ def build_grism_config(user: dict[str, Any] | None = None) -> GrismConfig:
     flat: dict[str, Any] = {}
     for section in ("extraction", "source_selection", "extract1d"):
         flat.update(user.pop(section, {}) or {})
-    flat.update({k: v for k, v in user.items() if not isinstance(v, dict) or k in ("trace", "sensitivity")})
+    flat.update({k: v for k, v in user.items() if not isinstance(v, dict) or k in ("trace", "sensitivity", "roll_check")})
     aliases = {"aperture_pix": "extract1d_aperture_pix", "recenter": "extract1d_recenter",
                "recenter_max_pix": "extract1d_recenter_max_pix", "min_valid_pixels": "extract1d_min_valid_pixels",
                "min_snr": "source_min_snr", "max_count": "source_max_count", "min_coverage": "source_min_coverage"}

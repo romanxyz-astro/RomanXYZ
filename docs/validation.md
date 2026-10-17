@@ -271,10 +271,60 @@ The stars are consistent. The evidence:
 - A shift search finds no more line coincidences than chance.
 
 Redshift and line-flux validation therefore use the roman_disperser simulation
-(§2). This set remains useful for imaging, trace geometry, crowding and cost. The
-stars also show a field-dependent along-dispersion offset of about −85 px against the
-conf zero point. `tracecal` reports it, but it is not applied
-(`apply_self_calibration: false`).
+(§2). This set remains useful for imaging, trace geometry, crowding and cost.
+
+The stars' along-dispersion offset varies by up to ~190 px across an SCA (next
+subsection). The line tests above were made without that correction, so they should
+be rechecked with it applied. The cross-dispersion mismatch is not explained by it.
+
+### Wavelength zero point varies across the field (`tracecal`)
+
+Against the conf zero point, the stars' along-dispersion offset varies by 50–190 px
+across each SCA; the per-SCA robust rms about zero is 23–103 px. The reduction in
+`work_wang2022` did not apply the correction (`apply_self_calibration: false`), so a
+source seen at the two rolls lands at different detector positions and gets two
+different wavelength errors. Its two exposures then disagree on the line wavelength.
+
+ID 1831 shows this. One Hα-or-[O III] line sits at 1.3493 µm at roll 0 and at
+1.3354 µm at roll 5, a 12.9 px split (139 Å). The coadd puts the line in twice, at
+close to the [O III] 4960/5008 spacing, and the line search calls it a doublet. The
+line is centred on the target's trace in both exposures (−0.06 and +0.07 px across
+it), so it is not a neighbour's line.
+
+Re-run of `tracecal` only, with the edge rejection, robust start and gate
+(`scratch/session_2026-10-17/`):
+
+| check (no truth table needed) | raw | corrected |
+|---|---|---|
+| same star in two exposures, dy difference (225 pairs), robust rms | 19.3 px | 5.2 px |
+| bright two-roll emitters, line shift between rolls (70, cross-correlation), robust rms | 4.8 px | 1.1 px |
+| the same, 5th–95th percentile | −27.8 … +24.9 px | −1.5 … +29.9 px |
+| ID 1831 | −12.9 px | −3.0 px |
+
+Remaining > 10 px shifts (11 %) are sources whose strongest line is not the same
+feature in both exposures: a line in one exposure only, or a peak at the band edge.
+
+**Re-reduction in place (2026-10-17, `apply_self_calibration: true`, roll check and
+band-edge cut).** Same frames, 20 workers, 47 min, `scripts/status_summary.py`:
+
+- **`tracecal`:** all 18 SCAs `linear`, `dx` ≤ 0.74 px; same stars in both rolls 19.6 → 5.2 px.
+- **Roll check (117,243 sources):** `ok` 8,942, `shift` 3,018, `missing` 23,553,
+  `offtrace` 3,081, `none` 59,746, `single` 18,903. The median |shift| is 1.5 px.
+- **Line candidates:** 54,579, of which 8,388 are clean (6,994 before). None remain in the
+  band-edge zone.
+- **ID 1831:** one line at 1.3647 µm, roll check `ok` (3.0 px), `SIGDYSYS` 4.5 px (was 1.0).
+
+`missing` dominates the flags here. On the self-consistent sets the check does not flag
+real lines: the injection set (4 exposures per source) has 15 of 15 testable injected lines
+`ok` at the injected wavelength and 33 of 33 blanks `none`, and RDSIM has 3 of 3 true emitters
+`ok`. In this release, then, `missing` reflects features seen in one roll only: neighbours'
+zeroth orders and lines, and galaxy spectra that already do not follow the truth table.
+
+Before the edge rejection, SCAs 3, 15 and 18 had diverged fits (rms 95–116 px,
+`dy_c0` up to +859 px). Many single-star measurements there had stopped at the ±250 px
+search limit, and the clipping never converged. Applying that table would have
+moved those SCAs' spectra by hundreds of pixels. With the fix, all 18 SCAs pass the gate
+(rms 2.6–11.8 px), and their models follow the same pattern across the focal plane.
 
 ### Two-roll run and cost
 

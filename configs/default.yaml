@@ -59,9 +59,9 @@ grism:
     model_path: null            # null = the delivery pinned in roman_disperser's data-versions.lock
     order: "1"
     wave_range_um: [0.95, 1.95]
-    self_calibrate: true
-    apply_self_calibration: false
-    sigma_dy_pix: 1.0           # assumed zero-point error of an uncalibrated trace model (wave_err_sys)
+    self_calibrate: true        # step tracecal: measure trace offsets on bright stars in the grism data
+    apply_self_calibration: true   # use them (SCAs failing the tracecal gate are left uncorrected)
+    sigma_dy_pix: 1.0           # zero-point error assumed when tracecal did not run (wave_err_sys); else measured
   sensitivity:
     backend: optical_model      # optical_model (per-SCA roman_disperser curves) | axe
     order: "1"
@@ -118,6 +118,9 @@ grism:
     max_sources: 60
     min_sources: 3
     search_pix: 250
+    max_rms_pix: 15.0           # gate: reject an SCA whose calibrators scatter more than this about the field model
+    min_keep_fraction: 0.4      # gate: ... or when fewer than this fraction of the measured calibrators survive clipping
+    min_apply_pix: 5.0          # apply only offsets larger than this (robust rms); exact models give 2-3 px (estimator bias)
   line_search: true
   stamps:                    # kinematic stamps at the emission lines (step stamps; docs/stamps.md)
     enabled: false              # also run within --step all
@@ -143,6 +146,18 @@ grism:
     estimator: optimal          # 1-D spectrum searched: optimal | boxcar
     max_contam_frac: 0.3        # candidates above are flagged clean=False
     max_fwhm_A: 100.0
+    edge_A: 500.0               # peaks this close to either end of the usable range are not lines (band-edge residuals)
+    require_roll_consistency: true   # clean=False when the exposures disagree on the line (roll_check shift/missing/offtrace)
+  roll_check:                   # extract2d: do a source's exposures agree on its strongest line (grism/rollcheck.py)?
+    enabled: true
+    rows: 3                     # line profile = central 2 rows + 1 of the aperture
+    snr_min: 8.0                # strongest line needed to test, and to expect it in the other exposures
+    window_pix: 15              # cross-correlation window around the line (native pixels)
+    max_lag_pix: 30.0
+    max_shift_pix: 5.0          # |shift| above: "shift" (lines split in the coadd)
+    max_xcen_pix: 2.0           # line centroid this far off the trace centre: "offtrace" (a neighbour's line)
+    missing_ratio: 0.3          # S/N below this fraction of the expected in another exposure: "missing"
+    edge_A: 500.0               # band-edge zone ignored
 
 post:                           # romanxyz run-post-group (and reduce, when enabled)
   enabled: false

@@ -63,8 +63,9 @@ def run_grism_group(group_manifest, output_root, config: dict, step: str = "all"
     trace_cfg = dict(gcfg_raw.get("trace", {}))
     sens_cfg = dict(gcfg_raw.get("sensitivity", {}))
     offsets_file = dirs["tracecal"] / "trace_offsets.ecsv"
-    if trace_cfg.get("apply_self_calibration", False) and offsets_file.exists():
-        trace_cfg["offsets_file"] = str(offsets_file)
+    apply_tracecal = bool(trace_cfg.get("apply_self_calibration", False))
+    if offsets_file.exists():  # applied, or only its measured scatter used as the wavelength error
+        trace_cfg["offsets_file"], trace_cfg["offsets_apply"] = str(offsets_file), apply_tracecal
     trace_cfg.pop("apply_self_calibration", None)
     trace_cfg.pop("self_calibrate", None)
     grism = table[table["kind"] == "grism"]
@@ -114,18 +115,26 @@ def run_grism_group(group_manifest, output_root, config: dict, step: str = "all"
         from .trace import build_trace_model
         from .tracecal import calibrate_traces
 
-        base_cfg = {k: v for k, v in trace_cfg.items() if k != "offsets_file"}
+        base_cfg = {k: v for k, v in trace_cfg.items() if k not in ("offsets_file", "offsets_apply")}
         try:
             result = calibrate_traces({k: prepared[k] for k in prepared}, lists, Table.read(direct_catalog, format="ascii.ecsv"),
                                       build_trace_model(base_cfg), Sensitivity(sens_cfg), offsets_file,
                                       {**gcfg_raw.get("tracecal", {}), "n_workers": n_workers})
-            note = "; ".join(f"SCA{r['sca']}: dx={r['dx_c0']:+.2f} dy={r['dy_c0']:+.1f}{r['dy_cx']:+.1f}x{r['dy_cy']:+.1f}y "
-                             f"(rms {r['dy_rms']:.1f}, N={r['n_sources']})" for r in result)
+            note = "; ".join(f"SCA{r['sca']} {r['status']}: dx={r['dx_c0']:+.2f} dy={r['dy_c0']:+.1f}{r['dy_cx']:+.1f}x{r['dy_cy']:+.1f}y "
+                             f"(rms {r['dy_rms']:.1f}, N={r['n_used_dy']}/{r['n_measured_dy']}, sigma {r['dy_sigma']:.1f} / raw "
+                             f"{r['dy_sigma_raw']:.1f})" for r in result)
+            m = result.meta
+            if m.get("pair_n"):
+                note = (f"same stars in different exposures: dy rms {m['pair_rms_raw']:.1f} px raw, "
+                        f"{m['pair_rms_corrected']:.1f} px corrected (N={m['pair_n']}); ") + note
+            rejected = [int(r["sca"]) for r in result if r["status"] == "rejected"]
+            if rejected:
+                note = f"REJECTED (no correction, raw sigma): SCA {rejected}; " + note
             rows.append(status_row("tracecal", direct_catalog, offsets_file, "completed", note or "no calibrators"))
         except Exception as exc:  # noqa: BLE001
             rows.append(status_row("tracecal", direct_catalog, offsets_file, "error", f"{exc}; {traceback.format_exc(limit=2)}"))
-        if gcfg_raw.get("trace", {}).get("apply_self_calibration", False) and offsets_file.exists():
-            trace_cfg["offsets_file"] = str(offsets_file)
+        if offsets_file.exists():
+            trace_cfg["offsets_file"], trace_cfg["offsets_apply"] = str(offsets_file), apply_tracecal
 
     # -- contamination model ---------------------------------------------------
     zeropoint = float(config.get("imaging", {}).get("source_detection", {}).get("zeropoint_ab", 26.435))
@@ -160,8 +169,10 @@ def run_grism_group(group_manifest, output_root, config: dict, step: str = "all"
         counts = {}
         for r in results:
             counts[r["status"]] = counts.get(r["status"], 0) + 1
+        note = ", ".join(f"{k}={v}" for k, v in sorted(counts.items()))
+        roll_note = write_roll_check(results, dirs["extract2d"] / "roll_check.ecsv")
         rows.append(status_row("extract2d", direct_catalog, dirs["extract2d"], "error" if counts.get("error") else "completed",
-                               ", ".join(f"{k}={v}" for k, v in sorted(counts.items()))))
+                               f"{note}; {roll_note}" if roll_note else note))
 
     # -- 1-D extraction ------------------------------------------------------
     if _enabled("extract1d", step):
@@ -178,8 +189,10 @@ def run_grism_group(group_manifest, output_root, config: dict, step: str = "all"
     line_path = dirs["line_search"] / "line_candidates.ecsv"
     if _enabled("line-search", step) and gcfg.line_search:
         files = sorted(dirs["extract1d"].glob("spec_1d_*.dat"))
-        estimator = str(gcfg_raw.get("line_search_quality", {}).get("estimator", "optimal"))
-        outs = map_workers(_line_search_chunk, [(c, estimator) for c in _chunks([str(p) for p in files], 500)], n_workers)
+        ls_cfg = gcfg_raw.get("line_search_quality", {})
+        estimator = str(ls_cfg.get("estimator", "optimal"))
+        edge_A = float(ls_cfg.get("edge_A", 500.0))
+        outs = map_workers(_line_search_chunk, [(c, estimator, edge_A) for c in _chunks([str(p) for p in files], 500)], n_workers)
         cand = [row for o in outs for row in o]
         names = ["ID", "file", "z", "anchor", "center_A", "fwhm_A", "snr", "line_flux", "n_lines", "partners", "score", "contam_frac"]
         cand_t = Table(rows=cand or None, names=names, dtype=[int, str, float, str, float, float, float, float, int, str, float, float])
@@ -192,9 +205,20 @@ def run_grism_group(group_manifest, output_root, config: dict, step: str = "all"
             cand_t[name] = [props.get(int(v), (np.nan,) * 3)[i] for v in cand_t["ID"]]
         # Quality flag: neighbours' spectra (often stars with deep absorption bands) are the main
         # source of false lines; on the self-consistent simulation these two cuts remove nearly all of them.
-        ls_cfg = gcfg_raw.get("line_search_quality", {})
         cand_t["clean"] = (np.nan_to_num(np.asarray(cand_t["contam_frac"], float), nan=1.0) < float(ls_cfg.get("max_contam_frac", 0.3))) & \
                           (np.asarray(cand_t["fwhm_A"], float) < float(ls_cfg.get("max_fwhm_A", 100.0)))
+        # ... and the exposures must agree on the lines (a split line fakes a doublet; a neighbour's
+        # line shows up in one exposure only, or off the trace).
+        roll_path = dirs["extract2d"] / "roll_check.ecsv"
+        if roll_path.exists():
+            from .rollcheck import BAD
+
+            rc = Table.read(roll_path, format="ascii.ecsv")
+            by_id = {int(r["ID"]): (str(r["roll_check"]), float(r["roll_shift_pix"])) for r in rc}
+            cand_t["roll_check"] = [by_id.get(int(v), ("", np.nan))[0] for v in cand_t["ID"]]
+            cand_t["roll_shift_pix"] = [by_id.get(int(v), ("", np.nan))[1] for v in cand_t["ID"]]
+            if ls_cfg.get("require_roll_consistency", True):
+                cand_t["clean"] &= ~np.isin(np.asarray(cand_t["roll_check"]), list(BAD))
         cand_t.write(line_path, format="ascii.ecsv", overwrite=True)
         rows.append(status_row("line-search", dirs["extract1d"], line_path, "completed", f"{len(cand)} candidates from {len(files)} spectra"))
 
@@ -402,19 +426,55 @@ def _extract1d_chunk(tasks: list[dict]) -> dict:
     return {"n_written": n}
 
 
+def write_roll_check(results, path) -> str:
+    """``roll_check.ecsv`` (one row per extracted source) from the extract2d results; returns a status note."""
+
+    from astropy.io import fits
+
+    from .extract2d import roll_row
+
+    rows = []
+    for r in results:
+        if r["status"] not in ("completed", "skipped_existing"):
+            continue
+        info = r if "roll_check" in r else None
+        if info is None:
+            try:
+                info = roll_row(fits.getheader(r["output_file"]))
+            except Exception:  # noqa: BLE001 - unreadable product: no row
+                continue
+        rows.append((int(r["source_id"]), info["n_frames"], info["roll_check"], info["roll_shift_pix"], info["roll_wave_um"]))
+    if not rows:
+        return ""
+    t = Table(rows=rows, names=["ID", "n_frames", "roll_check", "roll_shift_pix", "roll_wave_um"], dtype=[int, int, str, float, float])
+    t.sort("ID")
+    t.meta["comment"] = "do the exposures agree on the strongest line (grism/rollcheck.py); shifts in native pixels"
+    t.write(path, format="ascii.ecsv", overwrite=True)
+    status = np.asarray(t["roll_check"])
+    tested = np.isin(status, ["ok", "shift", "missing", "offtrace"])
+    shifts = np.asarray(t["roll_shift_pix"], float)[np.isin(status, ["ok", "shift"])]
+    note = "roll check: " + ", ".join(f"{k}={int((status == k).sum())}" for k in ("ok", "shift", "missing", "offtrace", "none", "single")
+                                      if (status == k).any())
+    if tested.any():
+        note += f"; flagged {np.isin(status, ['shift', 'missing', 'offtrace']).sum() / tested.sum():.0%} of tested"
+    if shifts.size:
+        note += f"; median |shift| {np.median(shifts):.1f} px"
+    return note
+
+
 def _line_search_chunk(task) -> list[tuple]:
     import re
     import warnings
 
     from .line_search import search_lines_in_file
 
-    paths, estimator = task
+    paths, estimator, edge_A = task
     rows = []
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         for path in paths:
             try:
-                best, _ = search_lines_in_file(path, estimator=estimator)
+                best, _ = search_lines_in_file(path, estimator=estimator, edge_A=edge_A)
             except Exception:  # noqa: BLE001
                 continue
             if best:

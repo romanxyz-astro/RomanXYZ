@@ -341,7 +341,7 @@ def _worker(task: dict) -> list[dict]:
                 hdul.writeto(output, overwrite=True)
                 print(f"ID{source_id}: {len(frames['fits'])} frames in {time.time() - t0:.3f}s")
                 out_rows.append({"source_id": source_id, "output_file": str(output), "status": "completed",
-                                 "notes": f"{len(frames['fits'])} frames coadded"})
+                                 "notes": f"{len(frames['fits'])} frames coadded", **roll_row(hdul[0].header)})
             except Exception as exc:  # noqa: BLE001 - recorded per source
                 handle.write(traceback.format_exc())
                 out_rows.append({"source_id": source_id, "output_file": str(output), "status": "error", "notes": str(exc)})
@@ -677,6 +677,9 @@ def _combine_2d_source(source_id, source_row, frames, config):
     groups = roll_groups(rolls)
     roll_of = {idx: r for r, members in enumerate(groups) for idx in members}
     combined, W, coverage, covx, covl, arr_w = _coadd(frames["fits"], wave_sample)
+    from .rollcheck import roll_consistency
+
+    line_check, roll_summary = roll_consistency(frames["fits"], getattr(config, "roll_check", None))
 
     stats_rows = []
     for idx, hdul in enumerate(frames["fits"]):
@@ -686,15 +689,22 @@ def _combine_2d_source(source_id, source_row, frames, config):
                            np.round(wave_sample_c[valid][0], 4) if np.any(valid) else np.nan,
                            np.round(wave_sample_c[valid][-1], 4) if np.any(valid) else np.nan,
                            float(hdul["WAVE"].header.get("SIGDYSYS", np.nan)), float(hdul["WAVE"].header.get("SIGDYPOS", np.nan)),
-                           float(rolls[idx]), int(roll_of[idx]), float(meta[idx].get("pa_disp", np.nan))))
+                           float(rolls[idx]), int(roll_of[idx]), float(meta[idx].get("pa_disp", np.nan)),
+                           line_check[idx]["line_shift_pix"], line_check[idx]["line_snr"], line_check[idx]["line_xcen_pix"]))
     stats = Table(rows=stats_rows, names=["index", "name", "sca", "x0", "y0", "DIFF_X", "DIFF_Y", "wave_0", "wave_1",
-                                          "sigma_dy_sys", "sigma_dy_pos", "roll", "roll_index", "pa_disp"])
+                                          "sigma_dy_sys", "sigma_dy_pos", "roll", "roll_index", "pa_disp",
+                                          "line_shift_pix", "line_snr", "line_xcen_pix"])
 
     hdu = fits.PrimaryHDU()
     hdu.header["RA0"] = (float(source_row["RA"]), "source RA [deg]")
     hdu.header["DEC0"] = (float(source_row["DEC"]), "source Dec [deg]")
     hdu.header["N_coadd"] = (n_frames, "Number of coadded frames")
     hdu.header["N_ROLL"] = (len(groups), "Number of roll angles (-ROLL<r> coadds)")
+    hdu.header["ROLLCHK"] = (roll_summary["status"], "exposures agree on the lines: ok/shift/missing/offtrace/none/single")
+    hdu.header["ROLLSHFT"] = (_card_value(roll_summary["max_shift_pix"]), "max |line shift| between exposures [pix]")
+    hdu.header["ROLLREF"] = (int(roll_summary["ref"]), "reference exposure of the line check (-1: none)")
+    hdu.header["ROLLWAVE"] = (_card_value(roll_summary["wave_A"] / 1e4 if np.isfinite(roll_summary["wave_A"]) else np.nan),
+                              "wavelength of the checked line [um]")
     hdu.header["PIPELINE"] = ("RomanXYZ", "reduction pipeline")
     hdu.header["PIPEVER"] = (__version__, "pipeline version")
     hdu.header["COMMENT"] = "RomanXYZ: Roman eXtraction by YZ"
@@ -740,6 +750,17 @@ def _combine_2d_source(source_id, source_row, frames, config):
 
 
 FRAME_EXTENSIONS = ("SPEC2D", "WHT2D", "COVX2D", "DQ2D", "LINE2D", "CONTAM2D", "CONTAMERR2D", "WAVE")
+
+
+def roll_row(header) -> dict:
+    """The roll-consistency summary of one 2-D product header, for ``roll_check.ecsv``."""
+
+    def num(key):
+        v = header.get(key)
+        return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else np.nan
+
+    return {"n_frames": int(header.get("N_COADD", 0)), "roll_check": str(header.get("ROLLCHK", "")),
+            "roll_shift_pix": num("ROLLSHFT"), "roll_wave_um": num("ROLLWAVE")}
 
 
 def _card_value(value):

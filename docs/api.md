@@ -127,7 +127,7 @@ common interface.
 | `trace(sca, x0, y0)` | `(dxs, dys, wavs)` on integer detector rows within `wave_range`, with offsets applied |
 | `trace_extent(sca, x, y)` | blue/red end points `(xb, yb, xr, yr)` for arrays of sources |
 | `dispersion(sca, x0, y0, wave_um=1.5)` | local dispersion, Å px⁻¹ |
-| `sigma_dy(sca)` | 1σ along-dispersion zero-point uncertainty (px): `dy_rms/√n` from the offsets when present, else `sigma_dy_pix` |
+| `sigma_dy(sca)` | 1σ along-dispersion zero-point uncertainty (px): from the `tracecal` table when one was read (`dy_sigma` / `dy_sigma_raw`), else `sigma_dy_pix` |
 
 **`class OpticalModelTrace(model_path=None, order="1", wave_step=0.0005, **kw)`**: the
 roman_disperser backend. `model_path=None` uses the delivery pinned by roman_disperser.
@@ -137,8 +137,10 @@ roman_disperser backend. `model_path=None` uses the delivery pinned by roman_dis
 the aXe backend. `conf(sca)` returns the parsed beam-A keywords; `sensitivity_file(sca)`
 returns the sensitivity file the conf refers to.
 
-**`class TraceOffsets`**: per-SCA linear corrections. `TraceOffsets.read(path)` reads
-`trace_offsets.ecsv`; `get(sca, x, y) -> (dx, dy)`; `dy_sigma(sca)`.
+**`class TraceOffsets`**: per-SCA linear corrections. `TraceOffsets.read(path, apply=True)` reads
+`trace_offsets.ecsv`; `rejected` and `small` SCAs get no correction, and `apply=False` keeps only
+the wavelength errors. Also `get(sca, x, y) -> (dx, dy)`, the `dy_sigma` dict, and `default_sigma`.
+`build_trace_model` takes `offsets_file` and `offsets_apply`.
 
 **`read_axe_conf(path) -> dict`**, **`sca_from_name(text) -> int | None`**.
 
@@ -180,7 +182,8 @@ instead (`extract2d.trace_continuum`).
   `frames` and `source_lists` are dicts keyed by grism file. Writes and returns the
   per-SCA offsets table.
 - **`select_calibrators(source_list, catalog, max_n=60, min_snr=50.0, max_flux_radius=2.5, isolation_pix=6.0, isolation_ratio=0.15) -> Table`**
-- **`measure_source(image, sca, x0, y0, trace_model, sensitivity, wave_fit=(1.1, 1.8), search=250.0) -> (dx, dy, n_rows)`**
+- **`measure_source(image, sca, x0, y0, trace_model, sensitivity, wave_fit=(1.1, 1.8), search=250.0) -> (dx, dy, n_rows)`**: `dy` is NaN when the best shift is at the search edge
+- **`solve_sca(x, y, dx, dy, max_rms_pix=15, min_keep_fraction=0.4, min_sources=3, min_apply_pix=5) -> dict`**: one SCA's field models, gate `status`, `dy_sigma`, `dy_sigma_raw`
 
 ## `romanxyz.grism.contamination`
 

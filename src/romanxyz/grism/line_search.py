@@ -154,8 +154,13 @@ def contamination_fraction(wave, total, contam, center, half_window: float = 100
     return c / max(t, c, 1e-6)
 
 
-def search_lines_in_file(path, min_snr: float = 5.0, estimator: str = "optimal"):
-    """Search the continuum-filtered (line_flux) spectrum of one estimator; flux in 1e-17 cgs/A."""
+def search_lines_in_file(path, min_snr: float = 5.0, estimator: str = "optimal", edge_A: float = 500.0):
+    """Search the continuum-filtered (line_flux) spectrum of one estimator; flux in 1e-17 cgs/A.
+
+    Peaks within ``edge_A`` of either end of the spectrum's usable range are not
+    lines: the continuum filter and the falling sensitivity leave residuals there
+    (as in :mod:`romanxyz.post.lineid`, whose edge zone is the same 0.05 um).
+    """
 
     wave, flux, error, total, contam, cov = read_1d_spectrum(path, estimator)
     ok = np.isfinite(flux) & np.isfinite(error) & (error > 0)
@@ -168,6 +173,8 @@ def search_lines_in_file(path, min_snr: float = 5.0, estimator: str = "optimal")
     adjacent = np.r_[np.diff(wave) < 1.5 * np.nanmedian(np.diff(wave)), False]
     cov = np.where(adjacent, np.nan_to_num(cov), 0.0)
     lines = process_spectrum(wave, flux, error, min_snr=min_snr, cov=cov)
+    lo, hi = float(wave.min()) + edge_A, float(wave.max()) - edge_A
+    lines = [ln for ln in lines if lo < ln[0] < hi]
     best = identify_redshift(wave, flux, error, lines, cov=cov)
     if best is not None:
         best["contam_frac"] = contamination_fraction(wave, total, contam, best["center_A"])
