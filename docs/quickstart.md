@@ -11,7 +11,7 @@ RomanXYZ uses [pixi](https://pixi.sh) for its environment:
 ```bash
 git clone <this repository> RomanXYZ && cd RomanXYZ
 pixi install          # environment, incl. roman_disperser from GitHub (pinned commit)
-pixi run hydrate      # roman_disperser optical model + sensitivity curves (~2 MB) -> data/roman_disperser/
+pixi run fetch-refdata      # roman_disperser optical model + sensitivity curves (~2 MB) -> data/roman_disperser/
 pixi run test
 ```
 
@@ -19,13 +19,13 @@ The trace and sensitivity models come from
 [`roman_disperser`](https://github.com/roman-grs-pit/roman_disperser). `pixi.toml`
 installs it from GitHub, pinned to the 0.15.0 release commit. Its reference data
 are pinned separately in `roman_disperser_data.lock`. The environment sets
-`ROMAN_DISPERSER_DATA=data/roman_disperser`, where `hydrate` puts them; `data/` is
+`ROMAN_DISPERSER_DATA=data/roman_disperser`, where `fetch-refdata` puts them; `data/` is
 git-ignored.
 
 The simulation scripts also need the source catalog and the PSF caches:
 
 ```bash
-pixi run hydrate-sim --sca 9     # catalog (155 MB) + order-0/1 PSFs for SCA 9 (240 MB); omit --sca for all 18 (4.4 GB)
+pixi run fetch-simdata --sca 9     # catalog (155 MB) + order-0/1 PSFs for SCA 9 (240 MB); omit --sca for all 18 (4.4 GB)
 ```
 
 Post-processing with EAZY photometric redshifts, and the placeholder spectral model,
@@ -66,7 +66,7 @@ roman_grism/
 ## 2. One-minute example
 
 ```bash
-pixi run hydrate-sim --sca 9
+pixi run fetch-simdata --sca 9
 pixi run python examples/quickstart/run_quickstart.py
 ```
 
@@ -93,7 +93,7 @@ pixi run python scripts/validation/make_injection_sim.py ../test_data/inject --s
 The image builder is a script in the roman_disperser repository, not part of the
 installed package, so this step needs a checkout (`git clone
 https://github.com/roman-grs-pit/roman_disperser.git ../roman_disperser`, then
-`pixi install && pixi run hydrate` there).
+`pixi install && pixi run fetch-refdata` there).
 
 ```bash
 cd ../roman_disperser

@@ -1,6 +1,6 @@
 """RomanXYZ quick start: simulate one SCA at two roll angles, reduce it step by step, and look at the products.
 
-    pixi run hydrate-sim --sca 9                          # once: roman_disperser catalog + PSFs for SCA 9
+    pixi run fetch-simdata --sca 9                          # once: roman_disperser catalog + PSFs for SCA 9
     pixi run python examples/quickstart/run_quickstart.py
 
 The input is a simulated pointing of one detector (SCA 9) observed at two roll

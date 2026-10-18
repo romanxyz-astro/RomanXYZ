@@ -43,8 +43,8 @@ from aXe configuration files for the Wang et al. (2022) simulations.
 ## Quick start
 
 ```bash
-pixi install && pixi run hydrate && pixi run test
-pixi run hydrate-sim --sca 9 && pixi run python examples/quickstart/run_quickstart.py   # ~1 min, one SCA
+pixi install && pixi run fetch-refdata && pixi run test
+pixi run fetch-simdata --sca 9 && pixi run python examples/quickstart/run_quickstart.py   # ~1 min, one SCA
 ```
 
 [examples/quickstart](examples/quickstart/README.md) simulates one detector at two roll

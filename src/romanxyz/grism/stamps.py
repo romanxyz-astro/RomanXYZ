@@ -207,7 +207,10 @@ def resample_psf(psf, os_in: int, os_out: int = 5, size_pix: int = 21):
 
 
 def line_psf(sca: int, x: float, y: float, lam_um: float, os_out: int = 5, size_pix: int = 21):
-    """roman_disperser's order-1 grism PSF at detector ``(x, y)`` (0-based) and ``lam_um``; ``None`` if not hydrated."""
+    """roman_disperser's order-1 grism PSF at detector ``(x, y)`` (0-based) and ``lam_um``.
+
+    ``None`` if the PSF cache was not fetched (``pixi run fetch-simdata``).
+    """
 
     key = ("psf", int(sca))
     if key not in _CACHE:
@@ -220,7 +223,7 @@ def line_psf(sca: int, x: float, y: float, lam_um: float, os_out: int = 5, size_
             path = Path(paths.psf_cache_dir()) / name
             if path.exists():
                 _CACHE[key] = psf_model.load_psf_payload(path, verbose=False)
-        except Exception:  # noqa: BLE001 - PSFs are optional (pixi run hydrate-sim)
+        except Exception:  # noqa: BLE001 - PSFs are optional (pixi run fetch-simdata)
             _CACHE[key] = None
     payload = _CACHE[key]
     if payload is None:

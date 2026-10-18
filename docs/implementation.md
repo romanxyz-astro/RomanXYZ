@@ -447,7 +447,7 @@ target in each exposure. The step runs with `--step stamps`, or within `all` whe
   | `SCI`, `VAR`, `DQ` | prepared image, `ERR²`, DQ (`DQ & 1` marks unusable pixels, including off-detector padding) |
   | `CONTAM`, `CONTAMERR` | the frame's contamination model and its 1σ error (§3.6) with the target's own order-1 trace removed, exactly as in `CONTAM2D` |
   | `CONT`, `CONTVAR` | the target's continuum: a strip of ±(25 + long_box/2) rows of `SCI − CONTAM` around the line is sampled along the trace (cubic spline, 0.25 px steps in cross-dispersion), filtered with SAPPHIRES's gapped running median (`trace_continuum`, the filter behind `LINE2D`) with the rows within ±`continuum_mask_rows` (20) of the line masked and interpolated across, and mapped back onto the native pixels. `CONTVAR` is the median-filtered variance × π/(2·short_box), the variance of a median of short_box samples; it is correlated along the trace |
-  | `PSF` | roman_disperser's order-1 grism PSF (STPSF `OVERDIST`) at `(xline, yline)` and λ, resampled to `psf_oversample` (5) samples per pixel over `psf_size_pix` (21) pixels, odd-sized, centred on the central sample, unit sum, not integrated over the pixel. Needs the PSF cache from `pixi run hydrate-sim`; left out otherwise |
+  | `PSF` | roman_disperser's order-1 grism PSF (STPSF `OVERDIST`) at `(xline, yline)` and λ, resampled to `psf_oversample` (5) samples per pixel over `psf_size_pix` (21) pixels, odd-sized, centred on the central sample, unit sum, not integrated over the pixel. Needs the PSF cache from `pixi run fetch-simdata`; left out otherwise |
 
 - **Geometry**, per stamp (`STAMPS` table):
   - J, the direct image's d(ξ, η)/d(x, y) at the source (`jac11..22`, arcsec px⁻¹; ξ east, η north);

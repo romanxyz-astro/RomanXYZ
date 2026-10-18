@@ -18,7 +18,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("out_dir")
     ap.add_argument("pointing_dirs", nargs="+")
-    ap.add_argument("--catalog-dir", default=None, help="roman_disperser catalog directory (default: its hydrated data)")
+    ap.add_argument("--catalog-dir", default=None, help="roman_disperser catalog directory (default: its fetched data)")
     args = ap.parse_args()
     if args.catalog_dir is None:
         from roman_disperser import paths

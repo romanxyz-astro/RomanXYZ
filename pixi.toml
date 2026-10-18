@@ -9,13 +9,13 @@ test = "pytest -q tests"
 romanxyz = "python -m romanxyz.cli"
 # roman_disperser reference data at the versions pinned in roman_disperser_data.lock.
 # The pipeline needs only the optical model and the sensitivity curves (~2 MB).
-hydrate = "roman-disperser-hydrate --dest $ROMAN_DISPERSER_DATA --lock roman_disperser_data.lock --only optical_model,sensitivities"
+fetch-refdata = "roman-disperser-hydrate --dest $ROMAN_DISPERSER_DATA --lock roman_disperser_data.lock --only optical_model,sensitivities"
 # Simulations (scripts/validation, scripts/prepare_rdsim.py) also need the source
 # catalog (155 MB) and PSF caches (240 MB per SCA; append e.g. `--sca 9`).
-hydrate-sim = "roman-disperser-hydrate --dest $ROMAN_DISPERSER_DATA --lock roman_disperser_data.lock --only catalog,psf"
+fetch-simdata = "roman-disperser-hydrate --dest $ROMAN_DISPERSER_DATA --lock roman_disperser_data.lock --only catalog,psf"
 
 [activation.env]
-# Where roman_disperser looks for its reference data (filled by `pixi run hydrate`).
+# Where roman_disperser looks for its reference data (filled by `pixi run fetch-refdata`).
 ROMAN_DISPERSER_DATA = "$PIXI_PROJECT_ROOT/data/roman_disperser"
 
 [dependencies]

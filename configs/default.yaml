@@ -129,7 +129,7 @@ grism:
     size_pix: 51                # odd; native detector pixels
     continuum_mask_rows: 20     # rows masked around the line when filtering the continuum (extended sources)
     min_valid_frac: 0.5
-    psf: true                   # needs the PSF cache (pixi run hydrate-sim); skipped if absent
+    psf: true                   # needs the PSF cache (pixi run fetch-simdata); skipped if absent
     psf_oversample: 5           # odd
     psf_size_pix: 21            # odd; native pixels
     quicklook: true             # per-roll line-centred coadds (QL_*)

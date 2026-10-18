@@ -3,7 +3,7 @@
 A one-minute, end-to-end run of RomanXYZ on a small simulated data set.
 
 ```bash
-pixi run hydrate-sim --sca 9                             # once: roman_disperser catalog + PSFs for SCA 9 (~400 MB)
+pixi run fetch-simdata --sca 9                             # once: roman_disperser catalog + PSFs for SCA 9 (~400 MB)
 pixi run python examples/quickstart/run_quickstart.py
 ```
 
