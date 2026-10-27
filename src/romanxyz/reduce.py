@@ -15,8 +15,15 @@ from .parallel import default_workers
 
 def scan(config: dict) -> dict:
     output_root = Path(config["output_root"])
-    manifest = assign_groups(scan_rate_files(config["input_roots"], config.get("file_patterns")),
-                             radius_arcmin=float(config.get("grouping", {}).get("radius_arcmin", 30.0)))
+    found = scan_rate_files(config["input_roots"], config.get("file_patterns"))
+    if len(found) == 0:
+        roots = config["input_roots"] if isinstance(config["input_roots"], (list, tuple)) else [config["input_roots"]]
+        lines = [f"  {r}  ({'exists' if Path(str(r)).expanduser().is_dir() else 'NO SUCH DIRECTORY'})" for r in roots] or ["  (none)"]
+        raise ValueError("No input images found.\ninput_roots (relative paths are taken from the config file's folder):\n"
+                         + "\n".join(lines) + f"\nfile_patterns: {list(config.get('file_patterns') or [])} (searched recursively)")
+    manifest = assign_groups(found,
+                             radius_arcmin=float(config.get("grouping", {}).get("radius_arcmin", 30.0)),
+                             mode=str(config.get("grouping", {}).get("mode", "auto")))
     return write_group_products(manifest, output_root)
 
 

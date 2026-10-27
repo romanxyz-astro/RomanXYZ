@@ -310,3 +310,47 @@ def test_optical_model_path_per_sca(tmp_path):
         assert all(np.allclose(u, v) for u, v in zip(a, b))
     with pytest.raises(FileNotFoundError):
         per.trace(5, 1500.0, 2500.0)
+
+
+def test_tracecal_measures_trace_offset_beyond_old_window():
+    """A star whose trace sits 10 px across the dispersion from the model, with a 30 px wavelength zero-point offset, is measured."""
+
+    from scipy.special import erf
+
+    from romanxyz.grism.sensitivity import Sensitivity
+    from romanxyz.grism.trace import build_trace_model
+
+    tm, sens = build_trace_model({"backend": "optical_model"}), Sensitivity({"backend": "optical_model"})
+    wide = build_trace_model({"backend": "optical_model", "wave_range_um": (0.75, 2.2)})
+    sca, x0, y0, off_x, off_y = 9, 2000.0, 1500.0, 10.0, 30.0
+    dxs, dys, wavs = wide.trace(sca, x0, y0)
+    img = np.random.default_rng(0).normal(0, 0.01, (4088, 4088)).astype(np.float32)
+    rows = np.rint(y0 + dys).astype(int)
+    wavs = np.interp(dys - off_y, dys, wavs)                  # zero-point offset: row y shows the model's wavelength at y - off_y
+    flux = 2e-17 * 3e18 / (wavs * 1e4) ** 2 * sens(sca, wavs) * np.abs(np.gradient(wavs)) * 1e4 * 50   # bright flat-f_nu star
+    for r, x, f in zip(rows, x0 + dxs + off_x, flux):
+        cols = int(np.rint(x)) + np.arange(-6, 7)
+        w = 0.5 * (erf((cols + 0.5 - x) / np.sqrt(2)) - erf((cols - 0.5 - x) / np.sqrt(2)))
+        if 0 <= r < 4088:
+            img[r, cols] += f * w
+    dx, dy, n = tracecal.measure_source(img, sca, x0, y0, tm, sens)
+    assert dx == pytest.approx(off_x, abs=0.2) and dy == pytest.approx(off_y, abs=1.5) and n >= 20
+
+
+def test_grouping_auto_falls_back_to_position_when_labels_split_kinds():
+    """Real L2 labels include the visit: a direct image and its grism exposures in different visits must not split."""
+
+    from astropy.table import Table
+
+    from romanxyz.grouping import assign_groups
+
+    def manifest(fields, kinds, ras):
+        return Table({"field": fields, "kind": kinds, "ra_center": ras, "dec_center": [0.0] * len(ras)})
+
+    split = manifest(["P1_V1", "P1_V2"], ["direct", "grism"], [10.0, 10.01])
+    assert len(set(assign_groups(split)["group_id"])) == 1                       # auto: by position
+    assert len(set(assign_groups(split, mode="label")["group_id"])) == 2
+    both = manifest(["A", "A", "B", "B"], ["direct", "grism", "direct", "grism"], [10.0, 10.0, 10.01, 10.01])
+    assert sorted(set(assign_groups(both)["group_id"])) == ["group_001_A", "group_002_B"]   # labels kept when complete
+    far = manifest(["P1_V1", "P1_V2", "P2_V1"], ["direct", "grism", "direct"], [10.0, 10.0, 50.0])
+    assert len(set(assign_groups(far)["group_id"])) == 2                          # position: two fields stay apart

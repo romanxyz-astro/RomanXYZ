@@ -93,7 +93,9 @@ class TraceOffsets:
             sca = int(row["sca"])
             if new_format:
                 use = apply and str(row["status"]) in ("linear", "constant")
-                dys[sca] = float(row["dy_sigma"] if use else row["dy_sigma_raw"])
+                sig = float(row["dy_sigma"] if use else row["dy_sigma_raw"])
+                if np.isfinite(sig):             # no measurement at all: the default applies
+                    dys[sca] = sig
                 if not use:
                     continue
             elif not apply:

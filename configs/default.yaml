@@ -7,7 +7,8 @@ file_patterns: ["*_slitless_final.fits", "*_direct_final.fits", "*_cal.asdf", "*
 n_workers: null          # null = half the cores
 
 grouping:
-  radius_arcmin: 30.0    # only used when files carry no field label
+  mode: auto             # label | position | auto: by field label unless a group would lack grism or direct exposures
+  radius_arcmin: 30.0    # friends-of-friends radius when grouping by sky position
 
 asdf:
   # romancal / I-Sim L2 inputs are in DN/s; the gain comes from the CRDS reference
@@ -117,7 +118,8 @@ grism:
     min_snr: 50.0
     max_sources: 60
     min_sources: 3
-    search_pix: 250
+    search_pix: 250             # along the dispersion (wavelength zero point), px
+    search_x_pix: 15            # across the dispersion, px
     max_rms_pix: 15.0           # gate: reject an SCA whose calibrators scatter more than this about the field model
     min_keep_fraction: 0.4      # gate: ... or when fewer than this fraction of the measured calibrators survive clipping
     min_apply_pix: 5.0          # apply only offsets larger than this (robust rms); exact models give 2-3 px (estimator bias)

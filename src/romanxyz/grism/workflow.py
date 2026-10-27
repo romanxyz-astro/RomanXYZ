@@ -21,7 +21,6 @@ Steps (``--step`` selects one; ``all`` runs them in order)::
 
 from __future__ import annotations
 
-import traceback
 from pathlib import Path
 
 import numpy as np
@@ -29,7 +28,7 @@ from astropy.table import Table
 
 from ..io import read_exposure, write_exposure
 from ..parallel import map_workers
-from ..status import status_row, write_status
+from ..status import error_note, status_row, write_status
 from .config import build_grism_config
 
 VALID_STEPS = ["prepare", "source-lists", "tracecal", "contamination", "extract2d", "extract1d", "line-search", "stamps", "linemaps", "plots", "all"]
@@ -132,7 +131,7 @@ def run_grism_group(group_manifest, output_root, config: dict, step: str = "all"
                 note = f"REJECTED (no correction, raw sigma): SCA {rejected}; " + note
             rows.append(status_row("tracecal", direct_catalog, offsets_file, "completed", note or "no calibrators"))
         except Exception as exc:  # noqa: BLE001
-            rows.append(status_row("tracecal", direct_catalog, offsets_file, "error", f"{exc}; {traceback.format_exc(limit=2)}"))
+            rows.append(status_row("tracecal", direct_catalog, offsets_file, "error", error_note(exc)))
         if offsets_file.exists():
             trace_cfg["offsets_file"], trace_cfg["offsets_apply"] = str(offsets_file), apply_tracecal
 
@@ -329,7 +328,7 @@ def _prepare_worker(task: dict) -> dict:
         write_exposure(exposure, out, history=history)
         return {"input": task["filepath"], "output": str(out), "status": "completed", "notes": "; ".join(history)}
     except Exception as exc:  # noqa: BLE001
-        return {"input": task["filepath"], "output": str(out), "status": "error", "notes": f"{exc}; {traceback.format_exc(limit=3)}"}
+        return {"input": task["filepath"], "output": str(out), "status": "error", "notes": error_note(exc)}
 
 
 def _source_list_worker(task: dict) -> dict:
@@ -347,7 +346,7 @@ def _source_list_worker(task: dict) -> dict:
         n = len(Table.read(path, format="ascii.ecsv"))
         return {"input": task["prepared"], "output": str(path), "status": "completed", "notes": f"{n} sources with trace coverage"}
     except Exception as exc:  # noqa: BLE001
-        return {"input": task["prepared"], "output": task["output"], "status": "error", "notes": f"{exc}; {traceback.format_exc(limit=3)}"}
+        return {"input": task["prepared"], "output": task["output"], "status": "error", "notes": error_note(exc)}
 
 
 def _contam_worker(task: dict) -> dict:
@@ -390,7 +389,7 @@ def _contam_worker(task: dict) -> dict:
                 "notes": f"model total {model.sum():.1f} e-/s; {int(np.sum(spectra['morph']))} with morphology, "
                          f"{int(np.sum(spectra['refined']))} refined"}
     except Exception as exc:  # noqa: BLE001
-        return {"input": task["prepared"], "output": str(out), "status": "error", "notes": f"{exc}; {traceback.format_exc(limit=3)}"}
+        return {"input": task["prepared"], "output": str(out), "status": "error", "notes": error_note(exc)}
 
 
 def spectra_path(prepared) -> Path:

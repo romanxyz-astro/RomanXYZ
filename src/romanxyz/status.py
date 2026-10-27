@@ -47,3 +47,11 @@ def step_succeeded(path: str | Path, step: str) -> bool:
     table = read_status(path)
     rows = [row for row in table if str(row["step"]) == step]
     return bool(rows) and all(str(row["status"]) in {"completed", "skipped_existing"} for row in rows)
+
+
+def error_note(exc) -> str:
+    """Status note of a failed step: the exception first, then the innermost frames (where it happened)."""
+
+    import traceback
+
+    return f"{type(exc).__name__}: {exc} | " + traceback.format_exc(limit=-3).replace("\n", " ")

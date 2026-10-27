@@ -477,9 +477,9 @@ def _worker(task: dict) -> list[dict]:
             write_stamp_product(path, sid, z, task["rows"][sid], res["stamps"], task["cfg"])
             out.append({"source_id": sid, "output_file": str(path), "status": "completed", "notes": f"{len(res['stamps'])} stamps"})
         except Exception as exc:  # noqa: BLE001 - recorded per source
-            import traceback
+            from ..status import error_note
 
-            out.append({"source_id": sid, "output_file": str(path), "status": "error", "notes": f"{exc}; {traceback.format_exc(limit=3)}"})
+            out.append({"source_id": sid, "output_file": str(path), "status": "error", "notes": error_note(exc)})
     return out
 
 

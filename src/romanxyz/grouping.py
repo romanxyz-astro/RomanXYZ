@@ -11,12 +11,27 @@ import numpy as np
 from astropy.table import Table
 
 
-def assign_groups(manifest: Table, radius_arcmin: float = 30.0) -> Table:
+def assign_groups(manifest: Table, radius_arcmin: float = 30.0, mode: str = "auto") -> Table:
+    """Group exposures: by their ``field`` label, or by sky position (friends of friends within ``radius_arcmin``).
+
+    ``mode``: ``label`` (files without a label go by position), ``position`` (always by position), or ``auto``
+    (the default): by label, unless that leaves a group with grism exposures but no direct image, or the reverse;
+    real L2 labels include the observation and visit, so a direct image and its grism exposures taken in
+    different visits would otherwise be separated.
+    """
+
     manifest = manifest.copy()
     if len(manifest) == 0:
         raise ValueError("No rate images found: check input_roots / file_patterns")
+    by_position = mode == "position"
+    if mode == "auto":
+        kinds = {}
+        for f, k in zip(manifest["field"], manifest["kind"]):
+            if str(f):
+                kinds.setdefault(str(f), set()).add("direct" if str(k) == "direct" else "spectral")
+        by_position = any(len(v) < 2 for v in kinds.values()) and len(set().union(*kinds.values())) == 2
     labels = np.array([""] * len(manifest), dtype=object)
-    has_field = np.array([bool(str(v)) for v in manifest["field"]], dtype=bool)
+    has_field = np.array([bool(str(v)) and not by_position for v in manifest["field"]], dtype=bool)
     labels[has_field] = [str(v) for v in manifest["field"][has_field]]
     rest = np.where(~has_field)[0]
     if rest.size:

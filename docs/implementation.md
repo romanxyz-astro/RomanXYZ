@@ -171,9 +171,13 @@ This step measures how far the trace model is off, using the science exposures t
   ≥ 95 % of the trace on the detector, and no other source within 6 px in x and 900 px
   in y brighter than 15 % of the calibrator (its trace would overlap). The brightest
   `max_sources` per frame are used.
-- **dx**: Gaussian fit (with linear background) to the cross-dispersion profile, ±6 px
-  around the model trace, on every fourth row between 1.1 and 1.8 µm. The offset is
-  the median of at least 20 accepted centroids.
+- **dx**: a coarse offset first, the peak of the frame's median along the model path within
+  ±`search_x_pix` (15 px). Then a Gaussian fit (with linear background) to the
+  cross-dispersion profile, ±6 px around the model trace plus that offset, on every fourth
+  row between 1.1 and 1.8 µm. The offset is the median of at least 20 accepted centroids.
+- Calibrators whose measurement fails are kept, as NaN. The table meta records
+  `n_calibrators`, `n_measured_dx` and `n_measured_dy`, so that "no stars" can be told
+  apart from "stars, but not where the model puts them".
 - **dy** (wavelength zero point): the observed along-trace count profile (±3 px) is
   fitted with `S(λ(y − shift))·dλ/dy·(a + bλ)` on a 2 px grid over ±`search_pix`,
   then refined in 0.25 px steps. The

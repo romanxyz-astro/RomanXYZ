@@ -77,8 +77,12 @@ def select_calibrators(source_list: Table, catalog: Table, max_n: int = 60, min_
     return Table(arr, names=["ID", "x0", "y0", "flux"], dtype=[int, float, float, float])
 
 
-def measure_source(image, sca, x0, y0, trace_model, sensitivity, wave_fit=(1.1, 1.8), search=250.0):
-    """Return ``(dx, dy, n_rows)`` for one calibrator (model offsets are ignored here)."""
+def measure_source(image, sca, x0, y0, trace_model, sensitivity, wave_fit=(1.1, 1.8), search=250.0, search_x: int = 15):
+    """Return ``(dx, dy, n_rows)`` for one calibrator (model offsets are ignored here).
+
+    ``dx``: first a coarse offset, the peak of the median of the frame along the model path within
+    ``+-search_x`` px, then Gaussian centres of every fourth row around the model path plus that offset.
+    """
 
     from scipy.optimize import curve_fit
 
@@ -89,9 +93,16 @@ def measure_source(image, sca, x0, y0, trace_model, sensitivity, wave_fit=(1.1, 
     npix = image.shape[0]
     xt, yt = x0 + dxs, y0 + dys
     ok = (yt >= 4) & (yt <= npix - 5) & (xt >= 12) & (xt <= npix - 13)
+    ok &= (xt >= 12 + search_x) & (xt <= npix - 13 - search_x)
     sel = ok & (wavs >= wave_fit[0]) & (wavs <= wave_fit[1])
+    if sel.sum() < 20:
+        return np.nan, np.nan, 0
+    offs = np.arange(-search_x, search_x + 1)
+    stack = np.nanmedian(np.asarray(image, float)[np.rint(yt[sel]).astype(int)[:, None],
+                                                  np.rint(xt[sel]).astype(int)[:, None] + offs[None, :]], axis=0)
+    coarse = float(offs[int(np.nanargmax(stack))]) if np.isfinite(stack).any() else 0.0
     centers = []
-    for xi, yi in zip(xt[sel][::4], yt[sel][::4]):
+    for xi, yi in zip(xt[sel][::4] + coarse, yt[sel][::4]):
         xx = np.arange(int(round(xi)) - 6, int(round(xi)) + 7)
         v = np.asarray(image[int(round(yi)), xx], dtype=float)
         if not np.all(np.isfinite(v)):
@@ -101,7 +112,7 @@ def measure_source(image, sca, x0, y0, trace_model, sensitivity, wave_fit=(1.1, 
         except Exception:  # noqa: BLE001
             continue
         if p[0] > 0 and 0.4 < abs(p[2]) < 3 and abs(p[1]) < 4:
-            centers.append(p[1])
+            centers.append(p[1] + coarse)
     if len(centers) < 20:
         return np.nan, np.nan, len(centers)
     dx = float(np.median(centers))
@@ -142,11 +153,10 @@ def _calibrate_frame(task: dict) -> list[tuple]:
     image = fits.getdata(task["frame"], "SCI")
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        for row in cals:
+        for row in cals:   # failed measurements are kept as NaN: "found stars, could not measure them" is a diagnosis
             dx, dy, n = measure_source(image, sca, row["x0"], row["y0"], task["trace"], task["sens"],
-                                       search=float(config.get("search_pix", 250.0)))
-            if np.isfinite(dx):
-                rows.append((sca, int(row["ID"]), row["x0"], row["y0"], dx, dy, n))
+                                       search=float(config.get("search_pix", 250.0)), search_x=int(config.get("search_x_pix", 15)))
+            rows.append((sca, int(row["ID"]), row["x0"], row["y0"], dx, dy, n))
     return rows
 
 
@@ -288,5 +298,8 @@ def calibrate_traces(frames: dict[str, Path], source_lists: dict[str, Path], cat
     table.meta["model"] = "offset = c0 + cx * x/4088 + cy * y/4088 (pixels)"
     table.meta["gate"] = gate
     table.meta.update(_pair_check(src, applied))
+    table.meta["n_calibrators"] = len(src)
+    table.meta["n_measured_dx"] = int(np.isfinite(np.asarray(src["dx"], float)).sum()) if len(src) else 0
+    table.meta["n_measured_dy"] = int(np.isfinite(np.asarray(src["dy"], float)).sum()) if len(src) else 0
     table.write(output_path, format="ascii.ecsv", overwrite=True)
     return table

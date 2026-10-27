@@ -22,20 +22,41 @@ def say(ok, text):
 
 run = Path(sys.argv[1])
 print(f"== {run}")
+n_grism = len(list((run / "grism" / "prepared").glob("*_prep.fits")))
+n_direct = len(list((run / "imaging" / "prepared").glob("*.fits")))
+say(n_grism > 0 and n_direct > 0, f"exposures in this group: {n_grism} grism, {n_direct} direct"
+    + ("" if n_grism and n_direct else "  -- a group needs both; check grouping (grouping.mode) and the files' kind"))
 for chain in ("imaging", "grism"):
     for f in sorted((run / chain / "status").glob("*.ecsv")):
         t = Table.read(f, format="ascii.ecsv")
         c = Counter(str(s) for s in t["status"])
-        bad = {k: v for k, v in c.items() if k not in ("completed", "skipped_existing")}
+        bad = {k: v for k, v in c.items() if k not in ("completed", "skipped_existing", "skipped")}
         say(not bad, f"{f.stem}: {dict(c)}")
-        for r in t[[str(s) not in ("completed", "skipped_existing") for s in t["status"]]][:3]:
-            print(f"          {r['input_file']}: {str(r['notes'])[:200]}")
+        for r in t[[str(s) not in ("completed", "skipped_existing", "skipped") for s in t["status"]]][:3]:
+            print(f"          {Path(str(r['input_file'])).name}: {str(r['notes'])[:400]}")
 
 off = run / "grism" / "tracecal" / "trace_offsets.ecsv"
 if off.exists():
     t = Table.read(off, format="ascii.ecsv")
     print("-- tracecal")
-    if "status" in t.colnames:
+    n_cal, n_dx, n_dy = (t.meta.get(k) for k in ("n_calibrators", "n_measured_dx", "n_measured_dy"))
+    if n_cal is not None:
+        print(f"        calibrator stars: {n_cal} selected, {n_dx} measured across the dispersion, {n_dy} along it")
+    if n_cal == 0:
+        say(False, "NO STARS: no bright, compact, isolated source with S/N >= grism.tracecal.min_snr on the grism frames. "
+            "Nothing is wrong with the model; this field cannot calibrate it. Lower grism.tracecal.min_snr (e.g. 20), "
+            "or rely on a stellar/calibration field")
+    elif n_cal and not n_dx:
+        say(False, "STARS FOUND BUT NOT MEASURED: none of their traces is within grism.tracecal.search_x_pix (15 px) across "
+            "the dispersion of where the model puts it. Look at grism/plots; the pre-flight model (or the direct-to-grism "
+            "astrometry) may be far off. Raise search_x_pix, or rebuild the model (section 5)")
+    elif n_dx and not n_dy:
+        say(False, "TRACES FOUND BUT NO WAVELENGTH ZERO POINT: the along-dispersion fit hit the search edge "
+            "(grism.tracecal.search_pix, 250 px). Raise search_pix, or rebuild the model (section 5)")
+    if len(t) == 0:
+        if n_cal is None:
+            say(False, "no SCA had enough calibrator stars: no correction, default wavelength error")
+    elif "status" in t.colnames:
         st = Counter(str(s) for s in t["status"])
         say("rejected" not in st, f"SCA gate: {dict(st)}" + (f"; rejected: {list(t['sca'][t['status'] == 'rejected'])}" if "rejected" in st else ""))
         lin = t[np.isin(t["status"], ["linear", "constant"])]

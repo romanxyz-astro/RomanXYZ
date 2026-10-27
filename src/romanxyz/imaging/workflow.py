@@ -18,7 +18,6 @@ data; per-exposure catalogs are merged on the sky instead.
 
 from __future__ import annotations
 
-import traceback
 from pathlib import Path
 
 import numpy as np
@@ -26,7 +25,7 @@ from astropy.table import Table, vstack
 
 from ..io import read_exposure, write_exposure
 from ..parallel import map_workers
-from ..status import status_row, write_status
+from ..status import error_note, status_row, write_status
 
 VALID_STEPS = ["prepare", "astrometry", "catalog", "all"]
 
@@ -140,7 +139,7 @@ def _prepare_worker(task: dict) -> dict:
         write_exposure(exposure, out, history=notes)
         return {"input": task["filepath"], "output": str(out), "status": "completed", "notes": "; ".join(notes)}
     except Exception as exc:  # noqa: BLE001 - recorded in the status table
-        return {"input": task["filepath"], "output": str(out), "status": "error", "notes": f"{exc}; {traceback.format_exc(limit=2)}"}
+        return {"input": task["filepath"], "output": str(out), "status": "error", "notes": error_note(exc)}
 
 
 def recurring_hot_pixel_files(table: Table, out_dir: Path, art: dict, config: dict, kind: str) -> dict:
@@ -251,7 +250,7 @@ def _catalog_worker(task: dict) -> dict:
         n = len(Table.read(out, format="ascii.ecsv"))
         return {"input": task["prepared"], "output": str(out), "status": "completed", "notes": f"{n} sources"}
     except Exception as exc:  # noqa: BLE001
-        return {"input": task["prepared"], "output": str(out), "status": "error", "notes": f"{exc}; {traceback.format_exc(limit=2)}"}
+        return {"input": task["prepared"], "output": str(out), "status": "error", "notes": error_note(exc)}
 
 
 def merge_catalogs(paths: list[str], pair_keys: list[str], match_arcsec: float = 0.25) -> Table:
