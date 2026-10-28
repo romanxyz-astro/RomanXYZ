@@ -14,7 +14,8 @@
                          covariances, DQ, wavelengths with the trace Jacobian (WAVE-i); 1-D boxcar + optimal
     stamps/, linemaps/   emission-line stamps and maps of the confident emitters (when stamps are enabled)
     vi/                  VI pages of the confident emitters, common lines labelled
-    science/             line_stack.png, examples.png, broad_lines.png, rotation_curves.png (+ .ecsv)
+    science/             line_stack.png, examples.png ([OIII] + Halpha galaxies) + examples_rotation.png (their rotation
+                         curves), broad_lines.png, rotation_curves.png (+ .ecsv)
     quality/             quality.txt / .json, trace_performance.png, distortion.png, centring_test.ecsv, tracecal tables
 
 Re-run any time (``romanxyz make-products``); the folder is rebuilt.
@@ -194,7 +195,12 @@ def make_products(group_dir, config: dict, manifest=None, n_workers: int = 1, lo
     # -- quick science --------------------------------------------------------------
     if len(conf):
         sc.line_stack_figure(group, conf, d["science"] / "line_stack.png", dpi=int(cfg["dpi"]))
-        vi_page(group, [entry(r) for r in conf[:6]], d["science"] / "examples.png", dpi=int(cfg["dpi"]), catalog=cat)
+        pairs = sc.oiii_halpha_pairs(group, cand, cat)
+        pairs.write(d["catalogs"] / "oiii_halpha_pairs.ecsv", format="ascii.ecsv", overwrite=True)
+        if not sc.oiii_halpha_figure(group, pairs, cat, d["science"] / "examples.png", dpi=int(cfg["dpi"])):
+            vi_page(group, [entry(r) for r in conf[:3]], d["science"] / "examples.png", dpi=int(cfg["dpi"]), catalog=cat)
+        sc.rotation_companion_figure(group, pairs, cat, d["science"] / "examples_rotation.png", dpi=int(cfg["dpi"]))
+        notes["oiii_halpha_pairs"] = len(pairs)
         fig, rc = sc.rotation_curves(group, conf, cat, d["science"] / "rotation_curves.png", dpi=int(cfg["dpi"]))
         rc.write(d["science"] / "rotation_curves.ecsv", format="ascii.ecsv", overwrite=True)
     if cand is not None and len(cand):
@@ -248,7 +254,7 @@ The configuration used is in `config_used.yaml`.
 | `spectra/1d/` | 1-D spectra (`wavelength_um`, boxcar `flux`/`fluxerr`/`line_flux`/`contam`/`flux_cov`, the same with `_opt` for the optimal extraction, `contam_err`) |
 | `stamps/`, `linemaps/` | emission-line stamps (native pixels, per exposure) and line maps of the confident emitters |
 | `vi/` | VI pages of the confident emitters (best first, 5 per page): direct stamp, each exposure and the coadd in 2-D, 1-D; the measured line red, common lines at its z labelled |
-| `science/` | `line_stack.png` (spectra sorted by z, lines dark, z histogram inset), `examples.png`, `broad_lines.png`, `rotation_curves.png` + `.ecsv` |
+| `science/` | `line_stack.png` (spectra sorted by z, lines dark, z histogram inset), `examples.png` (resolved galaxies with [OIII]5008 and Halpha each detected in every exposure at the rest-frame wavelength ratio; list in `catalogs/oiii_halpha_pairs.ecsv`), `examples_rotation.png` (their quick rotation curves from both lines, with the shift the morphology alone would produce), `broad_lines.png`, `rotation_curves.png` + `.ecsv` |
 | `quality/` | `quality.txt` / `.json` (per SCA: trace residuals, wavelength error in px and A, centring test), `trace_performance.png`, `distortion.png`, `centring_test.ecsv`, the tracecal tables, `status_summary.txt` |
 
 ## 2-D product planes (`spectra/2d/*.fits`)

@@ -5,6 +5,8 @@
 * :func:`broad_line_candidates`: intrinsic FWHM 1000-5000 km/s (line-spread function and source size removed),
   compact, on its own continuum, seen in every exposure, not on halos, not shaped like a bright star's zeroth
   order -- AGN candidates for VI;
+* :func:`oiii_halpha_pairs` / :func:`oiii_halpha_figure`: resolved galaxies with [OIII]5008 and Halpha both
+  detected on their own, at the rest-frame wavelength ratio; the quick-look page (``examples.png``);
 * :func:`rotation_curves`: for extended emitters with a bright line, the line centre in each cross-dispersion
   row of the coadd (a velocity gradient across the dispersion tilts the line), as velocity vs offset.
 """
@@ -249,3 +251,344 @@ def rotation_curves(group: Path, emitters: Table, catalog: Table, out: Path, n: 
     fig.savefig(out, dpi=dpi)
     plt.close(fig)
     return out, tab
+
+
+#: [OIII]5008 / Halpha observed-wavelength ratio: fixed for any redshift, independent of the zero point
+RATIO_OIII_HA = REST_LINES["OIII5007"] / REST_LINES["Ha"]
+
+
+def _line_centroid(w, f, lam, half_A: float = 35.0):
+    sel = np.abs(w - lam) <= half_A
+    y = np.clip(np.nan_to_num(f[sel]), 0, None)
+    return float(np.sum(w[sel] * y) / y.sum()) if sel.any() and y.sum() > 0 else np.nan
+
+
+def oiii_halpha_pairs(group: Path, candidates: Table, catalog: Table, min_snr: float = 7.0, exp_snr: float = 3.0,
+                      max_ratio_err: float = 0.0015, max_offset_pix: float = 1.5, max_contam: float = 0.3,
+                      z_range=(1.0, 1.88), min_ew_A: float = 20.0, min_mag: float = 17.0, min_radius_pix: float = 1.8) -> Table:
+    """Galaxies with both Halpha and [OIII]5008 detected on their own: each line S/N >= ``min_snr`` in the
+    continuum-filtered optimal 1-D spectrum and >= ``exp_snr`` in every exposure, on the trace and line-shaped
+    in 2-D, off scattered light, contamination <= ``max_contam``, observed EW >= ``min_ew_A`` each (a bright
+    star's continuum wiggles fail it; saturated sources, ones brighter than ``min_mag`` and unresolved ones --
+    ``flux_radius`` < ``min_radius_pix``, the PSF gives ~1.2 px: stars, QSOs -- are skipped); and the
+    two observed centroids at the rest-frame
+    ratio 5008.24 / 6564.61 within ``max_ratio_err`` (fractional; a wavelength zero-point error cannot fake it).
+    ``z`` is re-derived from the two centroids; [OIII]4960 and Hbeta S/N are reported."""
+
+    from ..grism.extract1d import read_1d_spectrum as read_table
+    from ..grism.line_search import _snr_at, scattered_light_at
+    from .emitters import line_on_trace, line_shape
+
+    cat = {int(r["ID"]): r for r in catalog}
+    t = candidates.copy()
+    t.sort("score", reverse=True)
+    _, first = np.unique(np.asarray(t["ID"]), return_index=True)
+    t = t[np.sort(first)]
+    t = t[(np.asarray(t["z"], float) > z_range[0] - 0.05) & (np.asarray(t["z"], float) < z_range[1] + 0.05)]
+    rows = []
+    for r in t:
+        c = cat.get(int(r["ID"]))
+        if c is None or ("saturated" in c.colnames and bool(c["saturated"])) or not float(c["mag_ab"]) >= min_mag \
+                or not float(c["flux_radius"]) >= min_radius_pix:
+            continue
+        try:
+            s = read_table(Path(group) / "grism/extract1d" / str(r["file"]))
+        except Exception:  # noqa: BLE001
+            continue
+        w = np.asarray(s["wavelength_um"], float) * 1e4
+        f, e = np.asarray(s["line_flux_opt"], float), np.asarray(s["fluxerr_opt"], float)
+        tot, con = np.asarray(s["flux_opt"], float), np.asarray(s["contam_opt"], float)
+        cov = np.asarray(s["flux_cov_opt"], float) if "flux_cov_opt" in s.colnames else None
+        z0 = float(r["z"])
+        lo, lh = _line_centroid(w, f, REST_LINES["OIII5007"] * (1 + z0)), _line_centroid(w, f, REST_LINES["Ha"] * (1 + z0))
+        if not (np.isfinite(lo) and np.isfinite(lh)):
+            continue
+        ratio_err = lo / lh / RATIO_OIII_HA - 1.0
+        z = 0.5 * (lo / REST_LINES["OIII5007"] + lh / REST_LINES["Ha"]) - 1.0
+        if abs(ratio_err) > max_ratio_err or not (z_range[0] <= z <= z_range[1]):
+            continue
+        snr = {k: _snr_at(w, f, e, REST_LINES[k] * (1 + z), cov=cov) for k in ("OIII5007", "Ha", "OIII4959", "Hb")}
+        if not (snr["OIII5007"] >= min_snr and snr["Ha"] >= min_snr):
+            continue
+        cfrac, ew = [], []
+        dw = float(np.median(np.diff(w)))
+        for lam in (lo, lh):
+            k = np.abs(w - lam) <= 50
+            cfrac.append(float(np.nansum(con[k]) / max(np.nansum(np.abs(tot[k])), 1e-30)))
+            i = int(np.argmin(np.abs(w - lam)))
+            side = (np.abs(w - lam) > 50) & (np.abs(w - lam) < 150)
+            cont = float(np.nanmedian((tot - f)[side]))
+            line = float(np.nansum(f[max(i - 2, 0):i + 3]) * dw)
+            ew.append(line / cont if cont > 0 else np.inf)
+        if max(cfrac) > max_contam or min(ew) < min_ew_A:
+            continue
+        path = spec2d_of(group, r["file"])
+        r50 = float(c["flux_radius"])
+        ok = True
+        try:
+            with fits.open(path, memmap=False) as h:
+                for lam in (lo, lh):
+                    ex = exposure_line_flux(h, lam)
+                    off, _ = line_on_trace(h, lam)
+                    ok &= bool(ex) and all(ee > 0 and ff / ee >= exp_snr for ff, ee in ex)
+                    ok &= np.isfinite(off) and abs(off) <= max_offset_pix and line_shape(h, lam, r50_pix=r50)
+            ok &= not any(scattered_light_at(path, lam)[0] for lam in (lo, lh))
+        except Exception:  # noqa: BLE001
+            ok = False
+        if ok:
+            rows.append((int(r["ID"]), z, lo, lh, ratio_err, snr["OIII5007"], snr["Ha"], snr["OIII4959"], snr["Hb"],
+                         max(cfrac), min(ew), r50, float(c["mag_ab"]), str(r["file"])))
+    out = Table(rows=rows or None, names=["ID", "z", "oiii_A", "halpha_A", "ratio_err", "snr_oiii5008", "snr_halpha", "snr_oiii4960",
+                                          "snr_hbeta", "contam_frac", "min_ew_obs_A", "flux_radius", "mag_ab", "file"],
+                dtype=[int, float, float, float, float, float, float, float, float, float, float, float, float, str])
+    if len(out):
+        out["score"] = np.minimum(out["snr_oiii5008"], out["snr_halpha"])
+        out.sort("score", reverse=True)
+    return out
+
+
+def _draw_direct(ax, st, half: int, disp_sign: float, scale_bar: bool = True):
+    """Direct-image stamp in the spectrum's frame: the dispersion (detector y) horizontal, wavelength increasing to
+    the right, and the cross-dispersion (detector x) vertical, as the rows of the 2-D spectra.  Asinh stretch and
+    isophotes at 2, 5, 20, 100 sigma above the sky to show the extended light."""
+
+    from scipy.ndimage import gaussian_filter
+
+    a = 0.11 * half
+    ext_ = (-a, a, -a, a)
+    if st is None:
+        return
+    st = np.where(np.isfinite(st), st, np.nanmedian(st)).T          # [x, y]: rows = cross-dispersion, columns = dispersion
+    if disp_sign < 0:
+        st = st[:, ::-1]                                             # wavelength to the right
+    bg = np.nanmedian(st)
+    sig = 1.4826 * np.nanmedian(np.abs(st - bg))
+    ax.imshow(np.arcsinh((st - bg) / (2 * sig)), origin="lower", cmap="gray_r", vmin=-0.5,
+              vmax=np.arcsinh((np.nanpercentile(st, 99.7) - bg) / (2 * sig)), extent=ext_)
+    ax.contour(gaussian_filter(st - bg, 0.8) / sig, levels=[2, 5, 20, 100], extent=ext_, origin="lower",
+               colors=["C0", "C0", "C1", "C3"], linewidths=[0.5, 0.6, 0.6, 0.6])
+    if scale_bar:
+        ax.plot([-0.85 * a, -0.85 * a + 1.0], [-0.85 * a] * 2, color="C3", lw=2)
+        ax.text(-0.85 * a + 0.5, -0.78 * a, '1"', color="C3", ha="center", fontsize=8)
+    ax.set_xlabel("along the dispersion [arcsec]", fontsize=8)
+    ax.set_ylabel("cross-dispersion [arcsec]", fontsize=8)
+    ax.tick_params(labelsize=7)
+
+
+def _disp_sign(h) -> float:
+    wt = h["WAVE-0"].data
+    return float(np.sign(np.median(np.gradient(np.asarray(wt["wavelength"], float), np.asarray(wt["ys"], float)))))
+
+
+def pick_examples(pairs: Table, n: int = 3, min_extended: int = 2, extended_pix: float = 2.5) -> list:
+    """The ``n`` best pairs (min of the two S/N), with at least ``min_extended`` of ``flux_radius >= extended_pix``."""
+
+    ext = [r for r in pairs if r["flux_radius"] >= extended_pix]
+    pick = ext[:min_extended]
+    pick += [r for r in pairs if int(r["ID"]) not in {int(p["ID"]) for p in pick}][: n - len(pick)]
+    return sorted(pick, key=lambda r: -float(r["score"]))[:n]
+
+
+def oiii_halpha_figure(group: Path, pairs: Table, catalog: Table, out: Path, n: int = 3, min_extended: int = 2,
+                       extended_pix: float = 2.5, stamp_half: int = 25, dpi: int = 300) -> Path | None:
+    """Quick-look page of ``n`` [OIII] + Halpha galaxies (at least ``min_extended`` with ``flux_radius`` >=
+    ``extended_pix`` when available): direct image (asinh stretch for the extended light), the coadded
+    continuum-filtered 2-D spectrum and the 1-D spectrum on one wavelength axis, and zooms of [OIII]4960,5008
+    and Halpha in 2-D and 1-D.  The direct stamp has isophotes at 2, 5, 20 and 100 sigma above the sky."""
+
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from matplotlib.gridspec import GridSpec
+
+    from ..grism.extract1d import read_1d_spectrum as read_table
+    from .vi import direct_stamp
+
+    if not len(pairs):
+        return None
+    pick = pick_examples(pairs, n, min_extended, extended_pix)
+    cat = {int(r["ID"]): r for r in catalog}
+    fig = plt.figure(figsize=(17, 4.4 * len(pick)))
+    outer = GridSpec(len(pick), 1, figure=fig, hspace=0.42)
+    marks = [("Hb", r"H$\beta$"), ("OIII4959", ""), ("OIII5007", "[OIII]"), ("Ha", r"H$\alpha$"), ("SII6716", "[SII]")]
+    for k, r in enumerate(pick):
+        c = cat[int(r["ID"])]
+        z = float(r["z"])
+        g = outer[k].subgridspec(2, 4, width_ratios=[1.25, 4.2, 1.5, 1.5], height_ratios=[1, 1.5], wspace=0.25, hspace=0.08)
+        with fits.open(spec2d_of(group, r["file"]), memmap=False) as h:
+            L = np.nan_to_num(np.asarray(h["LINE2D"].data, float))
+            wl = h["LINE2D"].header["wave_1"] + np.arange(L.shape[1]) * h["LINE2D"].header["d_wave"]
+            sign = _disp_sign(h)
+        # direct image, in the spectrum's frame
+        ax = fig.add_subplot(g[:, 0])
+        st, _, sca = direct_stamp(Path(group), float(c["RA"]), float(c["DEC"]), half=stamp_half)
+        _draw_direct(ax, st, stamp_half, sign)
+        ax.set_title(f"ID{int(r['ID'])} (SCA{sca})  z = {z:.4f}\nmag {c['mag_ab']:.2f}, r50 {c['flux_radius'] * 0.11:.2f}\"", fontsize=9)
+        # full 2-D + 1-D
+        s = read_table(Path(group) / "grism/extract1d" / str(r["file"]))
+        w1 = np.asarray(s["wavelength_um"], float)
+        f1, e1, lf = (np.asarray(s[q], float) for q in ("flux_opt", "fluxerr_opt", "line_flux_opt"))
+        good = np.isfinite(e1) & (e1 > 0) & (e1 < 3 * np.nanmedian(e1[np.isfinite(e1) & (e1 > 0)]))
+        xr = (w1[good].min(), w1[good].max())
+        a2 = fig.add_subplot(g[0, 1])
+        sel = (wl >= xr[0]) & (wl <= xr[1])
+        rms = 1.4826 * np.median(np.abs(L[:, sel] - np.median(L[:, sel]))) or 1.0
+        mid = L.shape[0] // 2
+        a2.imshow(L[mid - 8:mid + 9], origin="lower", aspect="auto", cmap="inferno", vmin=-2 * rms, vmax=8 * rms,
+                  extent=(wl[0], wl[-1], -8.5, 8.5), interpolation="nearest")
+        a2.set_xlim(*xr); a2.tick_params(labelbottom=False, labelsize=7); a2.set_ylabel("px", fontsize=8)
+        a1 = fig.add_subplot(g[1, 1], sharex=a2)
+        a1.fill_between(w1, -e1, e1, color="0.85", step="mid", lw=0)
+        a1.step(w1, f1, where="mid", color="0.55", lw=0.6, label="total")
+        a1.step(w1, lf, where="mid", color="C0", lw=0.7, label="continuum-filtered")
+        lim = np.nanpercentile(np.r_[f1[good], lf[good]], [0.5, 99.95])
+        a1.set_ylim(lim[0] - 0.15 * np.ptp(lim), lim[1] + 0.3 * np.ptp(lim))
+        for key, name in marks:
+            lam = REST_LINES[key] * (1 + z) / 1e4
+            if xr[0] < lam < xr[1]:
+                for a in (a1, a2):
+                    a.axvline(lam, color="C3" if key in ("OIII5007", "Ha") else "0.5", lw=0.6, ls="-" if key in ("OIII5007", "Ha") else ":")
+                if name:
+                    a1.text(lam, 0.97, name, transform=a1.get_xaxis_transform(), ha="center", va="top", fontsize=8)
+        a1.set_xlabel(r"wavelength ($\mu$m)", fontsize=8); a1.set_ylabel(r"$f_\lambda$ [10$^{-17}$ cgs]", fontsize=8)
+        a1.tick_params(labelsize=7); a1.legend(fontsize=7, loc="upper left", frameon=False)
+        # zooms
+        for col, (lam0, halfw, title, snr) in enumerate(((float(r["oiii_A"]) / 1e4, 0.030, "[OIII] 4960, 5008", r["snr_oiii5008"]),
+                                                         (float(r["halpha_A"]) / 1e4, 0.025, r"H$\alpha$ (+[NII])", r["snr_halpha"]))):
+            zr = (lam0 - halfw - (0.012 if col == 0 else 0), lam0 + halfw)
+            b2 = fig.add_subplot(g[0, 2 + col])
+            zs = (wl >= zr[0]) & (wl <= zr[1])
+            b2.imshow(L[mid - 8:mid + 9][:, zs], origin="lower", aspect="auto", cmap="inferno", vmin=-2 * rms, vmax=10 * rms,
+                      extent=(wl[zs][0], wl[zs][-1], -8.5 * 0.11, 8.5 * 0.11), interpolation="nearest")
+            b2.set_title(f"{title}: S/N {snr:.1f}" + (f"; 4960 S/N {r['snr_oiii4960']:.1f}" if col == 0 and np.isfinite(r["snr_oiii4960"]) else ""),
+                         fontsize=8)
+            b2.tick_params(labelbottom=False, labelsize=7); b2.set_ylabel('arcsec', fontsize=7)
+            b1 = fig.add_subplot(g[1, 2 + col], sharex=b2)
+            zz = (w1 >= zr[0]) & (w1 <= zr[1])
+            b1.fill_between(w1[zz], -e1[zz], e1[zz], color="0.85", step="mid", lw=0)
+            b1.step(w1[zz], lf[zz], where="mid", color="C0", lw=0.9)
+            for key in (("OIII4959", "OIII5007") if col == 0 else ("Ha",)):
+                b1.axvline(REST_LINES[key] * (1 + z) / 1e4, color="C3", lw=0.6, ls=":")
+            b1.set_xlim(*zr); b1.tick_params(labelsize=7); b1.set_xlabel(r"$\mu$m", fontsize=8)
+    out = Path(out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out, dpi=dpi, bbox_inches="tight")
+    plt.close(fig)
+    return out
+
+
+def _morphology_velocity(stamp, rows, disp_A_per_pix, lam0_A, half_y: int = 8):
+    """Line shift (km/s) per cross-dispersion row that the morphology alone makes in slitless data: each detector
+    column's light-weighted position along the dispersion (y) in the direct image times the dispersion."""
+
+    ny, nx = stamp.shape
+    cy, cx = ny // 2, nx // 2
+    bg = np.nanmedian(stamp)
+    sig = 1.4826 * np.nanmedian(np.abs(stamp - bg))
+    yy = np.arange(-half_y, half_y + 1)
+    out = []
+    for r in rows:
+        col = stamp[cy - half_y:cy + half_y + 1, cx + int(r)] - bg if 0 <= cx + int(r) < nx else np.zeros(yy.size)
+        wgt = np.where(np.nan_to_num(col) > 2 * sig, np.nan_to_num(col), 0.0)        # the galaxy's light only
+        out.append(np.sum(yy * wgt) / wgt.sum() if wgt.sum() > 5 * sig else np.nan)
+    out = np.asarray(out, float)
+    ref = np.nanmean(out[np.abs(np.asarray(rows)) <= 1])
+    return (out - ref) * disp_A_per_pix / lam0_A * C_KMS
+
+
+def rotation_companion_figure(group: Path, pairs: Table, catalog: Table, out: Path, n: int = 3, min_extended: int = 2,
+                              extended_pix: float = 2.5, stamp_half: int = 20, half_rows: int = 6, min_row_snr: float = 3.0,
+                              max_err_kms: float = 250.0, dpi: int = 300) -> Path | None:
+    """Companion of :func:`oiii_halpha_figure` (same galaxies): direct image with the cross-dispersion axis (the
+    one a slitless coadd resolves), Halpha and [OIII]5008 in the coadded continuum-filtered 2-D spectrum with the
+    line centre fitted in each row where the line is >= ``min_row_snr`` (velocity error <= ``max_err_kms``), and
+    velocity vs offset for both lines.  Dashed: the shift the galaxy's
+    morphology alone produces (light centroid along the dispersion per column x dispersion): rotation is the
+    difference, and two lines agreeing is the check."""
+
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from matplotlib.gridspec import GridSpec
+
+    from .vi import direct_stamp
+
+    if not len(pairs):
+        return None
+    pick = pick_examples(pairs, n, min_extended, extended_pix)
+    cat = {int(r["ID"]): r for r in catalog}
+    fig = plt.figure(figsize=(16, 3.9 * len(pick)))
+    outer = GridSpec(len(pick), 1, figure=fig, hspace=0.45)
+    for k, r in enumerate(pick):
+        c = cat[int(r["ID"])]
+        z = float(r["z"])
+        g = outer[k].subgridspec(1, 4, width_ratios=[1.0, 1.25, 1.25, 1.6], wspace=0.32)
+        with fits.open(spec2d_of(group, r["file"]), memmap=False) as h:
+            L = np.asarray(h["LINE2D"].data, float)
+            Wt = np.asarray(h["WHT2D"].data, float)
+            wl = (h["LINE2D"].header["wave_1"] + np.arange(L.shape[1]) * h["LINE2D"].header["d_wave"]) * 1e4
+            wt = h["WAVE-0"].data
+            disp = float(np.median(np.gradient(np.asarray(wt["wavelength"], float) * 1e4, np.asarray(wt["ys"], float))))
+        mid = L.shape[0] // 2
+        # direct image, in the spectrum's frame
+        ax = fig.add_subplot(g[0])
+        st, _, sca = direct_stamp(Path(group), float(c["RA"]), float(c["DEC"]), half=stamp_half)
+        if st is not None:
+            st = np.where(np.isfinite(st), st, np.nanmedian(st))
+        _draw_direct(ax, st, stamp_half, np.sign(disp))
+        ax.set_title(f"ID{int(r['ID'])} (SCA{sca})  z = {z:.4f}\nr50 {c['flux_radius'] * 0.11:.2f}\", a/b {c['a'] / c['b']:.1f}", fontsize=9)
+        # the two lines in 2-D with row centres
+        curves = {}
+        for col, (key, lam_obs, name, colour) in enumerate((("Ha", float(r["halpha_A"]), r"H$\alpha$", "C3"),
+                                                           ("OIII5007", float(r["oiii_A"]), "[OIII]5008", "C0"))):
+            j = int(np.argmin(np.abs(wl - lam_obs)))
+            cen = _row_centres(L, wl, j, half_rows=half_rows)
+            rr = np.array([q[0] for q in cen]); lc = np.array([q[1] for q in cen]); le = np.array([q[2] for q in cen])
+            cs = slice(max(j - 3, 0), j + 4)                      # keep rows where the line itself is >= min_row_snr
+            for i, q in enumerate(rr):
+                f_row = np.nansum(L[mid + q, cs])
+                var = np.nansum(np.where(Wt[mid + q, cs] > 0, 1.0 / Wt[mid + q, cs], np.nan))
+                if not (var > 0 and f_row / np.sqrt(var) >= min_row_snr):
+                    lc[i] = le[i] = np.nan
+            lam0 = np.nanmedian(lc[np.abs(rr) <= 1]) if np.isfinite(lc[np.abs(rr) <= 1]).any() else lam_obs
+            vel, verr = (lc - lam0) / lam0 * C_KMS, le / lam0 * C_KMS
+            bad = ~(verr <= max_err_kms)
+            vel[bad] = verr[bad] = np.nan
+            lc[bad] = np.nan
+            curves[key] = (rr * 0.11, vel, verr, name, colour, lam0)
+            b = fig.add_subplot(g[1 + col])
+            sl = slice(max(j - 14, 0), j + 15)
+            cut = L[mid - 8:mid + 9, sl]
+            rms = 1.4826 * np.nanmedian(np.abs(cut - np.nanmedian(cut))) or 1.0
+            b.imshow(np.nan_to_num(cut), origin="lower", aspect="auto", cmap="inferno", vmin=-2 * rms, vmax=10 * rms,
+                     extent=(wl[sl][0] / 1e4, wl[sl][-1] / 1e4, -8.5 * 0.11, 8.5 * 0.11), interpolation="nearest")
+            okc = np.isfinite(lc)
+            b.errorbar(lc[okc] / 1e4, rr[okc] * 0.11, xerr=le[okc] / 1e4, fmt="o", ms=3, color="c", lw=0.8)
+            b.axvline(lam0 / 1e4, color="w", lw=0.5, ls=":")
+            b.set_title(f"{name}: row centres", fontsize=9)
+            b.set_xlabel(r"$\mu$m", fontsize=8); b.set_ylabel("cross-dispersion offset [arcsec]", fontsize=8); b.tick_params(labelsize=7)
+        # velocity vs offset
+        v = fig.add_subplot(g[3])
+        for key, (off, vel, err, name, colour, lam0) in curves.items():
+            okc = np.isfinite(vel)
+            v.errorbar(off[okc], vel[okc], yerr=err[okc], fmt="o-", ms=3.5, lw=0.8, color=colour, label=name, capsize=1.5)
+        if st is not None:
+            rows = np.arange(-half_rows, half_rows + 1)
+            vm = _morphology_velocity(st, rows, abs(disp), curves["Ha"][5]) * np.sign(disp)
+            seen = np.any([np.isfinite(q[1]) for q in curves.values()], axis=0)     # where a line was measured
+            vm[~seen] = np.nan
+            v.plot(rows * 0.11, vm, "k--", lw=1.0, label="morphology only")
+        v.axhline(0, color="0.6", lw=0.6); v.axvline(0, color="0.6", lw=0.6)
+        vals = np.concatenate([q[1][np.isfinite(q[1])] for q in curves.values()] + [np.array([0.0])])
+        lim = max(150.0, min(800.0, 1.3 * np.nanmax(np.abs(vals))))
+        v.set_ylim(-lim, lim)
+        v.set_xlabel("offset across the dispersion [arcsec]", fontsize=8); v.set_ylabel("line-of-sight velocity [km/s]", fontsize=8)
+        v.legend(fontsize=7, frameon=False); v.tick_params(labelsize=7)
+        v.set_title("projected rotation curve", fontsize=9)
+    out = Path(out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out, dpi=dpi, bbox_inches="tight")
+    plt.close(fig)
+    return out
