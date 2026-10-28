@@ -34,6 +34,11 @@ imaging:
     sharpness: 5.0              # peak / (median of 8 neighbours + 1 sigma); stars ~2-4, spikes >> 5
     grow: 1                     # dilate the mask (px)
     num_shot: null              # recurring hot pixels: in >= min(3, N) exposures of one SCA (N >= 2)
+    common_hot_pixels: true     # SAPPHIRES common mask from ALL exposures of the SCA (direct + grism), shared by both chains
+    both_kinds: true            #   ... and hot in a direct and a grism exposure when both exist (spares line knots, stars)
+    hot_max_area: 5             #   islands of < 6 px (SAPPHIRES hot_maxpixel)
+    jump_mask: false            # SAPPHIRES left/up jump mask (compact islands only); its NIRCam thresholds rarely fire on Roman data
+    spikes: true                # our sharpness test for single-frame spikes (cosmic rays, unflagged hot pixels)
   astrometry:
     enabled: true
     # Path to an ECSV/FITS with ra/dec (Gaia for real data), or "truth" for sims.
@@ -72,6 +77,15 @@ grism:
     filter_size: [5, 5]
     exclude_percentile: 80.0
     one_over_f_channels: 0      # 1/f: per-channel row stripes (32 for real H4RG data); never columns in grism frames
+    large_scale:                # halos / reflection ghosts of very bright stars (wider than a trace): traces masked,
+      enabled: false            #   block-median model subtracted; where the model > flag_sigma x noise the pixels are
+      block: 16                 #   flagged SCATTERED_LIGHT (DQ bit 14) and the spectra/lines there labelled
+      size: 5                   #   (SCATFRAC header, scattered_light column), not removed; on for flight data
+      flag_sigma: 3.0
+      grow_pix: 150             #   the flag is grown this far: the ghosts' sharp arcs reach beyond the smooth model
+      mask: false               #   true: also mask the core (NaN) off the traces
+  dq_mask: null                 # L2 DQ flags masked in prepare (null = imaging.artifacts.DEFAULT_DQ_MASK: dead, hot, warm,
+                                #   low-QE, unreliable slope, ...; not saturated / jump); [] to mask nothing
   artifacts:                    # as imaging.artifacts; off by default (check compact line knots first)
     enabled: false
     sigma: 5.0
@@ -100,6 +114,7 @@ grism:
     min_snr: 10.0               # direct-image Kron S/N
     max_count: 0
     min_coverage: 0.3           # fraction of the order-1 trace on the detector
+    min_flux_radius: 0.0        # px; e.g. 1.0 keeps only sources larger than one pixel (no point sources)
   extraction:
     wavelength_min_um: 0.95
     wavelength_max_um: 1.95
@@ -120,7 +135,18 @@ grism:
     min_sources: 3
     search_pix: 250             # along the dispersion (wavelength zero point), px
     search_x_pix: 15            # across the dispersion, px
+    coarse_align: false         # a global trace translation per frame first, from the brightest stars' traces
+    coarse_n_bright: 10         #   (saturated ones included), for model errors beyond the searches above;
+    coarse_search_pix: [400, 900]   #   used only when its peak beats the best alternative (>= 25 px across)
+    coarse_min_contrast: 1.5    #   by this factor.  On for flight data (configs/flight.yaml)
+    coarse_n_validate: 25       #   each candidate translation is tried on this many calibrators; the gate picks
+    coarse_search_x_pix: 30     #   first pass from it: across-dispersion search (offsets vary by tens of px per SCA)
+    refine_search_x_pix: 6      # second pass, each star started at the fitted field model (coarse_align only)
+    refine_search_pix: 60
     max_rms_pix: 15.0           # gate: reject an SCA whose calibrators scatter more than this about the field model
+    max_rms_dx_pix: 3.0         # gate: ... or more than this across the dispersion
+    min_rows_fraction: 0.75     # calibrators enter the fit only when their trace was centroided along this much of
+                                #   its length (of the SCA's 90th percentile): stars too faint to see give noise
     min_keep_fraction: 0.4      # gate: ... or when fewer than this fraction of the measured calibrators survive clipping
     min_apply_pix: 5.0          # apply only offsets larger than this (robust rms); exact models give 2-3 px (estimator bias)
   line_search: true
@@ -161,6 +187,18 @@ grism:
     missing_ratio: 0.3          # S/N below this fraction of the expected in another exposure: "missing"
     edge_A: 500.0               # band-edge zone ignored
 
+products:                       # <output_root>/products_<version>/<group>/ after each reduce (romanxyz make-products)
+  enabled: true
+  min_snr: 10.0                 # direct-image S/N of the sources whose spectra go in (spec_catalog, spectra/)
+  emitter_snr: 5.0              # confident emitters: anchor line S/N in 1-D and 2-D ...
+  max_offset_pix: 1.5           #   ... line on the trace (centroid within this of the centre) ...
+  exp_snr: 2.0                  #   ... and S/N >= this in every exposure covering it ...
+  max_fwhm_A: 120.0             #   ... no broader (broader ones: broad_line_candidates) ...
+  min_ew_A: 20.0                #   ... observed EW at least this (bright continua's residuals fail it)
+  vi_max: 300                   # VI pages for at most this many (best first)
+  stamps: true                  # stamps + line maps of the confident emitters
+  mosaic_bin: 8
+  dpi: 300
 post:                           # romanxyz run-post-group (and reduce, when enabled)
   enabled: false
   lineid:

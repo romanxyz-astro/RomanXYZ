@@ -16,12 +16,21 @@ import numpy as np
 from astropy.table import Table
 
 
-def select_extraction_sources(catalog: Table, min_snr: float = 0.0, max_sources: int = 0) -> tuple[Table, str]:
-    """Thin the direct catalog to sources worth an extraction (SAPPHIRES direct_catalog.py)."""
+def select_extraction_sources(catalog: Table, min_snr: float = 0.0, max_sources: int = 0,
+                              min_flux_radius: float = 0.0) -> tuple[Table, str]:
+    """Thin the direct catalog to sources worth an extraction (SAPPHIRES direct_catalog.py).
+
+    ``min_flux_radius`` (px, half-light radius): keep only sources larger than this, e.g. 1 to drop point
+    sources and residual hot pixels.
+    """
 
     n_in = len(catalog)
     table = catalog
     applied = []
+    if min_flux_radius and min_flux_radius > 0 and "flux_radius" in table.colnames:
+        r = np.asarray(table["flux_radius"], dtype=float)
+        table = table[np.isfinite(r) & (r > float(min_flux_radius))]
+        applied.append(f"flux_radius>{float(min_flux_radius):g} px")
     if min_snr and min_snr > 0 and "snr" in table.colnames:
         snr = np.asarray(table["snr"], dtype=float)
         table = table[np.isfinite(snr) & (snr >= float(min_snr))]

@@ -15,7 +15,7 @@ imaging:
     one_over_f_channels: 32       # H4RG 1/f: per-channel row stripes
     one_over_f_columns: true
   artifacts:
-    enabled: true                 # hot pixels, cosmic-ray spikes
+    enabled: true                 # SAPPHIRES common hot pixels (all exposures of an SCA) + single-frame spikes
   astrometry:
     reference_catalog: <gaia.ecsv>   # ra, dec of Gaia stars over the field; or set enabled: false
   source_detection:
@@ -24,10 +24,16 @@ grism:
   trace:
     self_calibrate: true
     apply_self_calibration: true  # the default; SCAs failing the tracecal gate stay uncorrected
+  tracecal:
+    coarse_align: true            # global start from the brightest (saturated) stars' traces, for model offsets
+                                  # beyond the per-star searches
   background:
     one_over_f_channels: 32
+    large_scale:
+      enabled: true               # halos / reflection ghosts of very bright stars
   artifacts:
-    enabled: false                # check on the first frames that it does not eat compact line knots, then enable
+    enabled: true                 # as imaging; checked on commissioning test data: emission-line knots untouched
+    sharpness: 8.0
   stamps:
     enabled: false
   linemaps:

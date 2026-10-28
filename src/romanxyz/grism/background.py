@@ -58,8 +58,13 @@ def one_over_f_subtraction(sci_data, backg_mask=None, n_channels: int = 1):
     return sci_data - model, model
 
 
+#: RomanXYZ DQ flag for pixels under a bright star's halo or reflection ghost (bit 14, unused by Roman L2):
+#: kept, not masked, so lines there are found; spectra and lines touching them are labelled
+SCATTERED_LIGHT = 1 << 14
+
+
 def subtract_background(sci: np.ndarray, median_sky: np.ndarray | None = None, config: dict | None = None):
-    """Return ``(clean_sci, notes)``."""
+    """Return ``(clean_sci, notes, scattered)``; ``scattered`` marks halo/ghost pixels (or is None)."""
 
     from astropy.stats import SigmaClip, sigma_clipped_stats
     from photutils.background import Background2D, SExtractorBackground
@@ -85,6 +90,13 @@ def subtract_background(sci: np.ndarray, median_sky: np.ndarray | None = None, c
                        exclude_percentile=float(config.get("exclude_percentile", 80.0)))
     img = img - bkg.background
     notes.append(f"Background2D subtracted (median {np.nanmedian(bkg.background):.4f} e-/s)")
+    large = config.get("large_scale") or {}
+    scattered = None
+    if large.get("enabled", False):
+        img, note, scattered = subtract_large_scale(img, block=int(large.get("block", 16)), size=int(large.get("size", 5)),
+                                                    flag_sigma=float(large.get("flag_sigma", 3.0)), mask=bool(large.get("mask", False)),
+                                                    grow_pix=int(large.get("grow_pix", 150)))
+        notes.append(note)
 
     n_channels = int(config.get("one_over_f_channels", 0) or 0)
     if n_channels > 0:
@@ -92,4 +104,84 @@ def subtract_background(sci: np.ndarray, median_sky: np.ndarray | None = None, c
 
         img, _, note = destripe(img, n_channels=n_channels, columns=False)   # never columns: they are the spectra
         notes.append(note)
-    return img.astype(np.float32), "; ".join(notes)
+    return img.astype(np.float32), "; ".join(notes), scattered
+
+
+def trace_mask(img, good, width: int = 41, smooth: int = 25, nsigma: float = 2.0, npixels: int = 40, grow=(12, 3)) -> np.ndarray:
+    """Pixels of dispersed traces: narrow across the dispersion (x), long along it (y).  A median over ``width``
+    columns is removed first, so broad structures (halos, ghosts, sky gradients) are not traces; then
+    SAPPHIRES ``segmentation_mask``: smooth along the dispersion, threshold, drop components under ``npixels``,
+    dilate (more along than across)."""
+
+    from scipy import ndimage
+
+    z = np.where(good, img, 0.0)
+    narrow = z - ndimage.median_filter(z, size=(1, int(width)))
+    sm = ndimage.uniform_filter1d(narrow, int(smooth), axis=0)
+    v = sm[good][:: max(1, int(good.sum()) // 500_000)]
+    med = np.median(v)
+    sig = 1.4826 * np.median(np.abs(v - med))
+    labels, n = ndimage.label(sm - med > nsigma * sig)
+    if n == 0:
+        return np.zeros(img.shape, dtype=bool)
+    keep = np.bincount(labels.ravel()) >= npixels
+    keep[0] = False
+    return ndimage.binary_dilation(keep[labels], structure=np.ones((2 * grow[0] + 1, 2 * grow[1] + 1), dtype=bool))
+
+
+def coarse_background(image, good, block: int = 16, size: int = 5) -> np.ndarray:
+    """Very smooth background: block medians, median-filtered, bilinear upsample (SAPPHIRES wfss/sky.py)."""
+
+    import warnings
+
+    from scipy import ndimage
+
+    ny, nx = image.shape
+    by, bx = ny // block, nx // block
+    work = np.where(good, image, np.nan)[: by * block, : bx * block]
+    blocks = work.reshape(by, block, bx, block).transpose(0, 2, 1, 3).reshape(by, bx, -1)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        med = np.nanmedian(blocks, axis=-1)
+    fill = np.nanmedian(med) if np.isfinite(med).any() else 0.0
+    med = ndimage.median_filter(np.where(np.isfinite(med), med, fill), size=size, mode="nearest")
+    yy = (np.arange(ny) + 0.5) / block - 0.5
+    xx = (np.arange(nx) + 0.5) / block - 0.5
+    return ndimage.map_coordinates(med, np.meshgrid(yy, xx, indexing="ij"), order=1, mode="nearest")
+
+
+def subtract_large_scale(img, block: int = 16, size: int = 5, flag_sigma: float = 3.0, mask: bool = False, grow_pix: int = 150):
+    """Halos and reflection ghosts of very bright stars: structures much wider than a trace.
+
+    The traces are masked (:func:`trace_mask`), the rest modelled by block medians (:func:`coarse_background`)
+    and subtracted.  The ghosts also have sharp edges a smooth model leaves behind: where the model exceeds
+    ``flag_sigma`` times the pixel noise, grown by ``grow_pix`` (their arcs and edges reach beyond the smooth
+    model), the pixels are returned as ``scattered`` (flagged :data:`SCATTERED_LIGHT` in DQ by the caller), so
+    the spectra and lines there are labelled; ``mask`` also sets the core region to NaN off the traces.
+    Returns ``(img, note, scattered)``."""
+
+    good = np.isfinite(img)
+    traces = trace_mask(img, good)
+    model = coarse_background(img, good & ~traces, block=block, size=size)
+    sky = img[good & ~traces][::50]
+    noise = 1.4826 * float(np.median(np.abs(sky - np.median(sky)))) if sky.size else np.nan
+    out = img - model
+    note = f"large-scale model subtracted (max {np.nanmax(model):.3f} e-/s)"
+    core = model > flag_sigma * noise if np.isfinite(noise) else np.zeros(img.shape, bool)
+    scattered = core
+    if grow_pix and core.any():                  # the ghosts' sharp arcs and edges reach beyond the smooth model
+        from scipy import ndimage
+
+        b = 8
+        small = core[: core.shape[0] // b * b, : core.shape[1] // b * b].reshape(core.shape[0] // b, b, core.shape[1] // b, b).any(axis=(1, 3))
+        small = ndimage.binary_dilation(small, structure=np.ones((3, 3), bool), iterations=max(int(grow_pix) // b, 1))
+        scattered = np.zeros(core.shape, bool)
+        scattered[: small.shape[0] * b, : small.shape[1] * b] = np.repeat(np.repeat(small, b, 0), b, 1)
+        scattered |= core
+    note += f"; scattered light (model > {flag_sigma:g} x noise, grown {grow_pix} px) on {scattered.mean():.2%} of the frame"
+    if mask:
+        out[core & ~traces] = np.nan
+        note += ", masked off the traces"
+    else:
+        note += ", flagged in DQ"
+    return out, note, scattered

@@ -63,7 +63,10 @@ def run_grism_group(group_manifest, output_root, config: dict, step: str = "all"
     sens_cfg = dict(gcfg_raw.get("sensitivity", {}))
     offsets_file = dirs["tracecal"] / "trace_offsets.ecsv"
     apply_tracecal = bool(trace_cfg.get("apply_self_calibration", False))
-    if offsets_file.exists():  # applied, or only its measured scatter used as the wavelength error
+    user_offsets = trace_cfg.get("offsets_file")      # an offsets table given in the config wins over tracecal's
+    if user_offsets:
+        trace_cfg["offsets_apply"] = True
+    elif offsets_file.exists():  # applied, or only its measured scatter used as the wavelength error
         trace_cfg["offsets_file"], trace_cfg["offsets_apply"] = str(offsets_file), apply_tracecal
     trace_cfg.pop("apply_self_calibration", None)
     trace_cfg.pop("self_calibrate", None)
@@ -83,14 +86,16 @@ def run_grism_group(group_manifest, output_root, config: dict, step: str = "all"
         art = dict(gcfg_raw.get("artifacts", {}))
         hot = {}
         if art.get("enabled", False):
-            from ..imaging.workflow import recurring_hot_pixel_files
+            from ..imaging.workflow import common_hot_pixel_files, recurring_hot_pixel_files
 
-            hot = recurring_hot_pixel_files(grism, dirs["background"], art, config, kind="grism")
+            hot = (common_hot_pixel_files(table, root / "hotpixels", art, config, n_workers=n_workers)
+                   if art.get("common_hot_pixels", True) else recurring_hot_pixel_files(grism, dirs["background"], art, config, kind="grism"))
         tasks = [{"filepath": str(row["filepath"]), "output": str(prepared[str(row["filepath"])]), "sky": sky.get(int(row["sca"])),
                   "astrometry": offsets.get(str(row["pair_key"])), "bkg_cfg": bkg_cfg,
                   "cont_cfg": dict(gcfg_raw.get("continuum", {})), "overwrite": overwrite,
                   "wcs_from_truth": bool(config.get("simulation", {}).get("wcs_from_truth", True)),
-                  "asdf": dict(config.get("asdf", {})), "artifacts": art, "hot_mask": hot.get(int(row["sca"]))} for row in grism]
+                  "asdf": dict(config.get("asdf", {})), "artifacts": art, "hot_mask": hot.get(int(row["sca"])),
+                  "dq_mask": gcfg_raw.get("dq_mask")} for row in grism]
         for out in map_workers(_prepare_worker, tasks, n_workers):
             rows.append(status_row("prepare", out["input"], out["output"], out["status"], out["notes"]))
 
@@ -100,7 +105,7 @@ def run_grism_group(group_manifest, output_root, config: dict, step: str = "all"
         from .source_lists import select_extraction_sources
 
         full = Table.read(direct_catalog, format="ascii.ecsv")
-        catalog, note = select_extraction_sources(full, gcfg.source_min_snr, gcfg.source_max_count)
+        catalog, note = select_extraction_sources(full, gcfg.source_min_snr, gcfg.source_max_count, gcfg.source_min_flux_radius)
         rows.append(status_row("source-selection", direct_catalog, "", "completed", note))
     if _enabled("source-lists", step):
         tasks = [{"prepared": str(prepared[k]), "output": str(lists[k]), "catalog": catalog, "trace_cfg": trace_cfg,
@@ -132,7 +137,7 @@ def run_grism_group(group_manifest, output_root, config: dict, step: str = "all"
             rows.append(status_row("tracecal", direct_catalog, offsets_file, "completed", note or "no calibrators"))
         except Exception as exc:  # noqa: BLE001
             rows.append(status_row("tracecal", direct_catalog, offsets_file, "error", error_note(exc)))
-        if offsets_file.exists():
+        if offsets_file.exists() and not user_offsets:
             trace_cfg["offsets_file"], trace_cfg["offsets_apply"] = str(offsets_file), apply_tracecal
 
     # -- contamination model ---------------------------------------------------
@@ -193,8 +198,11 @@ def run_grism_group(group_manifest, output_root, config: dict, step: str = "all"
         edge_A = float(ls_cfg.get("edge_A", 500.0))
         outs = map_workers(_line_search_chunk, [(c, estimator, edge_A) for c in _chunks([str(p) for p in files], 500)], n_workers)
         cand = [row for o in outs for row in o]
-        names = ["ID", "file", "z", "anchor", "center_A", "fwhm_A", "snr", "line_flux", "n_lines", "partners", "score", "contam_frac"]
-        cand_t = Table(rows=cand or None, names=names, dtype=[int, str, float, str, float, float, float, float, int, str, float, float])
+        names = ["ID", "file", "z", "anchor", "center_A", "fwhm_A", "snr", "line_flux", "n_lines", "partners", "score", "contam_frac",
+                 "scattered_light", "scat_frac"]
+        # scattered_light: the anchor line touches bright-star halo / ghost pixels (labelled, not removed: check by eye)
+        cand_t = Table(rows=cand or None, names=names, dtype=[int, str, float, str, float, float, float, float, int, str, float, float,
+                                                              bool, float])
         # Direct-image properties ride along so point sources (stars: absorption bands mimic
         # lines after continuum filtering) can be cut downstream.
         full = Table.read(direct_catalog, format="ascii.ecsv")
@@ -314,14 +322,21 @@ def _prepare_worker(task: dict) -> dict:
         return {"input": task["filepath"], "output": str(out), "status": "skipped_existing", "notes": ""}
     try:
         exposure = read_exposure(task["filepath"], wcs_from_truth=task["wcs_from_truth"], kind="grism", asdf_options=task.get("asdf"))
+        from ..imaging.artifacts import mask_dq_flags
         from ..imaging.workflow import mask_artifacts
 
-        history = mask_artifacts(exposure, task.get("artifacts", {}), task.get("hot_mask"))
+        n_dq = mask_dq_flags(exposure, task.get("dq_mask"))
+        history = [f"{n_dq} DQ-flagged bad pixels masked"] if n_dq else []
+        history += mask_artifacts(exposure, task.get("artifacts", {}), task.get("hot_mask"))
         if task["astrometry"]:
             exposure.header = apply_wcs_correction(exposure.header, task["astrometry"])
             history.append("direct-image astrometric solution applied")
-        exposure.sci, notes = subtract_background(exposure.sci, task["sky"], task["bkg_cfg"])
+        exposure.sci, notes, scattered = subtract_background(exposure.sci, task["sky"], task["bkg_cfg"])
         history.append(notes)
+        if scattered is not None:
+            from .background import SCATTERED_LIGHT
+
+            exposure.dq = np.asarray(exposure.dq, np.uint32) | np.where(scattered, np.uint32(SCATTERED_LIGHT), np.uint32(0))
         if str(task["cont_cfg"].get("mode", "trace")) == "image":
             exposure.emline = emline_map(exposure.sci, task["cont_cfg"])
             history.append("continuum filtered along detector columns -> EMLINE")
@@ -465,7 +480,7 @@ def _line_search_chunk(task) -> list[tuple]:
     import re
     import warnings
 
-    from .line_search import search_lines_in_file
+    from .line_search import scattered_light_at, search_lines_in_file
 
     paths, estimator, edge_A = task
     rows = []
@@ -478,8 +493,13 @@ def _line_search_chunk(task) -> list[tuple]:
                 continue
             if best:
                 sid = int(re.search(r"_ID(\d+)_", Path(path).name).group(1))
+                p2d = Path(path).parent.parent / "extract2d" / Path(path).name.replace("spec_1d_", "spec_2d_").replace(".dat", ".fits")
+                try:
+                    scat = scattered_light_at(p2d, best["center_A"]) if p2d.exists() else (False, 0.0)
+                except Exception:  # noqa: BLE001
+                    scat = (False, np.nan)
                 rows.append((sid, Path(path).name, best["z"], best["anchor"], best["center_A"], best["fwhm_A"], best["snr"],
-                             best["line_flux"], best["n_lines"], best["partners"], best["score"], best["contam_frac"]))
+                             best["line_flux"], best["n_lines"], best["partners"], best["score"], best["contam_frac"], *scat))
     return rows
 
 

@@ -102,7 +102,7 @@ def main():
     ap.add_argument("--no-fetch", action="store_true", help="do not download missing CRDS gain references")
     ap.add_argument("--steps", nargs="+", default=None,
                     help="instead of a full reduce, re-run these grism steps (with --overwrite) for every group, e.g. "
-                         "--steps tracecal contamination extract2d extract1d line-search")
+                         "--steps tracecal contamination extract2d extract1d line-search products")
     a = ap.parse_args()
 
     rroot = os.environ.get("ROMANXYZ_RESTRICTED_ROOT")
@@ -167,6 +167,9 @@ def main():
     if a.steps:
         for m in sorted((work / "group_manifests").glob("*.ecsv")):
             for step in a.steps:
+                if step == "products":          # the product folder (built at the end of a full reduce anyway)
+                    call(["make-products", *configs, "--groups", m.stem, "--n-workers", str(a.n_workers)], f"{m.stem}: products")
+                    continue
                 call(["run-grism-group", *configs, "--manifest", str(m), "--step", step, "--overwrite", "--n-workers",
                       str(a.n_workers)], f"{m.stem}: step {step}")
     else:

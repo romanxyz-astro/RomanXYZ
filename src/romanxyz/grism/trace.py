@@ -50,11 +50,23 @@ class TraceCurve:
     wave: np.ndarray  # microns
 
 
+def field_value(coeffs, x, y):
+    """Field model ``c0 + cx u + cy v [+ cxx u^2 + cxy u v + cyy v^2]`` with ``u, v = x, y / 4088``."""
+
+    u, v = np.asarray(x, float) / DETECTOR_NPIX, np.asarray(y, float) / DETECTOR_NPIX
+    c = tuple(coeffs) + (0.0,) * (6 - len(coeffs))
+    return c[0] + c[1] * u + c[2] * v + c[3] * u * u + c[4] * u * v + c[5] * v * v
+
+
+#: tracecal statuses whose offsets are applied
+APPLIED_STATUSES = ("quadratic", "linear", "constant")
+
+
 @dataclass
 class TraceOffsets:
     """Per-SCA trace correction from self-calibration (pixels).
 
-    Each SCA carries a linear field model ``c0 + cx * x/4088 + cy * y/4088``
+    Each SCA carries a field model (:func:`field_value`: constant, linear or quadratic in position)
     for the cross-dispersion (``dx``) and along-dispersion (``dy``) offsets.
     """
 
@@ -66,11 +78,7 @@ class TraceOffsets:
     def get(self, sca: int, x: float = 2044.0, y: float = 2044.0) -> tuple[float, float]:
         out = []
         for coeffs in (self.dx.get(int(sca)), self.dy.get(int(sca))):
-            if coeffs is None:
-                out.append(0.0)
-            else:
-                c0, cx, cy = coeffs
-                out.append(float(c0 + cx * x / DETECTOR_NPIX + cy * y / DETECTOR_NPIX))
+            out.append(0.0 if coeffs is None else float(field_value(coeffs, x, y)))
         return out[0], out[1]
 
     @classmethod
@@ -92,7 +100,7 @@ class TraceOffsets:
         for row in table:
             sca = int(row["sca"])
             if new_format:
-                use = apply and str(row["status"]) in ("linear", "constant")
+                use = apply and str(row["status"]) in APPLIED_STATUSES
                 sig = float(row["dy_sigma"] if use else row["dy_sigma_raw"])
                 if np.isfinite(sig):             # no measurement at all: the default applies
                     dys[sca] = sig
@@ -100,8 +108,8 @@ class TraceOffsets:
                     continue
             elif not apply:
                 continue
-            dx[sca] = (float(row["dx_c0"]), float(row["dx_cx"]), float(row["dx_cy"]))
-            dy[sca] = (float(row["dy_c0"]), float(row["dy_cx"]), float(row["dy_cy"]))
+            dx[sca], dy[sca] = (tuple(float(row[f"{q}_{t}"]) if f"{q}_{t}" in table.colnames else 0.0
+                                      for t in ("c0", "cx", "cy", "cxx", "cxy", "cyy")) for q in ("dx", "dy"))
             if not new_format and "dy_rms" in table.colnames:
                 n = max(int(row["n_used_dy"]) if "n_used_dy" in table.colnames else 1, 1)
                 dys[sca] = float(row["dy_rms"]) / np.sqrt(n)

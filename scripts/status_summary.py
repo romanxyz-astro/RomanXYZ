@@ -59,11 +59,16 @@ if off.exists():
     elif "status" in t.colnames:
         st = Counter(str(s) for s in t["status"])
         say("rejected" not in st, f"SCA gate: {dict(st)}" + (f"; rejected: {list(t['sca'][t['status'] == 'rejected'])}" if "rejected" in st else ""))
-        lin = t[np.isin(t["status"], ["linear", "constant"])]
+        lin = t[np.isin(t["status"], ["quadratic", "linear", "constant"])]
         if len(lin):
             say(np.nanmax(lin["dy_rms"]) < 8, f"corrected SCAs: dy residual rms {np.nanmin(lin['dy_rms']):.1f}-{np.nanmax(lin['dy_rms']):.1f} px "
                 f"(want < 8); raw offsets {np.nanmin(lin['dy_sigma_raw']):.0f}-{np.nanmax(lin['dy_sigma_raw']):.0f} px")
-        say(np.nanmax(np.abs(t["dx_c0"])) < 1.0, f"cross-dispersion offsets |dx| <= {np.nanmax(np.abs(t['dx_c0'])):.2f} px (want < 1)")
+        if len(lin):
+            say(np.nanmax(lin["dx_rms"]) < 1.0, f"corrected SCAs: cross-dispersion star scatter dx_rms {np.nanmin(lin['dx_rms']):.2f}-"
+                f"{np.nanmax(lin['dx_rms']):.2f} px (want < 1; the offsets themselves, up to {np.nanmax(np.abs(lin['dx_c0'])):.0f} px, "
+                f"are the correction); then scripts/centring_test.py on the extraction")
+        if t.meta.get("coarse_alignment"):
+            print(f"        coarse alignment (data vs model translation): {', '.join(t.meta['coarse_alignment'])}")
         if t.meta.get("pair_n"):
             say(t.meta["pair_rms_corrected"] < 3, f"same stars in different exposures: dy rms {t.meta['pair_rms_raw']:.1f} px raw -> "
                 f"{t.meta['pair_rms_corrected']:.1f} px corrected (N={t.meta['pair_n']}; want < 3)")

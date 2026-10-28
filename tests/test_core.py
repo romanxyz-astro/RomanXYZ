@@ -114,8 +114,21 @@ def test_tracecal_field_fit_recovers_plane():
     x, y = rng.uniform(0, 4088, 40), rng.uniform(0, 4088, 40)
     v = -40 - 70 * y / 4088 + rng.normal(0, 1, 40)
     v[:3] += 80  # outliers
-    coef, rms, n = tracecal._fit_field(x, y, v)
-    assert coef[0] == pytest.approx(-40, abs=2) and coef[2] == pytest.approx(-70, abs=3) and n >= 35
+    coef, rms, n, order = tracecal._fit_field(x, y, v)
+    assert coef[0] == pytest.approx(-40, abs=2) and coef[2] == pytest.approx(-70, abs=3) and n >= 35 and order == 1
+
+
+def test_tracecal_field_fit_quadratic_when_it_pays():
+    rng = np.random.default_rng(5)
+    x, y = rng.uniform(0, 4088, 80), rng.uniform(0, 4088, 80)
+    u, w = x / 4088, y / 4088
+    v = 30 - 20 * u + 10 * w + 25 * u * u - 15 * u * w + 8 * w * w + rng.normal(0, 0.3, 80)
+    v[:5] -= 60
+    coef, rms, n, order = tracecal._fit_field(x, y, v)
+    assert order == 2 and rms < 0.5 and n >= 70
+    assert np.allclose(coef, [30, -20, 10, 25, -15, 8], atol=1.5)
+    uu, ww = 1000.0 / 4088, 3000.0 / 4088
+    assert trace.field_value(coef, 1000.0, 3000.0) == pytest.approx(30 - 20 * uu + 10 * ww + 25 * uu * uu - 15 * uu * ww + 8 * ww * ww, abs=0.3)
 
 
 def test_tracecal_gate_survives_wild_measurements_and_rejects_bad_scas():
@@ -354,3 +367,182 @@ def test_grouping_auto_falls_back_to_position_when_labels_split_kinds():
     assert sorted(set(assign_groups(both)["group_id"])) == ["group_001_A", "group_002_B"]   # labels kept when complete
     far = manifest(["P1_V1", "P1_V2", "P2_V1"], ["direct", "grism", "direct"], [10.0, 10.0, 50.0])
     assert len(set(assign_groups(far)["group_id"])) == 2                          # position: two fields stay apart
+
+
+def test_detection_rejects_hot_pixels_and_keeps_stars(tmp_path):
+    """Single hot pixels / cosmic rays and DQ-flagged pixels are not sources; PSF-like stars are."""
+
+    from astropy.io import fits
+    from astropy.table import Table
+    from scipy.special import erf
+
+    from romanxyz.imaging.catalog import build_direct_catalog
+
+    rng = np.random.default_rng(2)
+    n = 512
+    img = rng.normal(0, 0.05, (n, n))
+    dq = np.zeros((n, n), np.uint32)
+    stars = [(60.3 + 90 * k, 100.7 + 37 * (k % 3)) for k in range(5)]
+    for xs, ys in stars:                                       # pixel-integrated Gaussian, FWHM 1.4 px
+        s = 1.4 / 2.355
+        gx = 0.5 * (erf((np.arange(n) + 0.5 - xs) / (s * np.sqrt(2))) - erf((np.arange(n) - 0.5 - xs) / (s * np.sqrt(2))))
+        gy = 0.5 * (erf((np.arange(n) + 0.5 - ys) / (s * np.sqrt(2))) - erf((np.arange(n) - 0.5 - ys) / (s * np.sqrt(2))))
+        img += 20.0 * np.outer(gy, gx)
+    for k in range(20):                                        # hot pixels / cosmic rays, half of them flagged HOT
+        y, x = 250 + 10 * k, 30 + 22 * k
+        img[y, x] += 5.0 + k
+        if k % 2:
+            dq[y, x] |= 2048
+    hdr = fits.Header({"CTYPE1": "RA---TAN", "CTYPE2": "DEC--TAN", "CRVAL1": 10.0, "CRVAL2": 0.0, "CRPIX1": 256, "CRPIX2": 256,
+                       "CD1_1": -3.06e-5, "CD1_2": 0.0, "CD2_1": 0.0, "CD2_2": 3.06e-5})
+    out = build_direct_catalog(img, hdr, tmp_path / "cat.ecsv", config={"save_thumbnails": False, "zeropoint_ab": 26.0}, dq=dq)
+    cat = Table.read(out, format="ascii.ecsv")
+    found = [np.min(np.hypot(cat["x"] - xs, cat["y"] - ys)) < 1 for xs, ys in stars]
+    assert all(found) and len(cat) == len(stars)
+    assert np.all(cat["peak_frac"] < 0.6)
+    old = build_direct_catalog(img, hdr, tmp_path / "old.ecsv", config={"save_thumbnails": False, "max_peak_fraction": None,
+                                                                         "min_raw_pixels": 0, "dq_mask": []})
+    assert len(Table.read(old, format="ascii.ecsv")) >= len(stars) + 15     # the old cuts kept the spikes
+
+
+def test_mask_dq_flags_masks_bad_pixels_not_jumps():
+    from types import SimpleNamespace
+
+    from romanxyz.imaging.artifacts import mask_dq_flags
+
+    sci = np.ones((5, 5), np.float32)
+    dq = np.zeros((5, 5), np.uint32)
+    dq[0, 0], dq[1, 1], dq[2, 2], dq[3, 3] = 2048, 4, 2, 16777216 | 4      # HOT, JUMP_DET, SATURATED, UNRELIABLE_SLOPE + jump
+    ex = SimpleNamespace(sci=sci, dq=dq)
+    assert mask_dq_flags(ex) == 2
+    assert np.isnan(ex.sci[0, 0]) and np.isnan(ex.sci[3, 3]) and ex.sci[1, 1] == 1 and ex.sci[2, 2] == 1
+    assert ex.dq[0, 0] & 1 and not ex.dq[1, 1] & 1
+    ex2 = SimpleNamespace(sci=np.ones((5, 5), np.float32), dq=dq.copy())
+    assert mask_dq_flags(ex2, []) == 0
+
+
+def test_common_hot_pixels_need_both_kinds_and_jump_mask():
+    """A pixel hot in every exposure is masked; a compact knot only in the grism frames (a line) is not."""
+
+    from romanxyz.imaging.artifacts import common_hot_pixels, jump_pixel_mask
+
+    rng = np.random.default_rng(4)
+    frames = [rng.normal(0, 1, (200, 200)) for _ in range(3)]
+    for f in frames:
+        f[50, 60] += 40.0                                    # hot pixel, all exposures
+    for f in frames[1:]:
+        f[120:122, 80:82] += 30.0                            # compact knot in both grism exposures only
+    kinds = ["direct", "grism", "grism"]
+    m = common_hot_pixels(frames, kinds)
+    assert m[50, 60] and not m[120:122, 80:82].any()
+    assert not common_hot_pixels(frames[:1], kinds[:1]).any()            # one exposure: no common mask
+    assert jump_pixel_mask(frames[0]).shape == (200, 200)                # SAPPHIRES thresholds: rarely met at Roman's noise
+
+
+def test_saturated_star_stays_in_catalog(tmp_path):
+    """A star with a masked (saturated, DO_NOT_USE) core is the brightest source and must not be cut as junk."""
+
+    from astropy.io import fits
+    from astropy.table import Table
+
+    from romanxyz.imaging.catalog import build_direct_catalog
+
+    rng = np.random.default_rng(3)
+    n = 512
+    img = rng.normal(0, 0.05, (n, n))
+    yy, xx = np.mgrid[:n, :n]
+    r = np.hypot(xx - 250.2, yy - 260.7)
+    img += 400.0 / (1 + (r / 1.2) ** 3)                        # bright core + wings
+    dq = np.zeros((n, n), np.uint32)
+    core = r < 4
+    dq[core] |= 1 | 2                                          # DO_NOT_USE | SATURATED
+    img[core] = np.nan
+    hdr = fits.Header({"CTYPE1": "RA---TAN", "CTYPE2": "DEC--TAN", "CRVAL1": 10.0, "CRVAL2": 0.0, "CRPIX1": 256, "CRPIX2": 256,
+                       "CD1_1": -3.06e-5, "CD1_2": 0.0, "CD2_1": 0.0, "CD2_2": 3.06e-5})
+    cat = Table.read(build_direct_catalog(img, hdr, tmp_path / "cat.ecsv", config={"save_thumbnails": False, "zeropoint_ab": 26.0},
+                                          dq=dq), format="ascii.ecsv")
+    star = cat[np.argmin(np.hypot(cat["x"] - 250.2, cat["y"] - 260.7))]
+    assert np.hypot(star["x"] - 250.2, star["y"] - 260.7) < 1.5
+    assert star["saturated"] and star["sat_npix"] >= 40 and np.isfinite(star["snr"])
+
+
+def test_large_scale_halo_removed_traces_kept():
+    from romanxyz.grism.background import subtract_large_scale
+
+    rng = np.random.default_rng(4)
+    n = 1024
+    img = rng.normal(0, 0.1, (n, n))
+    yy, xx = np.mgrid[:n, :n]
+    img += 3.0 * np.exp(-0.5 * (np.hypot(xx - 600, yy - 500) / 120) ** 2)       # halo, ~30 sigma at its centre
+    cols = [150, 400, 610, 850]
+    for c in cols:                                                                # four 900-row traces
+        img[60:960, c - 1:c + 2] += 2.0
+    out, note, scattered = subtract_large_scale(img)
+    far = np.hypot(xx - 600, yy - 500) > 450
+    assert abs(np.nanmedian(out[far])) < 0.02
+    assert scattered[500, 560] and not scattered[far].any() and "flagged" in note   # halo flagged, nothing masked
+    assert np.all(np.isfinite(out)) and abs(np.median(out[440:560, 540:580])) < 0.15   # and subtracted
+    for c in cols:                                                                     # traces survive
+        assert abs(np.median(out[100:900, c]) - 2.0) < 0.5
+    masked, _, _ = subtract_large_scale(img, mask=True)
+    assert np.isnan(masked[500, 560]) and np.isfinite(masked[500, 610])               # mask=True: off the traces only
+
+
+def test_well_measured_drops_short_traces():
+    good = tracecal.well_measured([160, 150, 158, 30, 0, 140, 90])
+    assert list(good) == [True, True, True, False, False, True, False]
+
+
+def _synthetic_2d(tmp_path, line_row_offset=0.0, scattered=False):
+    """A combined 2-D product with one exposure and a line at 1.5 um."""
+
+    from astropy.io import fits
+    from astropy.table import Table
+
+    from romanxyz.grism.background import SCATTERED_LIGHT
+
+    rng = np.random.default_rng(6)
+    nrow, nw = 21, 1000
+    wave = 0.9505 + 0.001 * np.arange(nw)
+    rows = np.arange(nrow) - 10
+    line = rng.normal(0, 0.05, (nrow, nw))
+    j = int(np.argmin(np.abs(wave - 1.5)))
+    line[:, j - 2:j + 3] += 2.0 * np.exp(-0.5 * ((rows - line_row_offset) / 1.2) ** 2)[:, None]
+    hdr = {"wave_1": 0.9505, "d_wave": 0.001}
+    dq = np.zeros((nrow, nw), np.int32)
+    if scattered:
+        dq[8:13, j - 5:j + 5] |= SCATTERED_LIGHT
+    w = np.full((nrow, nw), 1 / 0.05**2)
+    prim = fits.PrimaryHDU()
+    prim.header["SCATFRAC"] = 0.1 if scattered else 0.0
+    hl = fits.HDUList([prim, fits.ImageHDU(np.float32(line), fits.Header(hdr), name="LINE2D"),
+                       fits.ImageHDU(np.float32(w), fits.Header(hdr), name="WHT2D"),
+                       fits.ImageHDU(np.float32(line), name="LINE2D-0"), fits.ImageHDU(np.float32(w), name="WHT2D-0"),
+                       fits.ImageHDU(dq, name="DQ2D-0"), fits.BinTableHDU(Table({"wavelength": wave}), name="WAVE-0")])
+    path = tmp_path / ("s2d_scat.fits" if scattered else f"s2d_{line_row_offset:g}.fits")
+    hl.writeto(path)
+    return path
+
+
+def test_confident_line_must_sit_on_the_trace(tmp_path):
+    from astropy.io import fits
+
+    from romanxyz.products.emitters import exposure_line_flux, line_on_trace
+
+    with fits.open(_synthetic_2d(tmp_path, 0.0)) as h:
+        off, snr = line_on_trace(h, 15000.0)
+        ex = exposure_line_flux(h, 15000.0)
+    assert abs(off) < 0.3 and snr > 20 and len(ex) == 1 and ex[0][0] / ex[0][1] > 20
+    with fits.open(_synthetic_2d(tmp_path, 4.0)) as h:                 # a neighbour's line, 4 rows off the trace
+        off, _ = line_on_trace(h, 15000.0)
+    assert off > 2.5
+
+
+def test_scattered_light_labels_lines(tmp_path):
+    from romanxyz.grism.line_search import scattered_light_at
+    from romanxyz.products import PRODUCT_VERSION
+
+    path = _synthetic_2d(tmp_path, scattered=True)
+    assert scattered_light_at(path, 15000.0) == (True, 0.1)
+    assert scattered_light_at(path, 12000.0)[0] is False
+    assert PRODUCT_VERSION == "v0.1"

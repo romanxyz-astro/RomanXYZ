@@ -111,7 +111,8 @@ def extract_2d_spec(img, wrange, x0, y0, dxs, dys, wave, img_wht, img_dq, img_li
     covx[:, :-1] = frac * (1.0 - frac) * v_hi[:, :-1]  # rows k and k+1 share detector pixel base_k + 1
     covx[~np.isfinite(covx)] = 0.0
     d_lo, d_hi = gather(img_dq, 1)
-    dq = np.maximum(d_lo, d_hi).astype(np.int32)  # keep any flagged neighbour; off-detector = DO_NOT_USE
+    # keep any flagged neighbour's bits (bitwise); off-detector = DO_NOT_USE; bit 31 does not fit int32
+    dq = ((d_lo.astype(np.int64) | d_hi.astype(np.int64)) & 0x7FFFFFFF).astype(np.int32)
     with np.errstate(divide="ignore"):
         wht = np.where(np.isfinite(var) & (var > 0), 1.0 / var, 0.0)
 
@@ -681,6 +682,15 @@ def _combine_2d_source(source_id, source_row, frames, config):
 
     line_check, roll_summary = roll_consistency(frames["fits"], getattr(config, "roll_check", None))
 
+    from .background import SCATTERED_LIGHT
+
+    scat = []
+    for hdul in frames["fits"]:              # share of the central +-3 rows on halo / ghost pixels (flagged in prepare)
+        dq = np.asarray(hdul["DQ2D"].data).astype(np.int64)
+        mid = dq.shape[0] // 2 if dq.shape[0] < dq.shape[1] else dq.shape[1] // 2
+        core = dq[mid - 3:mid + 4] if dq.shape[0] < dq.shape[1] else dq[:, mid - 3:mid + 4]
+        use = (core & 1) == 0
+        scat.append(float(np.mean((core[use] & SCATTERED_LIGHT) > 0)) if use.any() else 0.0)
     stats_rows = []
     for idx, hdul in enumerate(frames["fits"]):
         valid = arr_w[:, idx].sum(axis=-1) > 0
@@ -690,10 +700,10 @@ def _combine_2d_source(source_id, source_row, frames, config):
                            np.round(wave_sample_c[valid][-1], 4) if np.any(valid) else np.nan,
                            float(hdul["WAVE"].header.get("SIGDYSYS", np.nan)), float(hdul["WAVE"].header.get("SIGDYPOS", np.nan)),
                            float(rolls[idx]), int(roll_of[idx]), float(meta[idx].get("pa_disp", np.nan)),
-                           line_check[idx]["line_shift_pix"], line_check[idx]["line_snr"], line_check[idx]["line_xcen_pix"]))
+                           line_check[idx]["line_shift_pix"], line_check[idx]["line_snr"], line_check[idx]["line_xcen_pix"], scat[idx]))
     stats = Table(rows=stats_rows, names=["index", "name", "sca", "x0", "y0", "DIFF_X", "DIFF_Y", "wave_0", "wave_1",
                                           "sigma_dy_sys", "sigma_dy_pos", "roll", "roll_index", "pa_disp",
-                                          "line_shift_pix", "line_snr", "line_xcen_pix"])
+                                          "line_shift_pix", "line_snr", "line_xcen_pix", "scat_frac"])
 
     hdu = fits.PrimaryHDU()
     hdu.header["RA0"] = (float(source_row["RA"]), "source RA [deg]")
@@ -705,6 +715,7 @@ def _combine_2d_source(source_id, source_row, frames, config):
     hdu.header["ROLLREF"] = (int(roll_summary["ref"]), "reference exposure of the line check (-1: none)")
     hdu.header["ROLLWAVE"] = (_card_value(roll_summary["wave_A"] / 1e4 if np.isfinite(roll_summary["wave_A"]) else np.nan),
                               "wavelength of the checked line [um]")
+    hdu.header["SCATFRAC"] = (round(max(scat), 3) if scat else 0.0, "max share of the trace on bright-star halo/ghost pixels")
     hdu.header["PIPELINE"] = ("RomanXYZ", "reduction pipeline")
     hdu.header["PIPEVER"] = (__version__, "pipeline version")
     hdu.header["COMMENT"] = "RomanXYZ: Roman eXtraction by YZ"
@@ -734,6 +745,7 @@ def _combine_2d_source(source_id, source_row, frames, config):
                 image(cl, "COVL2D" + suffix, "Covariance between wavelength bins j and j+1", f"({bunit})^2"),
                 image(planes["LINE2D"], "LINE2D" + suffix, "Continuum-filtered 2-D spectrum (gapped median along the trace)"),
                 image(planes["CONTAM2D"], "CONTAM2D" + suffix, "Flat-f_nu contamination model from neighbouring sources"),
+                image(planes["SPEC2D"] - np.nan_to_num(planes["CONTAM2D"]), "DECONTAM2D" + suffix, "SPEC2D - CONTAM2D: decontaminated 2-D spectrum"),
                 image(planes["CONTAMERR2D"], "CONTAMERR2D" + suffix, "1-sigma uncertainty of CONTAM2D (systematic, linear)")]
 
     hdus = [hdu, *coadd_hdus(combined, W, coverage, covx, covl), fits.BinTableHDU(stats, name="STATS")]
@@ -782,6 +794,8 @@ def _frame_hdus(frames):
     different roll angles, which the coadd averages away.
     """
 
+    from astropy.io import fits
+
     out = []
     meta = frames.get("meta") or [{} for _ in frames["fits"]]
     for idx, hdul in enumerate(frames["fits"]):
@@ -801,6 +815,10 @@ def _frame_hdus(frames):
                 for key, val in zip(("JAC11", "JAC12", "JAC21", "JAC22"), m.get("jacobian", (np.nan,) * 4)):
                     h.header[key] = (_card_value(val), "d(E,N)/d(x,y) at source [arcsec/px]")
             out.append(h)
+            if name == "CONTAM2D" and "SPEC2D" in hdul:
+                d = fits.ImageHDU(np.float32(hdul["SPEC2D"].data - np.nan_to_num(hdul["CONTAM2D"].data)), name=f"DECONTAM2D-{idx}")
+                d.header["COMMENT"] = "SPEC2D - CONTAM2D: decontaminated 2-D spectrum of this exposure"
+                out.append(d)
     return out
 
 

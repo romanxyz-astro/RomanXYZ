@@ -29,6 +29,7 @@ class GrismConfig:
     # Source selection for extraction.
     source_min_snr: float = 10.0
     source_max_count: int = 0
+    source_min_flux_radius: float = 0.0
     source_min_coverage: float = 0.3
     detector_npix: int = 4088
     edge_pix: int = 4
@@ -55,7 +56,8 @@ def build_grism_config(user: dict[str, Any] | None = None) -> GrismConfig:
     flat.update({k: v for k, v in user.items() if not isinstance(v, dict) or k in ("trace", "sensitivity", "roll_check")})
     aliases = {"aperture_pix": "extract1d_aperture_pix", "recenter": "extract1d_recenter",
                "recenter_max_pix": "extract1d_recenter_max_pix", "min_valid_pixels": "extract1d_min_valid_pixels",
-               "min_snr": "source_min_snr", "max_count": "source_max_count", "min_coverage": "source_min_coverage"}
+               "min_snr": "source_min_snr", "max_count": "source_max_count", "min_coverage": "source_min_coverage",
+               "min_flux_radius": "source_min_flux_radius"}
     valid = set(GrismConfig.__dataclass_fields__)
     clean = {}
     for key, value in flat.items():

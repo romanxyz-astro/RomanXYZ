@@ -12,9 +12,10 @@ the grism exposures themselves:
     ``S(lambda(y)) * dlambda/dy * (a + b lambda)`` -- the sensitivity cut-on and
     cut-off pin it; the linear term absorbs the unknown SED slope.
 
-Per SCA, a linear field model ``c0 + cx x/4088 + cy y/4088`` is fitted to each
-offset (a constant when there are few calibrators): a robust L1 start, then
-iterative clipping.  Measurements that end at the edge of the shift search are
+Per SCA, a field model in position (:func:`romanxyz.grism.trace.field_value`) is
+fitted to each offset: quadratic when enough calibrators survive and it fits clearly
+better, else linear ``c0 + cx x/4088 + cy y/4088``, else a constant; a robust L1
+start, then iterative clipping.  Measurements that end at the edge of the shift search are
 failures and are dropped.  Each SCA's ``dy`` solution passes a gate
 (``max_rms_pix``, ``min_keep_fraction``, ``min_sources``) or is ``rejected``,
 and is applied only when the offsets exceed ``min_apply_pix``.  The table records per SCA:
@@ -24,7 +25,7 @@ and is applied only when the offsets exceed ``min_apply_pix``.  The table record
   fit's own error;
 * ``dy_sigma_raw`` -- the same *without* correction: the robust rms of the
   measured offsets about zero (what an uncalibrated trace model is off by);
-* ``status`` -- ``linear`` or ``constant`` (applied), ``rejected`` (failed the
+* ``status`` -- ``quadratic``, ``linear`` or ``constant`` (applied), ``rejected`` (failed the
   gate) or ``small`` (offsets below ``min_apply_pix``: the estimator's own bias
   would dominate), neither corrected.
 
@@ -47,6 +48,8 @@ from pathlib import Path
 import numpy as np
 from astropy.table import Table
 
+from .trace import APPLIED_STATUSES, field_value
+
 
 def _gauss(x, a, c, s, b0, b1):
     return a * np.exp(-0.5 * ((x - c) / s) ** 2) + b0 + b1 * x
@@ -62,7 +65,8 @@ def select_calibrators(source_list: Table, catalog: Table, max_n: int = 60, min_
         c = cat.get(int(row["ID"]))
         if c is None or not np.isfinite(c["snr"]) or c["snr"] < min_snr or row["coverage"] < 0.95:
             continue
-        if "flux_radius" in catalog.colnames and np.isfinite(c["flux_radius"]) and c["flux_radius"] > max_flux_radius:
+        saturated = "saturated" in catalog.colnames and bool(c["saturated"])      # large flux_radius, but a star
+        if not saturated and "flux_radius" in catalog.colnames and np.isfinite(c["flux_radius"]) and c["flux_radius"] > max_flux_radius:
             continue
         rows.append((int(row["ID"]), float(row["x0"]), float(row["y0"]), float(c["kron_flux"])))
     if not rows:
@@ -77,32 +81,121 @@ def select_calibrators(source_list: Table, catalog: Table, max_n: int = 60, min_
     return Table(arr, names=["ID", "x0", "y0", "flux"], dtype=[int, float, float, float])
 
 
-def measure_source(image, sca, x0, y0, trace_model, sensitivity, wave_fit=(1.1, 1.8), search=250.0, search_x: int = 15):
+def _star_like(row, edge: float = 150.0, npix: int = 4088) -> bool:
+    """Round, away from the direct image's edges (where detector-edge junk and streaks pose as bright sources)."""
+
+    if not (np.isfinite(row["kron_flux"]) and row["kron_flux"] > 0):
+        return False
+    if "a" in row.colnames and "b" in row.colnames and not (row["b"] >= 0.5 * row["a"]):
+        return False
+    return bool(edge <= row["x"] < npix - edge and edge <= row["y"] < npix - edge)
+
+
+def coarse_alignment(image, source_list: Table, catalog: Table, trace_model, sensitivity, n_bright: int = 10,
+                     search=(400, 900), min_contrast: float = 1.5, min_sep: int = 25, n_candidates: int = 5) -> dict:
+    """Global translation of the real traces relative to the model, for offsets beyond the per-star searches.
+
+    Only the ``n_bright`` brightest round sources away from the edges (saturated stars, when the catalog flags
+    at least three) take part: in a crowded field their traces (often of saturated
+    stars, with broad halos) are the only ones that cannot be confused with a neighbour's, while the many
+    fainter traces make chance alignments.  Their model traces (offsets ignored, 1.0-1.9 um, Gaussian
+    sigma 4 px across, weight sqrt(flux)) are cross-correlated (FFT) with the frame smoothed by the same
+    width, over ``|tx| <= search[0]``, ``|ty| <= search[1]``.  ``contrast`` is the peak over the best peak at
+    least ``min_sep`` px away across the dispersion; ``used`` is False (and the shift zero) below
+    ``min_contrast``.  A long trace matches itself shifted along its length, so ``dy`` is a starting point
+    that the per-star fit refines within ``search_pix``.  Returns ``{dx, dy, contrast, n, used, candidates}``;
+    ``candidates`` are the ``n_candidates`` strongest distinct peaks, best first.
+    """
+
+    from scipy import ndimage
+
+    model = copy.copy(trace_model)
+    model.offsets = type(trace_model.offsets)()
+    model.wave_range = (1.0, 1.9)
+    flux = {int(r["ID"]): float(r["kron_flux"]) for r in catalog if _star_like(r)}
+    sl = source_list[[int(i) in flux and c >= 0.8 for i, c in zip(source_list["ID"], source_list["coverage"])]]
+    if "sat_npix" in catalog.colnames:
+        # Brighter than saturation but unsaturated is a galaxy or junk (amplifier glow, streaks): saturated stars
+        # only, ranked and weighted by their saturated area (their Kron fluxes are lower limits).
+        npx = {int(r["ID"]): float(r["sat_npix"]) for r in catalog if r["sat_npix"] >= 4}
+        if sum(int(i) in npx for i in sl["ID"]) >= 3:
+            sl = sl[[int(i) in npx for i in sl["ID"]]]
+            flux = {i: npx[i] ** 1.5 for i in npx}                     # weight sqrt(flux) = area^0.75
+    none = {"dx": 0.0, "dy": 0.0, "contrast": 0.0, "n": 0, "used": False, "candidates": []}
+    if len(sl) < 2:
+        return none
+    order = np.argsort([-flux[int(i)] for i in sl["ID"]])[:n_bright]
+    img = np.nan_to_num(np.asarray(image, float))
+    n_y, n_x = img.shape
+    sm = ndimage.gaussian_filter(np.clip(img, 0, None), (2, 4))
+    coarse = ndimage.median_filter(sm[::8, ::8], size=15)
+    sm -= np.repeat(np.repeat(coarse, 8, 0), 8, 1)[:n_y, :n_x]
+    tmpl = np.zeros_like(img)
+    sca = int(source_list.meta["sca"])
+    offs = np.arange(-12, 13)
+    for j in order:
+        r = sl[j]
+        dxs, dys, _ = model.trace(sca, r["x0"], r["y0"])
+        if dxs.size < 2:
+            continue
+        rows = np.arange(int(np.ceil(r["y0"] + dys.min())), int(np.floor(r["y0"] + dys.max())) + 1)
+        xc = np.interp(rows, r["y0"] + dys, r["x0"] + dxs)
+        cols = np.rint(xc).astype(int)[:, None] + offs[None, :]
+        v = np.sqrt(flux[int(r["ID"])]) * np.exp(-0.5 * ((cols - xc[:, None]) / 4.0) ** 2)
+        ok = (rows[:, None] >= 0) & (rows[:, None] < n_y) & (cols >= 0) & (cols < n_x)
+        np.add.at(tmpl, (np.broadcast_to(rows[:, None], cols.shape)[ok], cols[ok]), v[ok])
+    sx, sy = int(search[0]), int(search[1])
+    shape = (n_y + 2 * sy + 1, n_x + 2 * sx + 1)                     # zero padding: no wrap-around
+    cc = np.fft.irfft2(np.fft.rfft2(sm, shape) * np.conj(np.fft.rfft2(tmpl, shape)), shape)
+    # cc[T] = sum_p data(p) tmpl(p - T): the data are the model moved by T
+    win = cc[np.ix_(np.arange(-sy, sy + 1) % shape[0], np.arange(-sx, sx + 1) % shape[1])]
+    i, j = np.unravel_index(int(np.argmax(win)), win.shape)
+    other = win.copy()
+    other[:, max(j - min_sep, 0):j + min_sep + 1] = -np.inf
+    con = float(win[i, j] / max(float(np.max(other)), 1e-30))
+    cands, rest = [], win.copy()            # the strongest distinct peaks, for validation by the per-star fits
+    while len(cands) < n_candidates and np.isfinite(rest).any():
+        a, b = np.unravel_index(int(np.argmax(rest)), rest.shape)
+        cands.append((float(b - sx), float(a - sy)))
+        rest[max(a - 100, 0):a + 101, max(b - min_sep, 0):b + min_sep + 1] = -np.inf
+    if not con >= min_contrast:
+        return {**none, "contrast": con, "n": len(order), "candidates": cands}
+    return {"dx": float(j - sx), "dy": float(i - sy), "contrast": con, "n": len(order), "used": True, "candidates": cands}
+
+
+def measure_source(image, sca, x0, y0, trace_model, sensitivity, wave_fit=(1.1, 1.8), search=250.0, search_x: int = 15,
+                   start=(0.0, 0.0)):
     """Return ``(dx, dy, n_rows)`` for one calibrator (model offsets are ignored here).
 
-    ``dx``: first a coarse offset, the peak of the median of the frame along the model path within
-    ``+-search_x`` px, then Gaussian centres of every fourth row around the model path plus that offset.
+    ``start`` = (tx, ty): a translation of the model trace to start from (:func:`coarse_alignment`).
+    ``dx``: the peak of the frame's median along the (translated) path within ``+-search_x`` px, then
+    Gaussian centres of every fourth row; returned as the offset from the model path at the same rows.
+    ``dy``: the relabelling shift that best matches the along-trace counts with the sensitivity curve,
+    searched within ``ty +- search``.
     """
 
     from scipy.optimize import curve_fit
 
+    tx, ty = (float(v) for v in start)
     model = copy.copy(trace_model)
     model.offsets = type(trace_model.offsets)()
     model.wave_range = (0.75, 2.2)  # wide, so shifted models are not clamped at the band edges
     dxs, dys, wavs = model.trace(sca, x0, y0)
     npix = image.shape[0]
-    xt, yt = x0 + dxs, y0 + dys
-    ok = (yt >= 4) & (yt <= npix - 5) & (xt >= 12) & (xt <= npix - 13)
-    ok &= (xt >= 12 + search_x) & (xt <= npix - 13 - search_x)
-    sel = ok & (wavs >= wave_fit[0]) & (wavs <= wave_fit[1])
+    inside = (dys - ty >= dys[0]) & (dys - ty <= dys[-1])
+    xp = x0 + np.interp(dys - ty, dys, dxs) + tx          # translated path at each row
+    wav_t = np.interp(dys - ty, dys, wavs)
+    yt = y0 + dys
+    ok = inside & (yt >= 4) & (yt <= npix - 5) & (xp >= 12 + search_x) & (xp <= npix - 13 - search_x)
+    sel = ok & (wav_t >= wave_fit[0]) & (wav_t <= wave_fit[1])
     if sel.sum() < 20:
         return np.nan, np.nan, 0
     offs = np.arange(-search_x, search_x + 1)
     stack = np.nanmedian(np.asarray(image, float)[np.rint(yt[sel]).astype(int)[:, None],
-                                                  np.rint(xt[sel]).astype(int)[:, None] + offs[None, :]], axis=0)
+                                                  np.rint(xp[sel]).astype(int)[:, None] + offs[None, :]], axis=0)
     coarse = float(offs[int(np.nanargmax(stack))]) if np.isfinite(stack).any() else 0.0
     centers = []
-    for xi, yi in zip(xt[sel][::4] + coarse, yt[sel][::4]):
+    for xi, yi, xm in zip(xp[sel][::4] + coarse, yt[sel][::4], (x0 + dxs)[sel][::4]):
         xx = np.arange(int(round(xi)) - 6, int(round(xi)) + 7)
         v = np.asarray(image[int(round(yi)), xx], dtype=float)
         if not np.all(np.isfinite(v)):
@@ -112,15 +205,16 @@ def measure_source(image, sca, x0, y0, trace_model, sensitivity, wave_fit=(1.1, 
         except Exception:  # noqa: BLE001
             continue
         if p[0] > 0 and 0.4 < abs(p[2]) < 3 and abs(p[1]) < 4:
-            centers.append(p[1] + coarse)
+            centers.append(xi + p[1] - xm)                 # offset from the model path at this row
     if len(centers) < 20:
         return np.nan, np.nan, len(centers)
     dx = float(np.median(centers))
 
-    rows = np.rint(yt[ok]).astype(int)
-    cols = np.rint(xt[ok] + dx).astype(int)
+    okp = (yt >= 4) & (yt <= npix - 5) & (x0 + dxs + dx >= 4) & (x0 + dxs + dx <= npix - 5)
+    rows = np.rint(yt[okp]).astype(int)
+    cols = np.rint(x0 + dxs[okp] + dx).astype(int)
     obs = np.array([np.nansum(image[r, c - 3:c + 4]) for r, c in zip(rows, cols)])
-    lam, dyo = wavs[ok], dys[ok]
+    lam, dyo = wavs[okp], dys[okp]
     dlam = np.abs(np.gradient(lam))
 
     def chi2(shift):
@@ -130,15 +224,57 @@ def measure_source(image, sca, x0, y0, trace_model, sensitivity, wave_fit=(1.1, 
         coef, *_ = np.linalg.lstsq(design, obs, rcond=None)
         return float(np.nansum((obs - design @ coef) ** 2))
 
-    coarse = np.arange(-search, search + 0.1, 2.0)
-    best = coarse[int(np.argmin([chi2(s) for s in coarse]))]
-    if abs(best) >= search - 2.0:  # minimum at the edge of the search: no real match
+    grid = ty + np.arange(-search, search + 0.1, 2.0)
+    best = grid[int(np.argmin([chi2(s) for s in grid]))]
+    if abs(best - ty) >= search - 2.0:  # minimum at the edge of the search: no real match
         return dx, np.nan, len(centers)
     fine = np.arange(best - 3, best + 3.01, 0.25)
     return dx, float(fine[int(np.argmin([chi2(s) for s in fine]))]), len(centers)
 
 
+def _measure_all(image, sca, cals, task, start, search, search_x, field=None) -> list[tuple]:
+    """measure_source for every calibrator; ``field`` = solve_sca result: start each star at its prediction."""
+
+    rows = []
+    for row in cals:   # failed measurements are kept as NaN: "found stars, could not measure them" is a diagnosis
+        st = start
+        if field is not None:
+            pdx, pdy = float(field_value(field["dx"], row["x0"], row["y0"])), float(field_value(field["dy"], row["x0"], row["y0"]))
+            st = (pdx + field["slope"] * pdy, pdy)               # a translation whose dx at fixed row is pdx
+        dx, dy, n = measure_source(image, sca, row["x0"], row["y0"], task["trace"], task["sens"], search=search,
+                                   search_x=search_x, start=st)
+        rows.append((sca, int(row["ID"]), row["x0"], row["y0"], dx, dy, n, start[0], start[1]))   # the frame's global start
+    return rows
+
+
+def well_measured(n_rows, fraction: float = 0.75) -> np.ndarray:
+    """Calibrators whose trace was centroided along most of its length: at least ``fraction`` of the
+    90th-percentile row count among them.  A star too faint for its trace to be seen gives a number anyway
+    (whatever feature lies nearest), so the row count, not the direct-image S/N, decides."""
+
+    n = np.asarray(n_rows, float)
+    if not (n > 0).any():
+        return np.zeros(n.size, dtype=bool)
+    return n >= fraction * np.percentile(n[n > 0], 90)
+
+
+def _frame_solution(rows, gate) -> dict:
+    a = np.array([r[2:6] for r in rows], float)
+    a[~well_measured([r[6] for r in rows])] = np.nan
+    # one frame: a linear field (a quadratic from a few stars extrapolates badly into the second pass)
+    sol = solve_sca(a[:, 0], a[:, 1], a[:, 2], a[:, 3], **gate, max_order=1) if len(a) >= gate["min_sources"] else {"status": "rejected"}
+    sol["ok"] = sol["status"] in APPLIED_STATUSES + ("small",) and np.isfinite(sol.get("dx_rms", np.nan))
+    return sol
+
+
 def _calibrate_frame(task: dict) -> list[tuple]:
+    """Per-star offsets in one frame.  With ``coarse_align``: each candidate global translation is tried on the
+    brightest ``coarse_n_validate`` calibrators and the one whose offsets fit a smooth field best (the tracecal
+    gate) is kept; then all calibrators are measured from it, and measured again starting each star at the
+    fitted field model (``refine_search_x_pix``, ``refine_search_pix``), which recovers stars whose offset differs
+    from the global one by more than the first search; the second pass is kept when it fits about as well
+    along and better across the dispersion."""
+
     import warnings
 
     from astropy.io import fits
@@ -147,63 +283,129 @@ def _calibrate_frame(task: dict) -> list[tuple]:
     sl = Table.read(task["list"], format="ascii.ecsv")
     sca = int(sl.meta["sca"])
     cals = select_calibrators(sl, task["catalog"], max_n=int(config.get("max_sources", 60)), min_snr=float(config.get("min_snr", 50.0)))
-    rows = []
     if len(cals) == 0:
-        return rows
+        return []
     image = fits.getdata(task["frame"], "SCI")
+    search, search_x = float(config.get("search_pix", 250.0)), int(config.get("search_x_pix", 15))
+    gate = {"max_rms_pix": float(config.get("max_rms_pix", 15.0)), "min_keep_fraction": float(config.get("min_keep_fraction", 0.4)),
+            "min_sources": int(config.get("min_sources", 3)), "min_apply_pix": 0.0, "max_rms_dx_pix": float(config.get("max_rms_dx_pix", 3.0))}
+    # a field model good enough to start the second pass from need not pass the gate
+    lenient = {**gate, "max_rms_pix": 2 * gate["max_rms_pix"], "max_rms_dx_pix": 3 * gate["max_rms_dx_pix"]}
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        for row in cals:   # failed measurements are kept as NaN: "found stars, could not measure them" is a diagnosis
-            dx, dy, n = measure_source(image, sca, row["x0"], row["y0"], task["trace"], task["sens"],
-                                       search=float(config.get("search_pix", 250.0)), search_x=int(config.get("search_x_pix", 15)))
-            rows.append((sca, int(row["ID"]), row["x0"], row["y0"], dx, dy, n))
+        start = (0.0, 0.0)
+        if not config.get("coarse_align", False):
+            return _measure_all(image, sca, cals, task, start, search, search_x)
+        # the offsets vary across an SCA by tens of px: the first pass after a global start searches wider
+        search_x = int(config.get("coarse_search_x_pix", 30))
+        al = coarse_alignment(image, sl, task["catalog"], task["trace"], task["sens"],
+                              n_bright=int(config.get("coarse_n_bright", 10)),
+                              search=tuple(config.get("coarse_search_pix", (400, 900))),
+                              min_contrast=float(config.get("coarse_min_contrast", 1.5)))
+        if al["used"]:
+            start = (al["dx"], al["dy"])
+        d = copy.copy(task["trace"])
+        d.offsets = type(task["trace"].offsets)()
+        dxs, dys, _ = d.trace(sca, 2044.0, 2044.0)
+        slope = float(np.median(np.gradient(dxs, dys)))
+        # other SCAs' solutions (dx at the centre, dy), offered when this SCA failed on its own
+        extra = [(dxr + slope * dyr, dyr) for dxr, dyr in task.get("extra_starts", [])]
+        sub = cals[: int(config.get("coarse_n_validate", 25))]
+        best = None
+        for cand in al["candidates"] + extra:
+            sol = _frame_solution(_measure_all(image, sca, sub, task, cand, search, search_x), gate)
+            # most calibrators on one smooth field wins (a wrong start leaves most of them unmeasured or clipped)
+            if sol["ok"] and (best is None or (sol["n_used_dy"], -sol["dy_rms"]) > (best[1]["n_used_dy"], -best[1]["dy_rms"])):
+                best = (cand, sol)
+        if best is not None:
+            start = best[0]
+        rows = _measure_all(image, sca, cals, task, start, search, search_x)
+        sol = _frame_solution(rows, gate)
+        # re-centre on the measured offsets (a start off along the dispersion pushes stars past the dy search)
+        m = np.array([r[4:6] for r in rows], float)
+        if np.isfinite(m).all(axis=1).sum() >= 10:
+            mdx, mdy = np.nanmedian(m[np.isfinite(m).all(axis=1)], axis=0)
+            rows2 = _measure_all(image, sca, cals, task, (mdx + slope * mdy, mdy), search, search_x)
+            sol2 = _frame_solution(rows2, gate)
+            if sol2["ok"] and (not sol["ok"] or sol2["n_used_dy"] > sol["n_used_dy"]):
+                rows, sol = rows2, sol2
+        start_sol = sol if sol["ok"] else _frame_solution(rows, lenient)
+        if start_sol["ok"]:
+            start_sol["slope"] = slope
+            refined = _measure_all(image, sca, cals, task, start, float(config.get("refine_search_pix", 60.0)),
+                                   int(config.get("refine_search_x_pix", 6)), field=start_sol)
+            sol2 = _frame_solution(refined, gate)
+            if sol2["ok"] and (not sol["ok"] or (sol2["n_used_dy"] >= 0.8 * sol["n_used_dy"]
+                                                 and sol2["dy_rms"] <= 1.5 * max(sol["dy_rms"], 2.0)
+                                                 and sol2["dx_rms"] <= max(sol["dx_rms"], 1.0))):
+                rows = refined
     return rows
 
 
-def _l1_plane(x, y, v, n_iter: int = 30):
-    """Least-absolute-deviation plane ``c0 + cx x/4088 + cy y/4088`` (IRLS), a start the outliers cannot drag."""
+def _design(x, y, order: int):
+    u, v = np.asarray(x, float) / 4088.0, np.asarray(y, float) / 4088.0
+    cols = [np.ones(u.size), u, v] + ([u * u, u * v, v * v] if order == 2 else [])
+    return np.c_[tuple(cols)]
 
-    A = np.c_[np.ones(v.size), x / 4088.0, y / 4088.0]
-    coef = np.array([np.median(v), 0.0, 0.0])
+
+def _l1_fit(x, y, v, order: int = 1, n_iter: int = 30):
+    """Least-absolute-deviation field model (IRLS), a start the outliers cannot drag."""
+
+    A = _design(x, y, order)
+    coef = np.zeros(A.shape[1])
+    coef[0] = np.median(v)
     for _ in range(n_iter):
         w = 1.0 / np.maximum(np.abs(v - A @ coef), 0.5)
         coef = np.linalg.lstsq(A * w[:, None] ** 0.5, v * w ** 0.5, rcond=None)[0]
     return coef
 
 
-def _fit_field(x, y, v, min_linear: int = 8, nclip: int = 6):
-    """Clipped linear field model ``c0 + cx x/4088 + cy y/4088`` (or a constant).
+def _clipped_fit(x, y, v, ok, order, nclip, start=None):
+    """Clipped field model of ``order`` (0, 1, 2) from an L1 start, or from a least-squares fit to the stars
+    ``start`` (e.g. those a lower order kept): ``(coef6, rms, keep)``."""
 
-    Returns ``(coef, rms, n_used)``; the clipping starts from a robust fit, so a
-    few wild measurements cannot pull the first solution off the good ones.
-    """
-
-    x, y, v = np.asarray(x, float), np.asarray(y, float), np.asarray(v, float)
-    ok = np.isfinite(v)
-    linear = ok.sum() >= min_linear
-
-    def predict(c):
-        return c[0] + c[1] * x / 4088.0 + c[2] * y / 4088.0
-
-    coef = _l1_plane(x[ok], y[ok], v[ok]) if linear else np.array([np.nanmedian(v[ok]), 0.0, 0.0]) if ok.any() else np.zeros(3)
+    if order == 0:
+        coef = np.array([np.nanmedian(v[ok])] if ok.any() else [0.0])
+    elif start is not None and start.sum() >= 3 * order + 3:
+        coef = np.linalg.lstsq(_design(x[start], y[start], order), v[start], rcond=None)[0]
+    else:
+        coef = _l1_fit(x[ok], y[ok], v[ok], order)
     keep = ok.copy()
     for _ in range(nclip):
-        res = v - predict(coef)
+        res = v - _design(x, y, order)[:, :coef.size] @ coef if order else v - coef[0]
         mad = 1.4826 * np.median(np.abs(res[keep] - np.median(res[keep])))
         new = ok & (np.abs(res) < max(3 * mad, 1.0))
         if new.sum() < 3:
             break
         converged = np.array_equal(new, keep)
         keep = new
-        if linear and keep.sum() >= min_linear:
-            A = np.c_[np.ones(keep.sum()), x[keep] / 4088.0, y[keep] / 4088.0]
-            coef = np.linalg.lstsq(A, v[keep], rcond=None)[0]
-        else:
-            coef = np.array([np.median(v[keep]), 0.0, 0.0])
+        coef = np.linalg.lstsq(_design(x[keep], y[keep], order), v[keep], rcond=None)[0] if order else np.array([np.median(v[keep])])
         if converged:
             break
-    rms = float(np.nanstd((v - predict(coef))[keep])) if keep.any() else np.nan
-    return coef, rms, int(keep.sum())
+    c6 = np.zeros(6)
+    c6[:coef.size] = coef
+    rms = float(np.nanstd((v - field_value(c6, x, y))[keep])) if keep.any() else np.nan
+    return c6, rms, keep
+
+
+def _fit_field(x, y, v, min_linear: int = 8, min_quadratic: int = 20, nclip: int = 6, quad_gain: float = 0.8):
+    """Clipped field model (:func:`romanxyz.grism.trace.field_value`): quadratic in position when at least
+    ``min_quadratic`` calibrators survive and it brings the residual rms below ``quad_gain`` x the linear one,
+    else linear (``min_linear``), else a constant.  Returns ``(coef6, rms, n_used, order)``; the clipping starts
+    from a robust (L1) fit, so a few wild measurements cannot pull the first solution off the good ones.
+    """
+
+    x, y, v = np.asarray(x, float), np.asarray(y, float), np.asarray(v, float)
+    ok = np.isfinite(v)
+    if not ok.any():
+        return np.zeros(6), np.nan, 0, 0
+    order = 1 if ok.sum() >= min_linear else 0
+    coef, rms, keep = _clipped_fit(x, y, v, ok, order, nclip)
+    if order == 1 and keep.sum() >= min_quadratic:
+        c2, r2, k2 = _clipped_fit(x, y, v, ok, 2, nclip, start=keep)      # from the linear fit's stars: stable
+        if k2.sum() >= min_quadratic and r2 < quad_gain * rms and k2.sum() >= 0.8 * keep.sum():
+            coef, rms, keep, order = c2, r2, k2, 2
+    return coef, rms, int(keep.sum()), order
 
 
 def _robust_rms(v) -> float:
@@ -225,7 +427,7 @@ def _pair_check(src: Table, coefs: dict) -> dict:
     for r in src:
         if np.isfinite(r["dy"]):
             c = coefs.get(int(r["sca"]))
-            model = 0.0 if c is None else c[0] + c[1] * r["x0"] / 4088.0 + c[2] * r["y0"] / 4088.0
+            model = 0.0 if c is None else float(field_value(c, r["x0"], r["y0"]))
             by_id.setdefault(int(r["ID"]), []).append((float(r["dy"]), float(r["dy"] - model)))
     for vals in by_id.values():
         for a in vals[1:]:
@@ -236,31 +438,49 @@ def _pair_check(src: Table, coefs: dict) -> dict:
 
 
 def solve_sca(x, y, dx, dy, max_rms_pix: float = 15.0, min_keep_fraction: float = 0.4, min_sources: int = 3,
-              min_apply_pix: float = 5.0) -> dict:
+              min_apply_pix: float = 5.0, max_rms_dx_pix: float = 3.0, max_order: int = 2) -> dict:
     """One SCA's offsets from its calibrators, with the acceptance gate.
 
     ``rejected`` when fewer than ``min_sources`` (or ``min_keep_fraction`` of the
     measured) calibrators survive clipping, or their residual rms exceeds
-    ``max_rms_pix``.  ``small`` when the measured offsets are within
+    ``max_rms_pix`` (``max_rms_dx_pix`` across the dispersion).  ``max_order`` 1 never fits a quadratic.  ``small`` when the measured offsets are within
     ``min_apply_pix`` of zero (robust rms): the model is already good to the
     estimator's own bias (about -1.4 px on exact models), so correcting would
     only add it.  Neither is corrected; both get ``dy_sigma = dy_sigma_raw``.
     """
 
     x, y, dy = np.asarray(x, float), np.asarray(y, float), np.asarray(dy, float)
-    cdx, rdx, _ = _fit_field(x, y, np.asarray(dx, float))
+    nq = 20 if max_order >= 2 else 10 ** 9
+    cdx, rdx, _, _ = _fit_field(x, y, np.asarray(dx, float), min_quadratic=nq)
     n_meas = int(np.isfinite(dy).sum())
-    cdy, rdy, ndy = _fit_field(x, y, dy) if n_meas else (np.zeros(3), np.nan, 0)
+    cdy, rdy, ndy, order = _fit_field(x, y, dy, min_quadratic=nq) if n_meas else (np.zeros(6), np.nan, 0, 0)
     raw = _robust_rms(dy)
-    n_par = 3 if ndy >= 8 else 1  # _fit_field fits a plane from min_linear = 8 points
-    if ndy < min_sources or not np.isfinite(rdy) or rdy > max_rms_pix or ndy < min_keep_fraction * n_meas:
+    n_par = {0: 1, 1: 3, 2: 6}[order]
+    if ndy < min_sources or not np.isfinite(rdy) or rdy > max_rms_pix or ndy < min_keep_fraction * n_meas \
+            or not rdx <= max_rms_dx_pix:
         status, sigma = "rejected", raw
     elif raw < min_apply_pix:
         status, sigma = "small", raw
     else:
-        status, sigma = ("linear" if n_par == 3 else "constant"), float(rdy * np.sqrt(1.0 + n_par / ndy))
+        status, sigma = {0: "constant", 1: "linear", 2: "quadratic"}[order], float(rdy * np.sqrt(1.0 + n_par / ndy))
     return {"dx": tuple(cdx), "dx_rms": rdx, "dy": tuple(cdy), "dy_rms": rdy, "n_used_dy": ndy, "n_measured_dy": n_meas,
             "dy_sigma": sigma, "dy_sigma_raw": raw, "status": status}
+
+
+def _source_table(per_source) -> Table:
+    return Table(rows=per_source or None, names=["sca", "ID", "x0", "y0", "dx", "dy", "n_rows", "start_dx", "start_dy"],
+                 dtype=[int, int, float, float, float, float, int, float, float])
+
+
+def _solve_scas(src: Table, gate: dict, config: dict) -> dict:
+    out = {}
+    for sca in sorted(set(int(s) for s in src["sca"])):
+        sub = src[src["sca"] == sca]
+        if len(sub) < gate["min_sources"]:
+            continue
+        good = well_measured(sub["n_rows"], float(config.get("min_rows_fraction", 0.75)))
+        out[sca] = solve_sca(sub["x0"], sub["y0"], np.where(good, sub["dx"], np.nan), np.where(good, sub["dy"], np.nan), **gate)
+    return out
 
 
 def calibrate_traces(frames: dict[str, Path], source_lists: dict[str, Path], catalog: Table, trace_model, sensitivity,
@@ -273,32 +493,44 @@ def calibrate_traces(frames: dict[str, Path], source_lists: dict[str, Path], cat
     config = config or {}
     tasks = [{"frame": str(frame), "list": str(source_lists[key]), "catalog": catalog, "trace": trace_model,
               "sens": sensitivity, "config": config} for key, frame in frames.items()]
-    per_source = [row for rows in map_workers(_calibrate_frame, tasks, int(config.get("n_workers", 1))) for row in rows]
-    src = Table(rows=per_source or None, names=["sca", "ID", "x0", "y0", "dx", "dy", "n_rows"],
-                dtype=[int, int, float, float, float, float, int])
+    n_workers = int(config.get("n_workers", 1))
+    per_frame = dict(zip(frames, map_workers(_calibrate_frame, tasks, n_workers)))
+    gate = {"max_rms_pix": float(config.get("max_rms_pix", 15.0)), "min_keep_fraction": float(config.get("min_keep_fraction", 0.4)),
+            "min_sources": int(config.get("min_sources", 3)), "min_apply_pix": float(config.get("min_apply_pix", 5.0)),
+            "max_rms_dx_pix": float(config.get("max_rms_dx_pix", 3.0))}
+    src = _source_table([row for rows in per_frame.values() for row in rows])
+    sols = _solve_scas(src, gate, config)
+    solved = [sol for sol in sols.values() if sol["status"] in APPLIED_STATUSES]
+    failed = [key for key, rows in per_frame.items() if rows and sols.get(int(rows[0][0]), {}).get("status") == "rejected"]
+    if config.get("coarse_align", False) and failed and len(solved) >= 3:
+        # the offsets of SCAs that did solve are plausible starts for those that did not
+        starts = [(float(field_value(sol["dx"], 2044.0, 2044.0)), float(field_value(sol["dy"], 2044.0, 2044.0))) for sol in solved]
+        retry = [{**t, "extra_starts": starts} for key, t in zip(frames, tasks) if key in failed]
+        for key, rows in zip(failed, map_workers(_calibrate_frame, retry, n_workers)):
+            per_frame[key] = rows
+        src = _source_table([row for rows in per_frame.values() for row in rows])
+        sols = _solve_scas(src, gate, config)
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     src.write(output_path.with_name("trace_offsets_per_source.ecsv"), format="ascii.ecsv", overwrite=True)
-    gate = {"max_rms_pix": float(config.get("max_rms_pix", 15.0)), "min_keep_fraction": float(config.get("min_keep_fraction", 0.4)),
-            "min_sources": int(config.get("min_sources", 3)), "min_apply_pix": float(config.get("min_apply_pix", 5.0))}
     rows, applied = [], {}
-    for sca in sorted(set(int(s) for s in src["sca"])):
+    for sca, sol in sols.items():
         sub = src[src["sca"] == sca]
-        if len(sub) < gate["min_sources"]:
-            continue
-        sol = solve_sca(sub["x0"], sub["y0"], sub["dx"], sub["dy"], **gate)
-        if sol["status"] in ("linear", "constant"):
+        if sol["status"] in APPLIED_STATUSES:
             applied[sca] = sol["dy"]
-        rows.append((sca, *sol["dx"], sol["dx_rms"], *sol["dy"], sol["dy_rms"], len(sub), sol["n_used_dy"], sol["n_measured_dy"],
-                     sol["dy_sigma"], sol["dy_sigma_raw"], sol["status"]))
+        rows.append((sca, *sol["dx"][:3], sol["dx_rms"], *sol["dy"][:3], sol["dy_rms"], len(sub), sol["n_used_dy"], sol["n_measured_dy"],
+                     sol["dy_sigma"], sol["dy_sigma_raw"], sol["status"], *sol["dx"][3:], *sol["dy"][3:]))
     names = ["sca", "dx_c0", "dx_cx", "dx_cy", "dx_rms", "dy_c0", "dy_cx", "dy_cy", "dy_rms", "n_sources", "n_used_dy",
-             "n_measured_dy", "dy_sigma", "dy_sigma_raw", "status"]
-    table = Table(rows=rows or None, names=names, dtype=[int] + [float] * 8 + [int, int, int, float, float, str])
+             "n_measured_dy", "dy_sigma", "dy_sigma_raw", "status", "dx_cxx", "dx_cxy", "dx_cyy", "dy_cxx", "dy_cxy", "dy_cyy"]
+    table = Table(rows=rows or None, names=names, dtype=[int] + [float] * 8 + [int, int, int, float, float, str] + [float] * 6)
     table.meta["backend"] = getattr(trace_model, "name", "")
-    table.meta["model"] = "offset = c0 + cx * x/4088 + cy * y/4088 (pixels)"
+    table.meta["model"] = "offset = c0 + cx u + cy v + cxx u^2 + cxy u v + cyy v^2, u, v = x, y / 4088 (pixels)"
     table.meta["gate"] = gate
     table.meta.update(_pair_check(src, applied))
     table.meta["n_calibrators"] = len(src)
+    if len(src):
+        starts = sorted({(int(r["sca"]), float(r["start_dx"]), float(r["start_dy"])) for r in src})
+        table.meta["coarse_alignment"] = [f"SCA{s}: ({x:+.0f}, {y:+.0f}) px" for s, x, y in starts if (x or y)]
     table.meta["n_measured_dx"] = int(np.isfinite(np.asarray(src["dx"], float)).sum()) if len(src) else 0
     table.meta["n_measured_dy"] = int(np.isfinite(np.asarray(src["dy"], float)).sum()) if len(src) else 0
     table.write(output_path, format="ascii.ecsv", overwrite=True)

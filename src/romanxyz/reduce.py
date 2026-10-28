@@ -76,6 +76,15 @@ def run_reduce(config: dict, groups: list[str] | None = None, steps=("imaging", 
             t0 = time.time()
             run_post_group(table, output_root, config, overwrite=overwrite, n_workers=n_workers)
             timings["post_s"] = round(time.time() - t0, 1)
+        if "grism" in steps and config.get("products", {}).get("enabled", True):
+            from .products import make_products
+
+            t0 = time.time()
+            try:
+                make_products(output_root / group_id, config, manifest=table, n_workers=n_workers)
+            except Exception as exc:  # noqa: BLE001 -- the reduction itself is done; report and go on
+                print(f"[products] {group_id}: failed: {exc!r}")
+            timings["products_s"] = round(time.time() - t0, 1)
         summary = {"group_id": group_id, "n_exposures": len(table), "n_workers": n_workers, **timings}
         (output_root / group_id / "timings.json").write_text(json.dumps(summary, indent=2))
         summaries.append(summary)

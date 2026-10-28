@@ -80,7 +80,8 @@ def run_imaging_group(group_manifest, output_root, config: dict, step: str = "al
     if step in ("prepare", "all"):
         art = dict(cfg.get("artifacts", {}))
         if art.get("enabled", False):
-            hot = recurring_hot_pixel_files(direct, dirs["prepared"], art, config, kind="direct")
+            hot = (common_hot_pixel_files(table, dirs["prepared"].parent.parent / "hotpixels", art, config, n_workers=n_workers)
+                   if art.get("common_hot_pixels", True) else recurring_hot_pixel_files(direct, dirs["prepared"], art, config, kind="direct"))
             for task in tasks:
                 task["hot_mask"] = hot.get(int(direct[direct["filepath"] == task["filepath"]]["sca"][0]))
         for out in map_workers(_prepare_worker, tasks, n_workers):
@@ -164,6 +165,43 @@ def recurring_hot_pixel_files(table: Table, out_dir: Path, art: dict, config: di
     return out
 
 
+def _common_hot_task(task):
+    from astropy.io import fits
+
+    from .artifacts import common_hot_pixels
+
+    imgs = [read_exposure(f, wcs_from_truth=task["wcs_from_truth"], asdf_options=task["asdf"]).sci for f in task["files"]]
+    mask = common_hot_pixels(imgs, task["kinds"], sigma=float(task["art"].get("sigma", 5.0)), max_area=int(task["art"].get("hot_max_area", 5)),
+                             num_shot=task["art"].get("num_shot"), both_kinds=bool(task["art"].get("both_kinds", True)))
+    fits.writeto(task["out"], mask.astype(np.uint8), overwrite=True)
+    return task["sca"], task["out"], int(mask.sum())
+
+
+def common_hot_pixel_files(table: Table, out_dir: Path, art: dict, config: dict, overwrite: bool = False, n_workers: int = 1) -> dict:
+    """SAPPHIRES-style common hot-pixel mask per SCA from *all* exposures of the group (direct and grism),
+    ``<out_dir>/hotpixels_common_SCAxx.fits``, built once and shared by the imaging and grism chains; ``{sca: path}``."""
+
+    from ..parallel import map_workers
+
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    tasks, out = [], {}
+    for sca in sorted(set(int(v) for v in table["sca"])):
+        rows = table[table["sca"] == sca]
+        path = out_dir / f"hotpixels_common_SCA{sca:02d}.fits"
+        if len(rows) < 2:
+            continue
+        if path.exists() and not overwrite:
+            out[sca] = str(path)
+            continue
+        tasks.append({"sca": sca, "files": [str(r["filepath"]) for r in rows], "kinds": [str(r["kind"]) for r in rows],
+                      "out": str(path), "art": art, "wcs_from_truth": bool(config.get("simulation", {}).get("wcs_from_truth", True)),
+                      "asdf": dict(config.get("asdf", {}))})
+    for sca, path, _n in map_workers(_common_hot_task, tasks, n_workers):
+        out[sca] = path
+    return out
+
+
 def mask_artifacts(exposure, art: dict, hot_mask_path=None) -> list[str]:
     """Mask spikes (and recurring hot pixels, when a mask file is given) in place; returns history notes."""
 
@@ -175,7 +213,19 @@ def mask_artifacts(exposure, art: dict, hot_mask_path=None) -> list[str]:
 
     mask = spike_mask(exposure.sci, good=(exposure.dq & 1) == 0, sigma=float(art.get("sigma", 5.0)),
                       max_area=int(art.get("max_area", 4)), sharpness=float(art.get("sharpness", 5.0)), grow=int(art.get("grow", 1)))
+    if not art.get("spikes", True):
+        mask[:] = False
     notes = [f"artifacts: {int(mask.sum())} spike pixels masked"]
+    if art.get("jump_mask", False):
+        from .artifacts import jump_pixel_mask
+
+        from .artifacts import hot_islands
+
+        # only where the jump is also a compact island: Roman's undersampled star cores trip the difference test
+        jm = jump_pixel_mask(exposure.sci, kernel=int(art.get("jump_kernel", 7)), positive=float(art.get("jump_positive", 9000.0)),
+                             negative=float(art.get("jump_negative", -5000.0))) & hot_islands(exposure.sci, sigma=float(art.get("sigma", 5.0)))
+        mask |= jm
+        notes.append(f"{int(jm.sum())} jump pixels masked")
     if hot_mask_path:
         hot = fits.getdata(hot_mask_path).astype(bool)
         mask |= hot
@@ -246,9 +296,13 @@ def _catalog_worker(task: dict) -> dict:
         with fits.open(task["prepared"], memmap=False) as hdul:
             sci = np.asarray(hdul["SCI"].data, dtype=float)
             header = hdul["SCI"].header
-            build_direct_catalog(sci, header, out, config=task["cfg"].get("source_detection", {}), overwrite=task["overwrite"])
-        n = len(Table.read(out, format="ascii.ecsv"))
-        return {"input": task["prepared"], "output": str(out), "status": "completed", "notes": f"{n} sources"}
+            dq = np.asarray(hdul["DQ"].data) if "DQ" in hdul else None
+            build_direct_catalog(sci, header, out, config=task["cfg"].get("source_detection", {}), overwrite=task["overwrite"], dq=dq)
+        cat = Table.read(out, format="ascii.ecsv")
+        rej = cat.meta.get("n_rejected") or {}
+        note = f"{len(cat)} sources" + (f" (rejected: {rej.get('single_pixel_peak', 0)} single-pixel peaks, "
+                                         f"{rej.get('few_raw_pixels', 0)} with < min_raw_pixels)" if rej else "")
+        return {"input": task["prepared"], "output": str(out), "status": "completed", "notes": note}
     except Exception as exc:  # noqa: BLE001
         return {"input": task["prepared"], "output": str(out), "status": "error", "notes": error_note(exc)}
 

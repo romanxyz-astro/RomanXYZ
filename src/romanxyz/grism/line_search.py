@@ -179,3 +179,30 @@ def search_lines_in_file(path, min_snr: float = 5.0, estimator: str = "optimal",
     if best is not None:
         best["contam_frac"] = contamination_fraction(wave, total, contam, best["center_A"])
     return best, lines
+
+
+def scattered_light_at(spec2d_path, center_A: float, half_rows: int = 3, half_pix: int = 3) -> tuple[bool, float]:
+    """``(line_flag, SCATFRAC)``: does the line at ``center_A`` touch bright-star halo / ghost pixels (DQ bit
+    :data:`romanxyz.grism.background.SCATTERED_LIGHT`, central +-``half_rows`` rows, +-``half_pix`` px) in any
+    exposure, and the spectrum's overall share of such pixels (header ``SCATFRAC``)."""
+
+    from astropy.io import fits
+
+    from .background import SCATTERED_LIGHT
+
+    flag = False
+    with fits.open(spec2d_path, memmap=False) as h:
+        frac = float(h[0].header.get("SCATFRAC", 0.0))
+        for k in range(len(h)):
+            name = h[k].name
+            if not (name.startswith("DQ2D-") and name[5:].isdigit()) or f"WAVE-{name[5:]}" not in h:
+                continue
+            wave = np.asarray(h[f"WAVE-{name[5:]}"].data["wavelength"], float) * 1e4
+            if not (wave.min() <= center_A <= wave.max()):
+                continue
+            j = int(np.argmin(np.abs(wave - center_A)))
+            dq = np.asarray(h[name].data).astype(np.int64)
+            mid = dq.shape[0] // 2
+            box = dq[mid - half_rows:mid + half_rows + 1, max(j - half_pix, 0):j + half_pix + 1]
+            flag |= bool(np.any(box & SCATTERED_LIGHT))
+    return flag, frac

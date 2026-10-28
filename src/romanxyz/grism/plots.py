@@ -21,7 +21,7 @@ def _robust_limits(image, lo=5, hi=99.5):
 
 
 def make_diagnostic_plot(spec2d_path, spec1d_path, output_path, direct_image=None, direct_wcs=None, solution=None,
-                         truth_z=None, aperture: int = 2, dpi: int = 110):
+                         truth_z=None, aperture: int = 2, dpi: int = 300):
     import matplotlib
 
     matplotlib.use("Agg")

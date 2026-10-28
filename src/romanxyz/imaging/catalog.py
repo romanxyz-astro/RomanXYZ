@@ -37,6 +37,17 @@ DEFAULT_DETECTION = {
     "clean_param": 1.0,
     "min_snr": 5.0,
     "min_area": 0,
+    # Hot pixels, cosmic rays: SEP's minarea counts pixels of the *smoothed* image, which spreads one
+    # bright pixel over the kernel.  Require pixels above threshold in the unsmoothed image, and reject
+    # sources whose 3x3 light sits mostly in one pixel (a star's centre pixel holds ~35-45 %).
+    "min_raw_pixels": 2,          # 3 removes a third more noise but also ~1 % of real faint sources (Wang+22)
+    "max_peak_fraction": 0.7,
+    # Both cuts are for small sources only: SEP reports tnpix = 0 for large objects with masked
+    # (saturated) cores, and the brightest stars must stay in the catalog (their traces dominate the grism).
+    "junk_max_area": 32,
+    # DQ flags never used for detection (L2 / romancal names).  Saturated and jump-corrected pixels keep
+    # valid slopes and stay.
+    "dq_mask": ["DO_NOT_USE", "DEAD", "HOT", "WARM", "TELEGRAPH", "OTHER_BAD_PIXEL", "NON_SCIENCE", "REFERENCE_PIXEL"],
     "edge_margin": 0,
     "save_segmap": False,
     # Segmentation-masked cutouts of every source (for the morphology contamination model).
@@ -48,9 +59,25 @@ DEFAULT_DETECTION = {
 }
 
 
+def dq_bad(dq, names) -> np.ndarray | None:
+    """True where ``dq`` carries any of the flags ``names`` (roman_datamodels pixel flag names)."""
+
+    if dq is None or not names:
+        return None
+    from roman_datamodels.dqflags import pixel
+
+    bits = 0
+    for name in names:
+        bits |= int(pixel[str(name).upper()].value)
+    return (np.asarray(dq).astype(np.uint32) & np.uint32(bits)) > 0
+
+
 def build_direct_catalog(sci: np.ndarray, header, output_path: str | Path, config: dict | None = None,
-                         overwrite: bool = False) -> Path:
-    """Detect sources on a background-subtracted direct image and write an ECSV catalog."""
+                         overwrite: bool = False, dq=None) -> Path:
+    """Detect sources on a background-subtracted direct image and write an ECSV catalog.
+
+    ``dq``: the image's data-quality array; pixels with a flag in ``dq_mask`` are ignored.
+    """
 
     from astropy import wcs
     from astropy.io import fits
@@ -59,6 +86,11 @@ def build_direct_catalog(sci: np.ndarray, header, output_path: str | Path, confi
     if output_path.exists() and not overwrite:
         return output_path
     cfg = {**DEFAULT_DETECTION, **(config or {})}
+    # saturated cores: flagged SATURATED (without a DQ array: NaN; prepared images also hold masked bad pixels as NaN)
+    sat_mask = dq_bad(dq, ["SATURATED"]) if dq is not None else ~np.isfinite(np.asarray(sci, dtype=float))
+    flagged = dq_bad(dq, cfg.get("dq_mask"))
+    if flagged is not None:
+        sci = np.where(flagged, np.nan, np.asarray(sci, dtype=float))
     backend = str(cfg.get("backend", "sep")).lower()
     if backend == "sep":
         try:
@@ -69,6 +101,7 @@ def build_direct_catalog(sci: np.ndarray, header, output_path: str | Path, confi
         detection = _detect_with_photutils(np.asarray(sci, dtype=float), cfg)
     else:
         raise ValueError(f"Unknown source-detection backend: {backend!r}")
+    detection["sat_mask"] = sat_mask
     catalog = _build_table(detection, header, wcs)
     zp = cfg.get("zeropoint_ab")
     if zp is not None and len(catalog):
@@ -169,6 +202,7 @@ def _detect_with_sep(sci: np.ndarray, cfg: dict) -> dict:
         "snr": snr,
         "flux_radius": flux_radius,
         "peak": np.asarray(objects["peak"], dtype=float),
+        "raw_npix": np.asarray(objects["tnpix"], dtype=float),
         "flag": np.asarray(objects["flag"], dtype=int),
         "segmap": np.asarray(segmap, dtype=np.int32),
         "data_sub": data_sub,
@@ -303,6 +337,74 @@ def _detect_with_photutils(sci: np.ndarray, cfg: dict) -> dict:
     }
 
 
+def peak_fraction(data_sub, x, y) -> np.ndarray:
+    """Share of each source's 3x3 light (around its brightest pixel within +-2 px) in that one pixel."""
+
+    n = len(x)
+    out = np.full(n, np.nan)
+    if data_sub is None or n == 0:
+        return out
+    ny, nx = data_sub.shape
+    for i, (xi, yi) in enumerate(zip(np.asarray(x, float), np.asarray(y, float))):
+        if not (np.isfinite(xi) and np.isfinite(yi)):
+            continue
+        cx, cy = int(round(xi)), int(round(yi))
+        y0, x0 = max(cy - 2, 1), max(cx - 2, 1)
+        win = data_sub[y0:min(cy + 3, ny - 1), x0:min(cx + 3, nx - 1)]
+        if win.size == 0:
+            continue
+        jy, jx = np.unravel_index(int(np.nanargmax(win)), win.shape)
+        py, px = y0 + jy, x0 + jx
+        box = data_sub[py - 1:py + 2, px - 1:px + 2]
+        tot = float(np.nansum(np.clip(box, 0, None)))
+        out[i] = float(data_sub[py, px]) / tot if tot > 0 else np.nan
+    return out
+
+
+def saturated_core(sat_mask, x, y, radius: int = 2) -> np.ndarray:
+    """True for sources with a saturated (NaN or SATURATED-flagged) pixel within ``radius`` of their centre;
+    their Kron fluxes are lower limits."""
+
+    out = np.zeros(len(x), dtype=bool)
+    if sat_mask is None:
+        return out
+    ny, nx = sat_mask.shape
+    for i, (xi, yi) in enumerate(zip(np.asarray(x, float), np.asarray(y, float))):
+        if np.isfinite(xi) and np.isfinite(yi):
+            cx, cy = int(round(xi)), int(round(yi))
+            out[i] = bool(sat_mask[max(cy - radius, 0):min(cy + radius + 1, ny), max(cx - radius, 0):min(cx + radius + 1, nx)].any())
+    return out
+
+
+def saturated_pixels(sat_mask, segmap, labels, n: int) -> np.ndarray:
+    """Saturated pixels in each source's segment: grows monotonically with a saturated star's flux."""
+
+    if sat_mask is None or segmap is None or labels is None:
+        return np.zeros(n)
+    counts = np.bincount(segmap[sat_mask].ravel(), minlength=int(segmap.max()) + 1)
+    return counts[np.asarray(labels, int)].astype(float)
+
+
+def _fill_saturated_photometry(detection: dict) -> None:
+    """A saturated star's Kron aperture can come out NaN (masked core): use its segment flux, a lower limit,
+    with the noise of ``area`` background pixels, so that it is not dropped by the S/N cut."""
+
+    if not detection["saturated"].any() or detection.get("data_sub") is None:
+        return
+    sat = detection["saturated"] & ~np.isfinite(np.asarray(detection["snr"], float))
+    if not sat.any():
+        return
+    d = detection["data_sub"]
+    v = d[::8, ::8][np.isfinite(d[::8, ::8])]
+    rms = 1.4826 * float(np.median(np.abs(v - np.median(v)))) if v.size else np.nan
+    flux = np.asarray(detection["flux"], float)[sat]
+    err = rms * np.sqrt(np.asarray(detection["area"], float)[sat])
+    for key, val in (("kron_flux", flux), ("kron_fluxerr", err), ("snr", flux / err)):
+        arr = np.asarray(detection[key], float).copy()
+        arr[sat] = val
+        detection[key] = arr
+
+
 def _build_table(detection: dict, header, wcs) -> Table:
     """Assemble the ECSV catalog, applying area and edge cuts."""
 
@@ -314,6 +416,9 @@ def _build_table(detection: dict, header, wcs) -> Table:
     min_area = int(cfg.get("min_area", 0))
     if min_area > 0 and len(detection.get("area", [])):
         keep &= np.asarray(detection["area"], dtype=float) >= min_area
+    detection["saturated"] = saturated_core(detection.get("sat_mask"), x, y)
+    detection["sat_npix"] = saturated_pixels(detection.get("sat_mask"), detection.get("segmap"), detection.get("label"), len(x))
+    _fill_saturated_photometry(detection)
     # Bright-source cut. WFSS extraction costs seconds per source, so a
     # low-SNR tail dominates the run for spectra that are not usable anyway.
     min_snr = float(cfg.get("min_snr", 0.0) or 0.0)
@@ -324,6 +429,17 @@ def _build_table(detection: dict, header, wcs) -> Table:
     if margin > 0:
         ny, nx = detection["shape"]
         keep &= (x >= margin) & (x < nx - margin) & (y >= margin) & (y < ny - margin)
+    detection["peak_frac"] = peak_fraction(detection.get("data_sub"), x, y)
+    small = np.asarray(detection.get("area", np.zeros(len(x))), dtype=float) < float(cfg.get("junk_max_area", 32))
+    n_before = int(keep.sum())
+    max_pf = cfg.get("max_peak_fraction")
+    if max_pf is not None and np.isfinite(detection["peak_frac"]).any():
+        keep &= ~(small & (detection["peak_frac"] > float(max_pf)))
+    n_after_peak = int(keep.sum())
+    min_raw = int(cfg.get("min_raw_pixels", 0) or 0)
+    if min_raw > 0 and "raw_npix" in detection:
+        keep &= ~small | (np.asarray(detection["raw_npix"], dtype=float) >= min_raw)
+    rejected = {"single_pixel_peak": n_before - n_after_peak, "few_raw_pixels": n_after_peak - int(keep.sum())}
 
     columns = CATALOG_COLUMNS + [name for name in SHAPE_COLUMNS if name in detection]
     if not np.any(keep):
@@ -346,9 +462,14 @@ def _build_table(detection: dict, header, wcs) -> Table:
     catalog["y"] = y
     catalog["segment_flux"] = np.asarray(detection["flux"], dtype=float)[keep]
     catalog["area"] = np.asarray(detection["area"], dtype=float)[keep]
+    catalog["peak_frac"] = np.asarray(detection["peak_frac"], dtype=float)[keep]
+    if "raw_npix" in detection:
+        catalog["raw_npix"] = np.asarray(detection["raw_npix"], dtype=float)[keep]
     for name in SHAPE_COLUMNS:
         if name in detection:
             catalog[name] = np.asarray(detection[name])[keep]
+    catalog["saturated"] = np.asarray(detection["saturated"], dtype=bool)[keep]
+    catalog["sat_npix"] = np.asarray(detection["sat_npix"], dtype=float)[keep]
     if "label" in detection:
         catalog["seg_id"] = np.asarray(detection["label"], dtype=int)[keep]
 
@@ -357,6 +478,7 @@ def _build_table(detection: dict, header, wcs) -> Table:
     }
     catalog.meta["n_detected"] = int(len(detection["x"]))
     catalog.meta["n_kept"] = int(len(x))
+    catalog.meta["n_rejected"] = rejected
     return catalog
 
 

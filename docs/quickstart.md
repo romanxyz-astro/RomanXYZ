@@ -241,6 +241,17 @@ Kinematic stamps are read with the standalone `src/romanxyz/stamp_reader.py`; se
 All fluxes are f_λ in 10⁻¹⁷ erg s⁻¹ cm⁻² Å⁻¹ and wavelengths are in µm. The full
 product description is in [implementation.md §4](implementation.md#4-data-products).
 
+### Product folder
+
+Every `romanxyz reduce` ends by writing `<output_root>/products_v<major.minor>/<group>/`. It contains:
+- mosaics (ASDF + PNG) and catalogs (spec catalog of direct S/N ≥ 10 sources, confident emitters, line
+  measurements, broad-line candidates);
+- every 2-D/1-D science product (hard links), stamps and line maps;
+- VI pages, quick-look science figures, and the trace/wavelength quality reference.
+
+Rebuild it with `pixi run romanxyz make-products --config <config.yaml>`. Its `README.md` lists every file;
+the `products:` section of `configs/default.yaml` sets the selections.
+
 ## 6. Validate
 
 ```bash

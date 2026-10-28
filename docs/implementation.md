@@ -96,6 +96,40 @@ most cosmic rays before L2. NIRCam's wisp and jump-threshold steps are not porte
 the first external L2 test the step removed 302 of 304 single-pixel detections; all 20
 galaxies were kept, with no masked pixel within 4 px of any of them.
 
+**Bad pixels and hot pixels** (both chains, in `prepare`):
+- L2 DQ flags (`grism.dq_mask`; detection uses `imaging.source_detection.dq_mask`): dead, hot, warm, low-QE,
+  unreliable slope, persistence, no gain, other bad pixels → NaN. About 1 % of pixels; saturated and
+  jump-corrected pixels keep their valid slopes.
+- With `artifacts.enabled`, the SAPPHIRES common hot-pixel mask (`artifacts.common_hot_pixels`) is built per SCA
+  from all exposures of the group, direct and grism together, and shared by both chains
+  (`<group>/hotpixels/hotpixels_common_SCAxx.fits`).
+  - Hot island: fewer than 6 px, above 5σ over a local background in 50 px cells.
+  - Masked if hot in ≥ min(3, N) exposures, and in both a direct and a grism exposure when both exist
+    (`both_kinds`). Emission-line knots and stars don't recur at one pixel across both kinds.
+- Single-frame spikes (sharpness test) are masked as before.
+- SAPPHIRES's jump mask is available (`jump_mask`, compact islands only), but its NIRCam thresholds rarely fire
+  on Roman data.
+- Commissioning test frame, SCA 14: about 160,000 DQ pixels, 264 common hot pixels and 6,000–11,000 spike pixels
+  per frame. No bright-star cores and no emission-line knots were hit.
+
+**Spurious detections** (`imaging.source_detection`): hot pixels and cosmic rays pass SEP's `npixels`,
+because that counts pixels of the *smoothed* image, which spreads one bright pixel over the 5×5 kernel.
+Three cuts remove them:
+
+- pixels with a DQ flag in `dq_mask` (`DO_NOT_USE, DEAD, HOT, WARM, TELEGRAPH, OTHER_BAD_PIXEL,
+  NON_SCIENCE, REFERENCE_PIXEL`) are ignored;
+- `max_peak_fraction` (0.7): a source whose brightest pixel holds more than this share of the light in the
+  3×3 box around it is rejected. Roman stars and galaxies stay ≤ 0.35 (Wang+22 stars: ≤ 0.31; CyVerse
+  galaxies: 0.13–0.35), while spikes are at 0.7–1;
+- `min_raw_pixels` (2): pixels above threshold in the unsmoothed image (SEP `tnpix`).
+
+The catalog gets `peak_frac` and `raw_npix` columns, and the status note counts the rejections.
+- CyVerse F106 L2 image without 1/f removal or artifact masking: 324 → 20 detections, all galaxies the
+  old cuts found kept.
+- Wang+22 SCA 9: 7,070 → 6,724.
+
+Check `peak_frac` of stars for the bluest filters (F062, F087), where the PSF is most undersampled.
+
 ### 3.2 Grism `prepare` (`grism/background.py`)
 
 1. Read the rate image and apply the astrometric solution of the paired direct image.
@@ -786,6 +820,7 @@ file are resolved against that file's directory.
 | `grism.extract1d.optimal` | `true` | write optimal columns |
 | `grism.tracecal.*` | 50, 60, 3, 250 | calibrator S/N, count, minimum, dy search (px) |
 | `grism.tracecal.max_rms_pix, min_keep_fraction, min_apply_pix` | 15, 0.4, 5 | gate (§3.5) |
+| `imaging.source_detection.max_peak_fraction`, `min_raw_pixels`, `dq_mask` | 0.7, 2, (see §3.1) | spurious-detection cuts |
 | `grism.line_search_quality.estimator` | `optimal` | spectrum searched for lines |
 | `grism.line_search_quality.max_contam_frac`, `max_fwhm_A` | 0.3, 100 | `clean` flag |
 | `grism.line_search_quality.edge_A`, `require_roll_consistency` | 500, `true` | band-edge zone without lines; `clean` needs the roll check |

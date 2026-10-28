@@ -9,6 +9,7 @@ from pathlib import Path
 from .config import load_config
 
 
+
 def _common(parser):
     parser.add_argument("--config", action="append", default=[], help="YAML overlay(s) on configs/default.yaml")
     parser.add_argument("--input-root", action="append", help="override input_roots")
@@ -42,6 +43,9 @@ def main(argv=None):
         p.add_argument("--manifest", required=True)
         p.add_argument("--step", default="all", choices=steps)
         p.add_argument("--dry-run", action="store_true")
+    p = sub.add_parser("make-products", help="product folder of reduced groups: <output_root>/products_<version>/<group>/")
+    _common(p)
+    p.add_argument("--groups", nargs="*", help="group ids (default: every reduced group under output_root)")
     p = sub.add_parser("run-post-group", help="post-processing: photo-z, line-template redshifts, learned model")
     _common(p)
     p.add_argument("--manifest", required=True)
@@ -71,6 +75,17 @@ def main(argv=None):
         out = run_post_group(args.manifest, config["output_root"], config, step=args.step, overwrite=args.overwrite,
                              n_workers=args.n_workers or 1)
         print(json.dumps({k: str(v) for k, v in out.items() if k != "dirs"}, indent=2))
+    elif args.command == "make-products":
+        from astropy.table import Table
+
+        from .products import make_products
+
+        root = Path(config["output_root"])
+        for man in sorted((root / "group_manifests").glob("*.ecsv")):
+            if args.groups and man.stem not in args.groups:
+                continue
+            if (root / man.stem / "grism").is_dir():
+                make_products(root / man.stem, config, manifest=Table.read(man, format="ascii.ecsv"), n_workers=args.n_workers or 1)
     elif args.command == "run-grism-group":
         from .grism.workflow import run_grism_group
 

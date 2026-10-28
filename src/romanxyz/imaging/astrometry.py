@@ -211,7 +211,7 @@ def write_astrometry_plot(cal_file, ra_offset, dec_offset, ra_clip, dec_clip, d_
     ax.set(xlabel="dRA arcsec", ylabel="dDec arcsec", xlim=(-lim, lim), ylim=(-lim, lim), aspect=1)
     ax.set_title(stem)
     fig.tight_layout()
-    fig.savefig(path, dpi=120)
+    fig.savefig(path, dpi=300)
     plt.close(fig)
     return path
 
