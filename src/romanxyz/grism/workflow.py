@@ -226,8 +226,16 @@ def run_grism_group(group_manifest, output_root, config: dict, step: str = "all"
             cand_t["roll_shift_pix"] = [by_id.get(int(v), ("", np.nan))[1] for v in cand_t["ID"]]
             if ls_cfg.get("require_roll_consistency", True):
                 cand_t["clean"] &= ~np.isin(np.asarray(cand_t["roll_check"]), list(BAD))
+        # ... and the line must not sit on another bright source's zeroth-order image (compact: it mimics a line)
+        n_o0 = 0
+        if ls_cfg.get("reject_order0", True) and len(cand_t) and str(trace_cfg.get("backend", "optical_model")) == "optical_model":
+            cand_t["order0"] = _order0_flags(cand_t, dirs, trace_cfg, full, float(ls_cfg.get("order0_mag_limit", 22.0)),
+                                             float(ls_cfg.get("order0_radius_pix", 5.0)), n_workers)
+            n_o0 = int(np.sum(cand_t["order0"]))
+            cand_t["clean"] &= ~np.asarray(cand_t["order0"], bool)
         cand_t.write(line_path, format="ascii.ecsv", overwrite=True)
-        rows.append(status_row("line-search", dirs["extract1d"], line_path, "completed", f"{len(cand)} candidates from {len(files)} spectra"))
+        rows.append(status_row("line-search", dirs["extract1d"], line_path, "completed",
+                               f"{len(cand)} candidates from {len(files)} spectra; {n_o0} on a bright source's order-0 image"))
 
     # -- kinematic stamps --------------------------------------------------------
     stamp_cfg = dict(gcfg_raw.get("stamps", {}))
@@ -474,6 +482,40 @@ def write_roll_check(results, path) -> str:
     if shifts.size:
         note += f"; median |shift| {np.median(shifts):.1f} px"
     return note
+
+
+def _order0_index_task(task):
+    from .line_search import order0_index
+
+    return order0_index(*task)
+
+
+def _order0_hit_task(task):
+    from scipy.spatial import cKDTree
+
+    from .line_search import order0_hit
+
+    rows, index, radius = task
+    trees = {name: (cKDTree(xy), ids) for name, (xy, ids) in index.items() if len(ids)}
+    out = []
+    for path, center_A, sid in rows:
+        try:
+            out.append(order0_hit(path, center_A, trees, sid, radius))
+        except Exception:  # noqa: BLE001
+            out.append(False)
+    return out
+
+
+def _order0_flags(cand_t, dirs, trace_cfg, catalog, mag_limit: float, radius: float, n_workers: int) -> list[bool]:
+    """Per candidate: does its line fall on another source's (brighter than ``mag_limit``) order-0 image?"""
+
+    mags = {int(r["ID"]): float(r["mag_ab"]) for r in catalog if "mag_ab" in catalog.colnames}
+    lists = sorted(dirs["source_lists"].glob("*_sources.ecsv"))
+    index = {name: (xy, ids) for name, xy, ids in map_workers(_order0_index_task, [(str(p), trace_cfg, mags, mag_limit) for p in lists], n_workers)}
+    rows = [(str(dirs["extract2d"] / str(r["file"]).replace("spec_1d_", "spec_2d_").replace(".dat", ".fits")), float(r["center_A"]), int(r["ID"]))
+            for r in cand_t]
+    chunks = [rows[i:i + 400] for i in range(0, len(rows), 400)]
+    return [v for part in map_workers(_order0_hit_task, [(c, index, radius) for c in chunks], n_workers) for v in part]
 
 
 def _line_search_chunk(task) -> list[tuple]:

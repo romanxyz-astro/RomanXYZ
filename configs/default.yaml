@@ -176,6 +176,9 @@ grism:
     max_fwhm_A: 100.0
     edge_A: 500.0               # peaks this close to either end of the usable range are not lines (band-edge residuals)
     require_roll_consistency: true   # clean=False when the exposures disagree on the line (roll_check shift/missing/offtrace)
+    reject_order0: true         # clean=False when the line sits on another source's zeroth-order image (column order0):
+    order0_mag_limit: 22.0      #   sources brighter than this; their order-0 images are compact and mimic lines
+    order0_radius_pix: 5.0
   roll_check:                   # extract2d: do a source's exposures agree on its strongest line (grism/rollcheck.py)?
     enabled: true
     rows: 3                     # line profile = central 2 rows + 1 of the aperture
@@ -199,6 +202,8 @@ products:                       # <output_root>/products_<version>/<group>/ afte
   stamps: true                  # stamps + line maps of the confident emitters
   mosaic_bin: 8
   dpi: 300
+  lite: true                    # also products_<version>_emitters/<group>/: the line-emitter sample only
+  ownership: true               # drop confident lines a neighbour on the same trace owns (single roll)
 post:                           # romanxyz run-post-group (and reduce, when enabled)
   enabled: false
   lineid:

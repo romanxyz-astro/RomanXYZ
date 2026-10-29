@@ -18,7 +18,8 @@
                          curves), broad_lines.png, rotation_curves.png (+ .ecsv)
     quality/             quality.txt / .json, trace_performance.png, distortion.png, centring_test.ecsv, tracecal tables
 
-Re-run any time (``romanxyz make-products``); the folder is rebuilt.
+Re-run any time (``romanxyz make-products``); the folder is rebuilt, and with ``products.lite`` also the small
+quick-science subset ``products_<version>_emitters/<group>/`` (:mod:`.lite`).
 """
 
 from __future__ import annotations
@@ -48,6 +49,8 @@ DEFAULTS = {
     "stamps": True,             # run the stamps (+ linemaps) step on the confident emitters
     "mosaic_bin": 8,
     "dpi": 300,
+    "lite": True,               # also products_<version>_emitters/<group>/: the line-emitter sample only
+    "ownership": True,          # drop confident lines a neighbour on the same trace owns (products.ownership)
 }
 
 
@@ -104,10 +107,33 @@ def make_products(group_dir, config: dict, manifest=None, n_workers: int = 1, lo
     conf = em.confident_emitters(group, cand, cfg["emitter_snr"], cfg["max_offset_pix"], cfg["exp_snr"], max_fwhm_A=cfg["max_fwhm_A"],
                                  min_ew_A=cfg["min_ew_A"], n_workers=n_workers) \
         if cand is not None and len(cand) else Table()
+    # who owns the line: a neighbour on the same trace (single roll) whose own spectrum confirms it takes it
+    trace_cfg = dict(config.get("grism", {}).get("trace", {}))
+    if (group / "grism/tracecal/trace_offsets.ecsv").exists():
+        trace_cfg["offsets_file"] = str(group / "grism/tracecal/trace_offsets.ecsv")
+    if len(conf) and cfg.get("ownership", True):
+        from .ownership import line_ownership
+
+        conf = line_ownership(group, conf, trace_cfg, cat, n_workers=n_workers)
+        notes["ownership"] = ", ".join(f"{k} {int(np.sum(conf['ownership'] == k))}" for k in ("self", "ambiguous", "neighbour"))
+        conf[conf["ownership"] == "neighbour"].write(d["catalogs"] / "lines_owned_by_neighbours.ecsv", format="ascii.ecsv", overwrite=True)
+        conf = conf[conf["ownership"] != "neighbour"]
     if len(conf):
         conf.write(d["catalogs"] / "confident_emitters.ecsv", format="ascii.ecsv", overwrite=True)
         em.line_catalog(group, conf).write(d["catalogs"] / "emission_lines.ecsv", format="ascii.ecsv", overwrite=True)
-    log(f"[products] {len(conf)} confident emitters ({time.time() - t0:.0f}s)")
+    pairs = sc.oiii_halpha_pairs(group, cand, cat) if cand is not None and len(cand) else Table()
+    if len(pairs):
+        pairs.write(d["catalogs"] / "oiii_halpha_pairs.ecsv", format="ascii.ecsv", overwrite=True)
+    # line-emitter sample: the confident emitters and the [OIII] + Halpha galaxies (an extended galaxy's Halpha can
+    # be broader than the confident cut)
+    targets = Table({"ID": np.r_[np.asarray(conf["ID"], int) if len(conf) else [], np.asarray(pairs["ID"], int) if len(pairs) else []].astype(int),
+                     "z": np.r_[np.asarray(conf["z"], float) if len(conf) else [], np.asarray(pairs["z"], float) if len(pairs) else []]})
+    if len(targets):
+        _, first = np.unique(np.asarray(targets["ID"]), return_index=True)
+        targets = targets[np.sort(first)]
+        targets.write(d["catalogs"] / "line_emitter_sample.ecsv", format="ascii.ecsv", overwrite=True)
+    sample_ids = set(int(i) for i in targets["ID"]) if len(targets) else set()
+    log(f"[products] {len(conf)} confident emitters, {len(pairs)} [OIII] + Halpha pairs ({time.time() - t0:.0f}s)")
 
     # spec catalog: direct S/N >= min_snr sources with a combined spectrum
     bright = cat[np.asarray(cat["snr"], float) >= float(cfg["min_snr"])]
@@ -132,6 +158,8 @@ def make_products(group_dir, config: dict, manifest=None, n_workers: int = 1, lo
         name = {"snr": "line_snr", "z": "z_line"}.get(col, col)
         spec[name] = [best[int(i)][col] if int(i) in best and col in best[int(i)].colnames else default for i in spec["ID"]]
     spec["confident_emitter"] = [int(i) in conf_ids for i in spec["ID"]]
+    pair_ids = set(int(i) for i in pairs["ID"]) if len(pairs) else set()
+    spec["oiii_halpha_pair"] = [int(i) in pair_ids for i in spec["ID"]]
     spec["file_2d"] = [f"spectra/2d/{files2d[int(i)].name}" for i in spec["ID"]]
     spec["file_1d"] = [f"spectra/1d/{files2d[int(i)].name.replace('spec_2d_', 'spec_1d_').replace('.fits', '.dat')}" for i in spec["ID"]]
     spec.meta["description"] = (f"direct-image S/N >= {cfg['min_snr']:g} sources with combined spectra; z_line/anchor/... = "
@@ -145,13 +173,12 @@ def make_products(group_dir, config: dict, manifest=None, n_workers: int = 1, lo
             _link(p1, d["spectra/1d"] / p1.name)
     log(f"[products] spec catalog {len(spec)} sources, spectra linked ({time.time() - t0:.0f}s)")
 
-    # -- stamps / line maps for the confident emitters ------------------------------
-    if cfg["stamps"] and len(conf) and manifest is not None:
+    # -- stamps / line maps for the line-emitter sample ------------------------------
+    if cfg["stamps"] and len(targets) and manifest is not None:
         from ..grism.workflow import run_grism_group
 
-        targets = d["catalogs"] / "confident_emitters.ecsv"
         scfg = json.loads(json.dumps(config, default=str))
-        scfg.setdefault("grism", {}).setdefault("stamps", {})["targets"] = str(targets)
+        scfg.setdefault("grism", {}).setdefault("stamps", {})["targets"] = str(d["catalogs"] / "line_emitter_sample.ecsv")
         try:
             for step in ("stamps", "linemaps"):
                 run_grism_group(manifest, group.parent, scfg, step=step, overwrite=True, n_workers=n_workers)
@@ -160,7 +187,7 @@ def make_products(group_dir, config: dict, manifest=None, n_workers: int = 1, lo
                 if src.exists():
                     (out / sub).mkdir(exist_ok=True)
                     for f in src.glob("*.fits"):
-                        if int(f.name.split("_ID")[1].split("_")[0].split(".")[0]) in conf_ids:
+                        if int(f.name.split("_ID")[1].split("_")[0].split(".")[0]) in sample_ids:
                             _link(f, out / sub / f.name)
         except Exception as exc:  # noqa: BLE001
             notes["stamps"] = f"stamps/linemaps failed: {exc}"
@@ -182,8 +209,8 @@ def make_products(group_dir, config: dict, manifest=None, n_workers: int = 1, lo
         flags = [note] if note else []
         if "scattered_light" in r.colnames and bool(r["scattered_light"]):
             flags.append("SCATTERED LIGHT at the line")
-        if "zeroth_order_like" in r.colnames and bool(r["zeroth_order_like"]):
-            flags.append("ZEROTH-ORDER-LIKE")
+        if "ownership" in r.colnames and str(r["ownership"]) == "ambiguous":
+            flags.append(f"owner ambiguous ({int(r['n_competitors'])} other trace(s) there)")
         return {"ID": int(r["ID"]), "z": float(r["z"]), "center_A": float(r["center_A"]),
                 "note": f"{r['anchor']} S/N {r['snr']:.1f}" + ("; " + "; ".join(flags) if flags else "")}
 
@@ -195,8 +222,6 @@ def make_products(group_dir, config: dict, manifest=None, n_workers: int = 1, lo
     # -- quick science --------------------------------------------------------------
     if len(conf):
         sc.line_stack_figure(group, conf, d["science"] / "line_stack.png", dpi=int(cfg["dpi"]))
-        pairs = sc.oiii_halpha_pairs(group, cand, cat)
-        pairs.write(d["catalogs"] / "oiii_halpha_pairs.ecsv", format="ascii.ecsv", overwrite=True)
         if not sc.oiii_halpha_figure(group, pairs, cat, d["science"] / "examples.png", dpi=int(cfg["dpi"])):
             vi_page(group, [entry(r) for r in conf[:3]], d["science"] / "examples.png", dpi=int(cfg["dpi"]), catalog=cat)
         sc.rotation_companion_figure(group, pairs, cat, d["science"] / "examples_rotation.png", dpi=int(cfg["dpi"]))
@@ -222,8 +247,6 @@ def make_products(group_dir, config: dict, manifest=None, n_workers: int = 1, lo
         cent.write(d["quality"] / "centring_test.ecsv", format="ascii.ecsv", overwrite=True)
         qa.trace_performance_figure(group, d["quality"] / "trace_performance.png", cent, dpi=int(cfg["dpi"]))
         qa.distortion_figure(group, d["quality"] / "distortion.png", dpi=int(cfg["dpi"]))
-        trace_cfg = dict(config.get("grism", {}).get("trace", {}))
-        trace_cfg["offsets_file"] = str(tc / "trace_offsets.ecsv")
         q = qa.quality_summary(group, d["quality"], cent, build_trace_model(trace_cfg))
         notes["centring_pass"] = q.get("centring", {}).get("pass")
     for f in ("status_summary.txt",):
@@ -232,6 +255,10 @@ def make_products(group_dir, config: dict, manifest=None, n_workers: int = 1, lo
     log(f"[products] quality ({time.time() - t0:.0f}s)")
     _readme(out, group, cfg, len(spec), len(conf), notes, config)
     log(f"[products] done: {out} ({time.time() - t0:.0f}s)")
+    if cfg.get("lite", True) and (out / "catalogs/line_emitter_sample.ecsv").exists():
+        from .lite import make_lite
+
+        make_lite(out, group_dir=group, dpi=int(cfg["dpi"]), n_workers=n_workers, log=log)
     return out
 
 
@@ -274,12 +301,30 @@ fluxes in `emission_lines.ecsv` in 1e-17 erg/s/cm^2.
 A line-search candidate whose anchor line is >= {cfg['emitter_snr']:g} sigma in the 1-D spectrum and in a 5 x 5 px
 box of the 2-D coadd, whose continuum-filtered line sits on the trace (centroid within {cfg['max_offset_pix']:g} px
 of the cutout centre), seen with S/N >= {cfg['exp_snr']:g} in every exposure covering it with consistent fluxes,
-contamination <= 30 %, FWHM <= {cfg['max_fwhm_A']:g} A, observed equivalent width >= {cfg['min_ew_A']:g} A (continuum
-residuals of bright sources fail it), and not flagged `shift` / `offtrace` by the exposure check. Lines on
-scattered light are kept and labelled (`scattered_light`, VI title); so are features shaped like a bright star's
-zeroth-order image (`zeroth_order_like`: broad, with a fainter companion ~300 A bluer; order 0 is not
-calibrated -- these are almost certainly not lines). The line identification (which line, hence
-z) is the line search's; check it by eye.
+not on another bright source's zeroth-order image (`order0` in `line_candidates.ecsv`: the order-0 images are
+placed with the order-1 calibration, applied as a rigid translation), contamination <= 30 %, FWHM <= {cfg['max_fwhm_A']:g} A, observed equivalent width >= {cfg['min_ew_A']:g} A (continuum
+residuals of bright sources fail it), the line within 1.03-1.89 um (stars' residuals pile up at the
+sensitivity edges), and not flagged `shift` / `offtrace` by the exposure check. Stars: a point-like source
+(`point_like`: r50 < 1.45 px and brighter than 22 mag, the stellar sequence) needs a line of EW >= 100 A on a
+measured continuum, and every source brighter than 23 mag a finite EW (a continuum under the line). Lines on
+scattered light are kept and labelled (`scattered_light`, VI title); so are features shaped like a zeroth-order
+image is excluded (`order0_shape`: the run's own order-0 profile, stacked from the candidates on catalogued
+stars' order-0 images, fits the feature better than a line by chi2 > 25 -- order 0 of stars off the detector), as
+are lines carrying more than 0.8 of the source's direct-image band flux (`line_band_ratio`: not its line) and, at
+S/N >= 15, blue-lopsided ones (`asymmetry` < -0.3, the zeroth-order shape); narrower than 20 A (spikes), where the
+1-D error exceeds 3x its median, or on a structured neighbourhood (side chi2 > 3).
+
+Ownership (`ownership`): every catalogued source whose trace passes through the line's pixel is a candidate owner,
+with the wavelength the line would have in its spectrum; a candidate on whose trace the line is centred and for
+which it is photometrically possible is scored by the partner lines its own spectrum shows at the redshift that
+implies. Lines a neighbour's partner lines confirm (and the target's do not) are removed
+(`lines_owned_by_neighbours.ecsv`: owner_id, owner_z); `ambiguous` ones are kept and labelled.
+
+Tested on the roman_disperser simulation (single roll, truth known): 78 % of the confident emitters have the right
+redshift (|dz|/(1+z) < 0.005), 95 % at S/N >= 10, 64 % at S/N 5-10; most failures are residual stars and
+[OIII] read as Halpha. With one roll, a neighbour's line on the same trace cannot be told from the source's own:
+treat single-line redshifts as provisional until a second roll or a partner line confirms them
+(`oiii_halpha_pairs.ecsv`: both lines at the rest-frame ratio, 100 % correct on the simulation).
 
 ## Notes
 

@@ -314,7 +314,38 @@ class OpticalModelTrace(TraceModel):
         # Compiled JAX functions do not pickle; workers rebuild them on first use.
         state = self.__dict__.copy()
         state["_funcs"], state["_model"] = {}, {}
+        state.pop("_order1", None)
         return state
+
+    def trace(self, sca: int, x0: float, y0: float):
+        """Order 1: as :meth:`TraceModel.trace`.  Other orders (0, 2): the calibration measured on order 1 is a
+        translation of the whole dispersed image -- across ``dx + s1 dy`` (``s1`` the order-1 trace slope at the
+        source; ``dx`` is measured at a fixed row of the tilted order-1 trace) and along ``dy`` -- so these orders
+        are moved rigidly by it, wavelengths unchanged.  (Relabelling them instead leaves order 0 off by s1 dy across --
+        tens of px for offsets of a few hundred px -- and its compact images then pose as lines in other spectra.)"""
+
+        off_x, off_y = self.offsets.get(sca, x0, y0)
+        if self.order == "1" or (off_x == 0.0 and off_y == 0.0):
+            return super().trace(sca, x0, y0)
+        curve = self.curve(sca, x0, y0)
+        order = np.argsort(curve.dy)
+        dy, dx, wave = curve.dy[order], curve.dx[order], curve.wave[order]
+        keep = (wave >= self.wave_range[0]) & (wave <= self.wave_range[1])
+        if keep.sum() < 2:
+            return np.array([]), np.array([]), np.array([])
+        tx = off_x + self._order1_slope(sca, x0, y0) * off_y
+        rows = np.arange(np.ceil(y0 + dy[keep][0] + off_y), np.floor(y0 + dy[keep][-1] + off_y) + 1)
+        dys = rows - y0
+        return np.interp(dys - off_y, dy, dx) + tx, dys, np.interp(dys - off_y, dy, wave)
+
+    def _order1_slope(self, sca: int, x0: float, y0: float) -> float:
+        if getattr(self, "_order1", None) is None:
+            self._order1 = OpticalModelTrace(self.model_path, order="1", wave_range=(1.0, 1.9))
+        c = self._order1.curve(sca, x0, y0)
+        if c.dy.size < 3:
+            return 0.0
+        o = np.argsort(c.dy)
+        return float(np.median(np.gradient(c.dx[o], c.dy[o])))
 
     def _load_model(self, sca: int | None = None):
         from roman_disperser import paths

@@ -546,3 +546,42 @@ def test_scattered_light_labels_lines(tmp_path):
     assert scattered_light_at(path, 15000.0) == (True, 0.1)
     assert scattered_light_at(path, 12000.0)[0] is False
     assert PRODUCT_VERSION == "v0.1"
+
+
+def test_higher_orders_move_rigidly_with_the_order1_translation(monkeypatch):
+    """Order 0: the order-1 offsets (dx at a fixed row of the tilted trace, dy along) are a translation of the
+    whole dispersed image -- across by dx + s1 dy -- applied rigidly, wavelengths unchanged."""
+
+    o0 = trace.OpticalModelTrace(order="0", wave_range=(0.9, 2.0))
+    dy = np.arange(-1550.0, -1511.0)
+    monkeypatch.setattr(o0, "curve", lambda sca, x0, y0: trace.TraceCurve(dx=np.full(dy.size, 75.0), dy=dy,
+                                                                          wave=np.linspace(0.95, 1.95, dy.size)))
+    monkeypatch.setattr(o0, "_order1_slope", lambda sca, x0, y0: 0.05)
+    plain = o0.trace(1, 1000.0, 2000.0)
+    o0.offsets = trace.TraceOffsets(dx={1: (10.0, 0.0, 0.0)}, dy={1: (300.0, 0.0, 0.0)})
+    moved = o0.trace(1, 1000.0, 2000.0)
+    assert np.allclose(moved[0], plain[0] + 10.0 + 0.05 * 300.0)                 # across: dx + s1 dy
+    assert np.allclose(moved[1], plain[1] + 300.0) and np.allclose(moved[2], plain[2])   # along: rows move, waves do not
+
+
+def test_ownership_finds_traces_through_a_pixel(tmp_path):
+    """candidate_owners: sources whose trace (quadratic in row) passes the line pixel, with their wavelength there."""
+
+    from astropy.io import fits
+    from astropy.table import Table
+
+    from romanxyz.products.ownership import candidate_owners
+
+    # two traces through x ~ 500 at row 1000: source 1 (x = 500 + 0.05 (y - 1000)), source 2 offset by 1 px and
+    # 300 rows along (so its wavelength there differs); source 3 far away
+    index = {"f.fits": np.array([[1, 600, 1500, 0.0, 0.05, 450.0, 0.0, 10.0, 5000.0],
+                                 [2, 900, 1800, 0.0, 0.05, 451.0, 0.0, 10.0, 2000.0],
+                                 [3, 600, 1500, 0.0, 0.05, 900.0, 0.0, 10.0, 5000.0]])}
+    wave = np.linspace(1.4, 1.6, 50)
+    hl = fits.HDUList([fits.PrimaryHDU(), fits.ImageHDU(np.zeros((21, 50)), name="SPEC2D-0"),
+                       fits.BinTableHDU(Table({"wavelength": wave, "xs": np.full(50, 500.0), "ys": np.full(50, 1000.0)}), name="WAVE-0")])
+    hl["SPEC2D-0"].header["DATAPATH"] = "f.fits"
+    hl.writeto(tmp_path / "s.fits")
+    got = candidate_owners(tmp_path / "s.fits", 15000.0, index)
+    assert set(got) == {1, 2}
+    assert got[1][0] == pytest.approx(15000.0) and got[2][0] == pytest.approx(12000.0) and got[2][1] == pytest.approx(-1.0)

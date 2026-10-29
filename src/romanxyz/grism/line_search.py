@@ -9,6 +9,7 @@ the other lines found at their predicted positions and keeps the best.
 
 from __future__ import annotations
 
+from pathlib import Path
 
 import numpy as np
 
@@ -206,3 +207,58 @@ def scattered_light_at(spec2d_path, center_A: float, half_rows: int = 3, half_pi
             box = dq[mid - half_rows:mid + half_rows + 1, max(j - half_pix, 0):j + half_pix + 1]
             flag |= bool(np.any(box & SCATTERED_LIGHT))
     return flag, frac
+
+
+def order0_index(source_list_path, trace_cfg: dict, mags: dict, mag_limit: float = 22.0):
+    """``(frame_name, xy, ids)``: the order-0 image centres (sensitivity-weighted) of the sources brighter than
+    ``mag_limit`` in one grism frame, with the calibrated placement (the order-1 translation, applied rigidly)."""
+
+    from astropy.table import Table
+
+    from .sensitivity import Sensitivity
+    from .trace import build_trace_model
+
+    sl = Table.read(source_list_path, format="ascii.ecsv")
+    sca = int(sl.meta["sca"])
+    tm0 = build_trace_model({**trace_cfg, "order": "0", "wave_range_um": (0.95, 1.95)})
+    se0 = Sensitivity({"backend": "optical_model", "order": "0"})
+    xy, ids = [], []
+    for r in sl:
+        if not mags.get(int(r["ID"]), 99.0) <= mag_limit:
+            continue
+        dxs, dys, w = tm0.trace(sca, float(r["x0"]), float(r["y0"]))
+        if dxs.size < 3:
+            continue
+        s = np.clip(se0(sca, w), 0, None)
+        if s.sum() <= 0:
+            continue
+        s = s / s.sum()
+        xy.append((float(r["x0"]) + np.sum(dxs * s), float(r["y0"]) + np.sum(dys * s)))
+        ids.append(int(r["ID"]))
+    name = Path(source_list_path).name.replace("_sources.ecsv", "_prep.fits")
+    return name, np.asarray(xy, float).reshape(-1, 2), np.asarray(ids, int)
+
+
+def order0_hit(spec2d_path, center_A: float, trees: dict, own_id: int, radius_pix: float = 5.0) -> bool:
+    """Does the line at ``center_A`` fall within ``radius_pix`` of another source's order-0 image in any exposure?
+    (``trees``: frame name -> (cKDTree of order-0 centres, ids), from :func:`order0_index`.)"""
+
+    from astropy.io import fits
+
+    with fits.open(spec2d_path, memmap=False) as h:
+        for i in range(len(h)):
+            name = h[i].name
+            if not (name.startswith("WAVE-") and name[5:].isdigit()) or f"SPEC2D-{name[5:]}" not in h:
+                continue
+            frame = h[f"SPEC2D-{name[5:]}"].header.get("DATAPATH")
+            if frame not in trees:
+                continue
+            w = np.asarray(h[i].data["wavelength"], float) * 1e4
+            if not (w.min() <= center_A <= w.max()):
+                continue
+            j = int(np.argmin(np.abs(w - center_A)))
+            tree, ids = trees[frame]
+            for k in tree.query_ball_point([float(h[i].data["xs"][j]), float(h[i].data["ys"][j])], radius_pix):
+                if ids[k] != own_id:
+                    return True
+    return False

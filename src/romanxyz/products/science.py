@@ -123,6 +123,8 @@ def broad_line_candidates(group: Path, candidates: Table, min_snr: float = 15.0,
           (np.nan_to_num(np.asarray(t["contam_frac"], float), nan=1.0) <= max_contam)
     if "scattered_light" in t.colnames:
         sel &= ~np.asarray(t["scattered_light"], bool)
+    if "order0" in t.colnames:
+        sel &= ~np.asarray(t["order0"], bool)
     if "roll_check" in t.colnames:
         sel &= ~np.isin(np.asarray(t["roll_check"]), ["shift", "offtrace", "missing"])
     if "flux_radius" in t.colnames:
@@ -132,6 +134,10 @@ def broad_line_candidates(group: Path, candidates: Table, min_snr: float = 15.0,
 
     t["ew_obs_A"] = [equivalent_width(group, r) for r in t]
     t = t[(np.asarray(t["ew_obs_A"], float) >= ew_A[0]) & (np.asarray(t["ew_obs_A"], float) <= ew_A[1])]
+    from .emitters import asymmetry_and_band_ratio
+
+    t["line_band_ratio"] = [asymmetry_and_band_ratio(group, r)[1] for r in t]
+    t = t[~(np.asarray(t["line_band_ratio"], float) > 0.8)]                  # more than the source's flux: not its line
     from .emitters import line_on_trace, line_shape
 
     keep = []
@@ -147,10 +153,11 @@ def broad_line_candidates(group: Path, candidates: Table, min_snr: float = 15.0,
         keep.append(shape and np.isfinite(off) and abs(off) <= max_offset_pix and snr2d >= min_snr_2d
                     and bool(ex) and all(e > 0 and f / e >= exp_snr for f, e in ex))
     t = t[np.array(keep, bool)] if len(t) else t
-    from .emitters import zeroth_order_like
+    from .emitters import order0_dchi2, order0_template
 
-    t["zeroth_order_like"] = [zeroth_order_like(group, r) for r in t]
-    t = t[~np.asarray(t["zeroth_order_like"], bool)] if len(t) else t      # bright stars' order 0, not AGN
+    template = order0_template(group, candidates)
+    t["order0_dchi2"] = [order0_dchi2(group, r, template) for r in t]
+    t = t[~(np.nan_to_num(np.asarray(t["order0_dchi2"], float), nan=-1.0) > 25.0)] if len(t) else t   # order 0, not AGN
     t.sort("snr", reverse=True)
     return t
 
@@ -285,6 +292,8 @@ def oiii_halpha_pairs(group: Path, candidates: Table, catalog: Table, min_snr: f
     _, first = np.unique(np.asarray(t["ID"]), return_index=True)
     t = t[np.sort(first)]
     t = t[(np.asarray(t["z"], float) > z_range[0] - 0.05) & (np.asarray(t["z"], float) < z_range[1] + 0.05)]
+    if "order0" in t.colnames:
+        t = t[~np.asarray(t["order0"], bool)]
     rows = []
     for r in t:
         c = cat.get(int(r["ID"]))
@@ -331,7 +340,7 @@ def oiii_halpha_pairs(group: Path, candidates: Table, catalog: Table, min_snr: f
                     ex = exposure_line_flux(h, lam)
                     off, _ = line_on_trace(h, lam)
                     ok &= bool(ex) and all(ee > 0 and ff / ee >= exp_snr for ff, ee in ex)
-                    ok &= np.isfinite(off) and abs(off) <= max_offset_pix and line_shape(h, lam, r50_pix=r50)
+                    ok &= np.isfinite(off) and abs(off) <= max_offset_pix and line_shape(h, lam, r50_pix=r50, fwhm_A=float(r["fwhm_A"]))
             ok &= not any(scattered_light_at(path, lam)[0] for lam in (lo, lh))
         except Exception:  # noqa: BLE001
             ok = False
