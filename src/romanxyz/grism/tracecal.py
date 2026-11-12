@@ -29,6 +29,14 @@ and is applied only when the offsets exceed ``min_apply_pix``.  The table record
   gate) or ``small`` (offsets below ``min_apply_pix``: the estimator's own bias
   would dominate), neither corrected.
 
+On top of the field, each grism exposure gets one constant per offset: its pointing relative to the
+direct-image catalog, which differs from exposure to exposure by about 0.4 px across and 1 px along the
+dispersion (several rolls and dithers: tens of exposures per SCA).  Field and constants are fitted together
+(:func:`solve_sca_frames`); a constant from few stars is shrunk toward zero by its error against the measured
+spread of the constants.  An exposure whose stars mostly disagree with the shared field locked on a wrong
+start; it is left out of the fit, measured again starting each star at the field's prediction, and keeps no
+constant if it still disagrees.  The constants go to ``trace_offsets_frames.ecsv``.
+
 Stars measured in more than one exposure (two rolls, dithers) give a check
 that needs no truth table: the robust rms of their exposure-to-exposure ``dy``
 differences, raw and after correction (table meta ``pair_*``).  A two-roll
@@ -293,6 +301,14 @@ def _calibrate_frame(task: dict) -> list[tuple]:
     lenient = {**gate, "max_rms_pix": 2 * gate["max_rms_pix"], "max_rms_dx_pix": 3 * gate["max_rms_dx_pix"]}
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
+        if task.get("field") is not None:     # again from the SCA's field (the exposure locked on a wrong start)
+            d = copy.copy(task["trace"])
+            d.offsets = type(task["trace"].offsets)()
+            dxs, dys, _ = d.trace(sca, 2044.0, 2044.0)
+            fld = {**task["field"], "slope": float(np.median(np.gradient(dxs, dys)))}
+            start = (float(field_value(fld["dx"], 2044.0, 2044.0)), float(field_value(fld["dy"], 2044.0, 2044.0)))
+            return _measure_all(image, sca, cals, task, start, float(config.get("refine_search_pix", 60.0)),
+                                int(config.get("refine_search_x_pix", 6)), field=fld)
         start = (0.0, 0.0)
         if not config.get("coarse_align", False):
             return _measure_all(image, sca, cals, task, start, search, search_x)
@@ -419,15 +435,14 @@ def _robust_rms(v) -> float:
     return float(np.hypot(med, 1.4826 * np.median(np.abs(v - med))))
 
 
-def _pair_check(src: Table, coefs: dict) -> dict:
-    """Exposure-to-exposure ``dy`` differences of stars measured more than once: robust rms raw and corrected."""
+def _pair_check(src: Table, correction) -> dict:
+    """Exposure-to-exposure ``dy`` differences of stars measured more than once: robust rms raw and corrected
+    (``correction``: the applied ``dy`` offset of each row)."""
 
     raw, cor = [], []
     by_id = {}
-    for r in src:
+    for r, model in zip(src, correction):
         if np.isfinite(r["dy"]):
-            c = coefs.get(int(r["sca"]))
-            model = 0.0 if c is None else float(field_value(c, r["x0"], r["y0"]))
             by_id.setdefault(int(r["ID"]), []).append((float(r["dy"]), float(r["dy"] - model)))
     for vals in by_id.values():
         for a in vals[1:]:
@@ -472,15 +487,94 @@ def _source_table(per_source) -> Table:
                  dtype=[int, int, float, float, float, float, int, float, float])
 
 
-def _solve_scas(src: Table, gate: dict, config: dict) -> dict:
-    out = {}
+def _shrunk_constants(r, inv, n_frames: int, use, tau_floor: float = 0.05):
+    """Per-exposure constants of the residuals ``r``: clipped means shrunk toward 0 by ``n / (n + s^2/tau^2)``.
+
+    ``s`` is the stars' scatter about their exposure's median; ``tau`` the spread of the exposures' means (from
+    those with at least 5 stars, their own noise taken out).  Returns ``(const, n, s, tau)``."""
+
+    fin = use & np.isfinite(r)
+    med = np.zeros(n_frames)
+    for j in np.unique(inv[fin]):
+        med[j] = np.median(r[fin & (inv == j)])
+    d = (r - med[inv])[fin]
+    s = float(1.4826 * np.median(np.abs(d))) if d.size else np.nan
+    if not np.isfinite(s) or s <= 0:
+        return np.zeros(n_frames), np.zeros(n_frames, int), s, 0.0
+    ok = fin & (np.abs(r - med[inv]) < max(4.0 * s, 1.0))
+    n = np.bincount(inv[ok], minlength=n_frames)
+    mean = np.divide(np.bincount(inv[ok], weights=r[ok], minlength=n_frames), n, out=np.zeros(n_frames), where=n > 0)
+    rich = n >= 5
+    tau = tau_floor
+    if rich.sum() >= 3:
+        spread = 1.4826 * np.median(np.abs(mean[rich] - np.median(mean[rich])))
+        tau = float(np.sqrt(max(spread ** 2 - np.median(s ** 2 / n[rich]), tau_floor ** 2)))
+    return n / (n + (s / tau) ** 2) * mean, n, s, tau
+
+
+def solve_sca_frames(x, y, dx, dy, frames, gate: dict, max_dx_pix: float = 2.0, max_dy_pix: float = 6.0,
+                     min_agree: float = 0.5, n_iter: int = 4) -> tuple[dict, dict]:
+    """One SCA's field (:func:`solve_sca`) together with one ``(dx, dy)`` constant per exposure ``frames``.
+
+    An exposure is ``failed`` when its median offset from the field exceeds ``max_dx_pix`` / ``max_dy_pix`` or
+    fewer than ``min_agree`` of its stars lie within 1.5x those of the field: left out of the field fit, no
+    constant.  Returns ``(sol, frame_sol)``: ``sol`` as :func:`solve_sca` plus ``dx_tau``/``dy_tau`` (spread of the
+    constants); ``frame_sol[frame] = (dx, dy, n_used, status)``, status ``ok``, ``failed`` or ``none`` (no
+    measurement, or the SCA was rejected).  On an SCA whose field is ``small`` (a good base model) the field is not
+    applied but the constants are."""
+
+    x, y, dx, dy = (np.asarray(a, float) for a in (x, y, dx, dy))
+    keys, inv = np.unique(np.asarray(frames, str), return_inverse=True)
+    nf = len(keys)
+    sol = solve_sca(x, y, dx, dy, **gate)
+    cx, cy, n = np.zeros(nf), np.zeros(nf), np.zeros(nf, int)
+    failed = np.zeros(nf, bool)
+    tau = (0.0, 0.0)
+    fitted = APPLIED_STATUSES + ("small",)       # small: field not applied (good base model), constants still are
+    if sol["status"] in fitted:
+        for _ in range(n_iter):
+            rx, ry = dx - field_value(sol["dx"], x, y), dy - field_value(sol["dy"], x, y)
+            both = np.isfinite(rx) & np.isfinite(ry)
+            for j in range(nf):
+                k = both & (inv == j)
+                if k.any():
+                    agree = np.mean((np.abs(rx[k]) < 1.5 * max_dx_pix) & (np.abs(ry[k]) < 1.5 * max_dy_pix))
+                    failed[j] = abs(np.median(rx[k])) > max_dx_pix or abs(np.median(ry[k])) > max_dy_pix or agree < min_agree
+            use = ~failed[inv]
+            cx, _, _, tx = _shrunk_constants(rx, inv, nf, use)
+            cy, n, _, ty = _shrunk_constants(ry, inv, nf, use)
+            cx[failed], cy[failed], n[failed] = 0.0, 0.0, 0
+            tau = (tx, ty)
+            sol = solve_sca(x, y, np.where(use, dx - cx[inv], np.nan), np.where(use, dy - cy[inv], np.nan), **gate)
+            if sol["status"] not in fitted:
+                break
+    applied = sol["status"] in fitted
+    has = np.bincount(inv[np.isfinite(dy)], minlength=nf) > 0
+    frame_sol = {}
+    for j, key in enumerate(keys):
+        status = "none" if not (applied and has[j]) else ("failed" if failed[j] else "ok")
+        c = (float(cx[j]), float(cy[j])) if status == "ok" else (0.0, 0.0)
+        frame_sol[str(key)] = (*c, int(n[j]) if status == "ok" else 0, status)
+    sol["dx_tau"], sol["dy_tau"] = tau
+    return sol, frame_sol
+
+
+def _solve_scas(src: Table, frames, gate: dict, config: dict) -> tuple[dict, dict]:
+    """Per SCA: :func:`solve_sca_frames` on its well-measured calibrators; ``(sols, frame_sols)``."""
+
+    out, per_frame = {}, {}
+    frames = np.asarray(frames, str)
     for sca in sorted(set(int(s) for s in src["sca"])):
-        sub = src[src["sca"] == sca]
+        k = np.asarray(src["sca"]) == sca
+        sub = src[k]
         if len(sub) < gate["min_sources"]:
             continue
         good = well_measured(sub["n_rows"], float(config.get("min_rows_fraction", 0.75)))
-        out[sca] = solve_sca(sub["x0"], sub["y0"], np.where(good, sub["dx"], np.nan), np.where(good, sub["dy"], np.nan), **gate)
-    return out
+        out[sca], fs = solve_sca_frames(sub["x0"], sub["y0"], np.where(good, sub["dx"], np.nan), np.where(good, sub["dy"], np.nan),
+                                        frames[k], gate, max_dx_pix=float(config.get("frame_max_dx_pix", 2.0)),
+                                        max_dy_pix=float(config.get("frame_max_dy_pix", 6.0)))
+        per_frame.update({f: (sca, *v) for f, v in fs.items()})
+    return out, per_frame
 
 
 def calibrate_traces(frames: dict[str, Path], source_lists: dict[str, Path], catalog: Table, trace_model, sensitivity,
@@ -498,8 +592,12 @@ def calibrate_traces(frames: dict[str, Path], source_lists: dict[str, Path], cat
     gate = {"max_rms_pix": float(config.get("max_rms_pix", 15.0)), "min_keep_fraction": float(config.get("min_keep_fraction", 0.4)),
             "min_sources": int(config.get("min_sources", 3)), "min_apply_pix": float(config.get("min_apply_pix", 5.0)),
             "max_rms_dx_pix": float(config.get("max_rms_dx_pix", 3.0))}
-    src = _source_table([row for rows in per_frame.values() for row in rows])
-    sols = _solve_scas(src, gate, config)
+    def solve():
+        table = _source_table([row for rows in per_frame.values() for row in rows])
+        names = [Path(str(key)).stem for key, rows in per_frame.items() for _ in rows]
+        return (table, names, *_solve_scas(table, names, gate, config))
+
+    src, frame_of, sols, frame_sols = solve()
     solved = [sol for sol in sols.values() if sol["status"] in APPLIED_STATUSES]
     failed = [key for key, rows in per_frame.items() if rows and sols.get(int(rows[0][0]), {}).get("status") == "rejected"]
     if config.get("coarse_align", False) and failed and len(solved) >= 3:
@@ -508,25 +606,44 @@ def calibrate_traces(frames: dict[str, Path], source_lists: dict[str, Path], cat
         retry = [{**t, "extra_starts": starts} for key, t in zip(frames, tasks) if key in failed]
         for key, rows in zip(failed, map_workers(_calibrate_frame, retry, n_workers)):
             per_frame[key] = rows
-        src = _source_table([row for rows in per_frame.values() for row in rows])
-        sols = _solve_scas(src, gate, config)
+        src, frame_of, sols, frame_sols = solve()
+    # exposures that locked on a wrong start: measured again from their SCA's field
+    redo = [(key, sols[frame_sols[Path(str(key)).stem][0]]) for key in frames
+            if frame_sols.get(Path(str(key)).stem, (0, 0, 0, 0, ""))[4] == "failed"]
+    if redo:
+        retry = [{**t, "field": {"dx": sol["dx"], "dy": sol["dy"]}} for (key, sol), t in
+                 zip(redo, [tasks[list(frames).index(key)] for key, _ in redo])]
+        for (key, _), rows in zip(redo, map_workers(_calibrate_frame, retry, n_workers)):
+            per_frame[key] = rows
+        src, frame_of, sols, frame_sols = solve()
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    src.write(output_path.with_name("trace_offsets_per_source.ecsv"), format="ascii.ecsv", overwrite=True)
-    rows, applied = [], {}
+    out_src = src.copy()   # + the grism exposure of each measurement (roll / per-exposure checks)
+    out_src["frame"] = frame_of
+    out_src.write(output_path.with_name("trace_offsets_per_source.ecsv"), format="ascii.ecsv", overwrite=True)
+    ftab = Table(rows=[(f, *v) for f, v in sorted(frame_sols.items())] or None, names=["frame", "sca", "dx", "dy", "n_used", "status"],
+                 dtype=[str, int, float, float, int, str])
+    ftab.meta["model"] = "per-exposure constants added to the SCA field (pixels); failed / none: no constant"
+    ftab.write(output_path.with_name("trace_offsets_frames.ecsv"), format="ascii.ecsv", overwrite=True)
+    rows = []
     for sca, sol in sols.items():
         sub = src[src["sca"] == sca]
-        if sol["status"] in APPLIED_STATUSES:
-            applied[sca] = sol["dy"]
+        nfr = [v[4] for v in frame_sols.values() if v[0] == sca]
         rows.append((sca, *sol["dx"][:3], sol["dx_rms"], *sol["dy"][:3], sol["dy_rms"], len(sub), sol["n_used_dy"], sol["n_measured_dy"],
-                     sol["dy_sigma"], sol["dy_sigma_raw"], sol["status"], *sol["dx"][3:], *sol["dy"][3:]))
+                     sol["dy_sigma"], sol["dy_sigma_raw"], sol["status"], *sol["dx"][3:], *sol["dy"][3:], sol["dx_tau"], sol["dy_tau"],
+                     nfr.count("ok"), nfr.count("failed")))
     names = ["sca", "dx_c0", "dx_cx", "dx_cy", "dx_rms", "dy_c0", "dy_cx", "dy_cy", "dy_rms", "n_sources", "n_used_dy",
-             "n_measured_dy", "dy_sigma", "dy_sigma_raw", "status", "dx_cxx", "dx_cxy", "dx_cyy", "dy_cxx", "dy_cxy", "dy_cyy"]
-    table = Table(rows=rows or None, names=names, dtype=[int] + [float] * 8 + [int, int, int, float, float, str] + [float] * 6)
+             "n_measured_dy", "dy_sigma", "dy_sigma_raw", "status", "dx_cxx", "dx_cxy", "dx_cyy", "dy_cxx", "dy_cxy", "dy_cyy",
+             "dx_frame_rms", "dy_frame_rms", "n_frames_ok", "n_frames_failed"]
+    table = Table(rows=rows or None, names=names, dtype=[int] + [float] * 8 + [int, int, int, float, float, str] + [float] * 8 + [int, int])
+    applied = {sca for sca, sol in sols.items() if sol["status"] in APPLIED_STATUSES}
+    const = {f: v[2] for f, v in frame_sols.items()}
+    correction = [float(field_value(sols[int(r["sca"])]["dy"], r["x0"], r["y0"])) + const.get(f, 0.0) if int(r["sca"]) in applied else 0.0
+                  for r, f in zip(src, frame_of)]
     table.meta["backend"] = getattr(trace_model, "name", "")
     table.meta["model"] = "offset = c0 + cx u + cy v + cxx u^2 + cxy u v + cyy v^2, u, v = x, y / 4088 (pixels)"
     table.meta["gate"] = gate
-    table.meta.update(_pair_check(src, applied))
+    table.meta.update(_pair_check(src, correction))
     table.meta["n_calibrators"] = len(src)
     if len(src):
         starts = sorted({(int(r["sca"]), float(r["start_dx"]), float(r["start_dy"])) for r in src})

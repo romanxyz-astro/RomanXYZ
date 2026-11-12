@@ -10,10 +10,12 @@ Steps, each resumable:
                 partner grism exposure).
 ``catalog``     SEP detection per direct image, then a positional merge into
                 one group catalog ``direct_catalog.ecsv`` that feeds the grism
-                source lists.
+                source lists (several bands: detected in one, photometry of all).
+``mosaic``      one north-up mosaic per band at the native pixel scale from
+                every exposure of the group (:mod:`.mosaic`); the source of the
+                direct-image cut-outs in the 2-D products and plots.
 
-Drizzled mosaics (SAPPHIRES Image3) are not needed for single-visit Roman
-data; per-exposure catalogs are merged on the sky instead.
+Detection runs on the single exposures (merged on the sky), not on the mosaics.
 """
 
 from __future__ import annotations
@@ -27,7 +29,7 @@ from ..io import read_exposure, write_exposure
 from ..parallel import map_workers
 from ..status import error_note, status_row, write_status
 
-VALID_STEPS = ["prepare", "astrometry", "catalog", "all"]
+VALID_STEPS = ["prepare", "astrometry", "catalog", "mosaic", "all"]
 
 
 def truth_path(value) -> str:
@@ -40,7 +42,7 @@ def truth_path(value) -> str:
 
 
 def imaging_dirs(output_dir: Path) -> dict[str, Path]:
-    return {name: output_dir / name for name in ("prepared", "astrometry", "catalogs", "plots", "status")}
+    return {name: output_dir / name for name in ("prepared", "astrometry", "catalogs", "mosaics", "plots", "status")}
 
 
 def run_imaging_group(group_manifest, output_root, config: dict, step: str = "all", run: bool = True,
@@ -59,10 +61,15 @@ def run_imaging_group(group_manifest, output_root, config: dict, step: str = "al
     cfg = config.get("imaging", {})
     direct = table[table["kind"] == "direct"]
     rows: list[dict] = []
+    # exposures of different bands at one pointing share a pair key; the catalog keys them apart by band
+    keys = [str(k) for k in direct["pair_key"]]
+    if len(set(keys)) < len(keys) and "optical_element" in direct.colnames:
+        keys = [f"{k}_{e}" for k, e in zip(keys, direct["optical_element"])]
     tasks = [
         {
             "filepath": str(row["filepath"]),
             "pair_key": str(row["pair_key"]),
+            "exp_key": key,
             "truth_file": truth_path(row["truth_file"]),
             "prepared": str(dirs["prepared"] / (Path(str(row["filepath"])).stem + "_bkgsub.fits")),
             "catalog": str(dirs["catalogs"] / (Path(str(row["filepath"])).stem + "_cat.ecsv")),
@@ -72,7 +79,7 @@ def run_imaging_group(group_manifest, output_root, config: dict, step: str = "al
             "wcs_from_truth": bool(config.get("simulation", {}).get("wcs_from_truth", True)),
             "asdf": dict(config.get("asdf", {})),
         }
-        for row in direct
+        for row, key in zip(direct, keys)
     ]
     if not run:
         return {"group_id": group_id, "dirs": dirs, "planned": len(tasks)}
@@ -102,12 +109,19 @@ def run_imaging_group(group_manifest, output_root, config: dict, step: str = "al
     if step in ("catalog", "all"):
         for out in map_workers(_catalog_worker, tasks, n_workers):
             rows.append(status_row("catalog", out["input"], out["output"], out["status"], out["notes"]))
-        merged = merge_catalogs([t["catalog"] for t in tasks], [t["pair_key"] for t in tasks],
-                                match_arcsec=float(cfg.get("merge_radius_arcsec", 0.25)))
+        merged = merge_catalogs([t["catalog"] for t in tasks], [t["exp_key"] for t in tasks],
+                                match_arcsec=float(cfg.get("merge_radius_arcsec", 0.25)), det_band=cfg.get("detection_band"))
+        rc = dict(cfg.get("repeat_confirmation", {}))
+        if rc.get("enabled", True) and len(merged):
+            from .confirm import detection_frames, repeat_detections
+
+            repeat_detections(merged, detection_frames(direct, dirs["prepared"], dirs["catalogs"], merged.meta.get("detection_band")),
+                              match_arcsec=float(cfg.get("merge_radius_arcsec", 0.25)), edge_pix=float(rc.get("edge_pix", 8.0)),
+                              min_cover=int(rc.get("min_cover", 3)), min_fraction=float(rc.get("min_fraction", 0.25)))
         merged.write(catalog_path, format="ascii.ecsv", overwrite=True)
         from .catalog import merge_thumbnails
 
-        merge_thumbnails(merged, {t["pair_key"]: t["catalog"] for t in tasks}, dirs["catalogs"] / "direct_catalog_thumbs.npz")
+        merge_thumbnails(merged, {t["exp_key"]: t["catalog"] for t in tasks}, dirs["catalogs"] / "direct_catalog_thumbs.npz")
         if any(truth_path(v) for v in direct["truth_file"]) and len(merged):
             from ..simulation import match_catalog_to_truth
 
@@ -115,6 +129,20 @@ def run_imaging_group(group_manifest, output_root, config: dict, step: str = "al
                                                          format="ascii.ecsv", overwrite=True)
         rows.append(status_row("catalog-merge", ",".join(t["catalog"] for t in tasks), catalog_path, "completed",
                                f"{len(merged)} unique sources"))
+
+    mos_cfg = dict(cfg.get("mosaic", {}))
+    if step == "mosaic" or (step == "all" and mos_cfg.get("enabled", True)):
+        from .mosaic import build_mosaics
+
+        prepared = [t["prepared"] for t in tasks if Path(t["prepared"]).exists()]
+        try:
+            paths = build_mosaics(prepared, dirs["mosaics"], n_workers=n_workers, scale_arcsec=mos_cfg.get("pixel_scale_arcsec"),
+                                  preview_bin=int(mos_cfg.get("preview_bin", 8)), overwrite=overwrite,
+                                  meta={"group": group_id})
+            rows.append(status_row("mosaic", f"{len(prepared)} prepared exposures", dirs["mosaics"], "completed",
+                                   f"bands {', '.join(paths)}"))
+        except Exception as exc:  # noqa: BLE001
+            rows.append(status_row("mosaic", f"{len(prepared)} prepared exposures", dirs["mosaics"], "error", error_note(exc)))
 
     write_status(rows, dirs["status"] / "imaging_status.ecsv")
     return {"group_id": group_id, "dirs": dirs, "catalog": catalog_path, "offsets": offsets_path, "status": rows}
@@ -296,9 +324,15 @@ def _catalog_worker(task: dict) -> dict:
         with fits.open(task["prepared"], memmap=False) as hdul:
             sci = np.asarray(hdul["SCI"].data, dtype=float)
             header = hdul["SCI"].header
+            band = str(hdul[0].header.get("RG_ELEM", "") or "")
+            det_cfg = dict(task["cfg"].get("source_detection", {}))
+            det_cfg["zeropoint_ab"] = exposure_zeropoint(det_cfg.get("zeropoint_ab"), band, hdul[0].header.get("RG_ZP"))
             dq = np.asarray(hdul["DQ"].data) if "DQ" in hdul else None
-            build_direct_catalog(sci, header, out, config=task["cfg"].get("source_detection", {}), overwrite=task["overwrite"], dq=dq)
+            build_direct_catalog(sci, header, out, config=det_cfg, overwrite=task["overwrite"], dq=dq)
         cat = Table.read(out, format="ascii.ecsv")
+        if "band" not in cat.colnames:
+            cat["band"] = [band] * len(cat)
+            cat.write(out, format="ascii.ecsv", overwrite=True)
         rej = cat.meta.get("n_rejected") or {}
         note = f"{len(cat)} sources" + (f" (rejected: {rej.get('single_pixel_peak', 0)} single-pixel peaks, "
                                          f"{rej.get('few_raw_pixels', 0)} with < min_raw_pixels)" if rej else "")
@@ -307,22 +341,77 @@ def _catalog_worker(task: dict) -> dict:
         return {"input": task["prepared"], "output": str(out), "status": "error", "notes": error_note(exc)}
 
 
-def merge_catalogs(paths: list[str], pair_keys: list[str], match_arcsec: float = 0.25) -> Table:
-    """Concatenate per-exposure catalogs and keep the highest-S/N detection of each source."""
+def exposure_zeropoint(configured, band: str, header_zp):
+    """AB zero point (e-/s) of one direct exposure: a number in the config wins; a {band: zp} mapping is looked up;
+    ``null`` / ``auto`` take the exposure's own value (``RG_ZP``, from its L2 photometry keywords)."""
 
-    from astropy.coordinates import SkyCoord
-    import astropy.units as u
+    if isinstance(configured, dict):
+        configured = configured.get(band, configured.get(band.upper()))
+    if configured is not None and str(configured).lower() != "auto":
+        return float(configured)
+    return float(header_zp) if header_zp not in (None, "") else None
+
+
+#: Roman imaging band pivots (um), for choosing the detection band nearest the grism
+BAND_PIVOT_UM = {"F062": 0.620, "F087": 0.869, "F106": 1.060, "F129": 1.293, "F146": 1.464, "F158": 1.577,
+                 "F184": 1.842, "F213": 2.125}
+
+
+def detection_band(bands, configured=None, grism_um: float = 1.45) -> str:
+    """The band the group catalog detects in: ``imaging.detection_band`` if given, else the band nearest the
+    grism's centre (a flat-f_nu contamination model is best normalised there)."""
+
+    bands = sorted(set(bands))
+    if configured and configured in bands:
+        return configured
+    return min(bands, key=lambda b: abs(BAND_PIVOT_UM.get(str(b).upper(), 99.0) - grism_um)) if bands else ""
+
+
+def merge_catalogs(paths: list[str], pair_keys: list[str], match_arcsec: float = 0.25, det_band=None) -> Table:
+    """One group catalog.  Single band: the per-exposure catalogs concatenated, the highest-S/N detection of each
+    source kept.  Several bands: that for the detection band (:func:`detection_band`), plus ``mag_<band>``,
+    ``snr_<band>``, ``flux_<band>`` (Kron) of every band from the positional match of its own merged catalog."""
 
     tables = []
     for path, key in zip(paths, pair_keys):
-        if not Path(path).exists():
-            continue
-        table = Table.read(path, format="ascii.ecsv")
-        if len(table) == 0:
-            continue
-        table["src_exposure"] = key
-        table.rename_column("ID", "exp_id")
-        tables.append(table)
+        if Path(path).exists():
+            t = Table.read(path, format="ascii.ecsv")
+            if len(t):
+                t["src_exposure"] = key
+                tables.append(t)
+    bands = sorted({str(b) for t in tables for b in (t["band"] if "band" in t.colnames else [""])})
+    if len(bands) <= 1:
+        return _merge_one(tables, match_arcsec)
+    det = detection_band(bands, det_band)
+    by_band = {b: _merge_one([t for t in tables if "band" in t.colnames and str(t["band"][0]) == b], match_arcsec) for b in bands}
+    merged = by_band[det]
+    merged.meta["detection_band"] = det
+    merged.meta["bands"] = bands
+    from astropy.coordinates import SkyCoord
+    import astropy.units as u
+
+    c0 = SkyCoord(merged["RA"], merged["DEC"], unit="deg")
+    for b, t in by_band.items():
+        name = b.lower()
+        mag, snr, flux = (np.full(len(merged), np.nan) for _ in range(3))
+        if len(t):
+            idx, sep, _ = c0.match_to_catalog_sky(SkyCoord(t["RA"], t["DEC"], unit="deg"))
+            ok = sep < match_arcsec * u.arcsec
+            for arr, col in ((mag, "mag_ab"), (snr, "snr"), (flux, "kron_flux")):
+                if col in t.colnames:
+                    arr[ok] = np.asarray(t[col], float)[idx[ok]]
+        merged[f"mag_{name}"], merged[f"snr_{name}"], merged[f"flux_{name}"] = mag, snr, flux
+    return merged
+
+
+def _merge_one(tables: list, match_arcsec: float) -> Table:
+    from astropy.coordinates import SkyCoord
+    import astropy.units as u
+
+    tables = [t.copy() for t in tables]
+    for t in tables:
+        if "ID" in t.colnames:
+            t.rename_column("ID", "exp_id")
     if not tables:
         return Table(names=["ID", "RA", "DEC"], dtype=[int, float, float])
     merged = vstack(tables, metadata_conflicts="silent")

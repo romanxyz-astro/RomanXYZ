@@ -16,6 +16,7 @@ import numpy as np
 from astropy.io import fits
 from astropy.table import Table
 from astropy.wcs import WCS
+from ..grism.extract2d import frame_header
 
 #: lines labelled on VI pages (vacuum rest wavelength, A): display name
 LABEL_LINES = {
@@ -37,6 +38,56 @@ def direct_stamp(direct_dir: Path, ra, dec, half=25):
                 xi, yi = int(round(float(x))), int(round(float(y)))
                 return h["SCI"].data[yi - half:yi + half + 1, xi - half:xi + half + 1].astype(float), f.name, h[0].header.get("RG_SCA")
     return None, None, None
+
+
+def embedded_bands(h) -> list[str]:
+    """Bands with direct cut-outs in an opened 2-D product (``DIRECT_<band>``), blue to red."""
+
+    from ..imaging.workflow import BAND_PIVOT_UM
+
+    bands = [x.name[len("DIRECT_"):] for x in h if x.name.startswith("DIRECT_") and f"ALIGN_{x.name[7:]}" in h]
+    return sorted(bands, key=lambda b: BAND_PIVOT_UM.get(b.upper(), 99.0))
+
+
+def _stretch(img):
+    fin = img[np.isfinite(img)]
+    if not fin.size:
+        return np.zeros_like(img)
+    med = np.median(fin)
+    sig = 1.4826 * np.median(np.abs(fin - med)) or (np.std(fin) or 1.0)
+    lo, hi = med - 2 * sig, max(med + 12 * sig, float(np.percentile(fin, 99.7)))   # bright galaxies: no flat black core
+    return np.arcsinh(np.clip((np.nan_to_num(img, nan=med) - lo) / (hi - lo), 0, 1) * 8) / np.arcsinh(8)
+
+
+def draw_northup(ax, h, bands):
+    """North-up cut-out: colour (blue, middle, red band) with three or more bands, else the one band; arcsec."""
+
+    imgs = [np.asarray(h[f"DIRECT_{b}"].data, float) for b in bands]
+    half = (imgs[0].shape[0] - 1) / 2 * 0.11
+    if len(imgs) >= 3:
+        rgb = np.dstack([_stretch(imgs[-1]), _stretch(imgs[len(imgs) // 2]), _stretch(imgs[0])])
+        ax.imshow(rgb, origin="lower", extent=(half, -half, -half, half), interpolation="nearest")
+    else:
+        ax.imshow(_stretch(imgs[0]), origin="lower", cmap="gray_r", extent=(half, -half, -half, half), interpolation="nearest")
+    for dx, dy in ((0, 1), (0, -1), (1, 0), (-1, 0)):            # ticks beside the source, not on it
+        ax.plot([dx * 0.45, dx * 0.9], [dy * 0.45, dy * 0.9], color="c", lw=1.2)
+    ax.set_xlim(half, -half)
+    ax.set_xlabel('arcsec (N up, E left)', fontsize=8)
+    ax.tick_params(labelsize=7)
+
+
+def draw_aligned(ax, img, title=""):
+    """A strip-aligned cut-out beside its 2-D panel (same rows)."""
+
+    if img is None or not np.isfinite(img).any():
+        ax.text(0.5, 0.5, "no\nimage", ha="center", va="center", transform=ax.transAxes, fontsize=6)
+    else:
+        n = img.shape[0]
+        ax.imshow(_stretch(img), origin="lower", cmap="gray_r", interpolation="nearest", aspect="auto",
+                  extent=(-n / 2, n / 2, -n / 2, n / 2))
+    ax.set_xticks([]); ax.set_yticks([])
+    if title:
+        ax.set_title(title, fontsize=7)
 
 
 def vi_page(group, entries, out, direct_group=None, zoom: float = 0.0, dpi: int = 300, catalog=None) -> Path | None:
@@ -66,10 +117,23 @@ def vi_page(group, entries, out, direct_group=None, zoom: float = 0.0, dpi: int 
         z = float(ent["z"]) if ent.get("z") is not None and np.isfinite(ent.get("z")) else None
         h = fits.open(f2)
         nexp = sum(1 for x in h if x.name.startswith("LINE2D-") and x.name[7:].isdigit())
-        inner = outer[k].subgridspec(nexp + 2, 2, width_ratios=[1, 5.5], height_ratios=[1] * (nexp + 1) + [1.6], wspace=0.08, hspace=0.06)
+        bands = embedded_bands(h)
+        aligned = bool(bands)
+        inner = outer[k].subgridspec(nexp + 2, 3 if aligned else 2, width_ratios=[1, 0.34, 5.5] if aligned else [1, 5.5],
+                                     height_ratios=[1] * (nexp + 1) + [1.6], wspace=0.08, hspace=0.06)
         src = row_of.get(sid)
         ax_d = fig.add_subplot(inner[:, 0])
-        stamp, dname, dsca = direct_stamp(D, float(src["RA"]), float(src["DEC"])) if src is not None else (None, None, None)
+        stamp, dname, dsca = (None, None, None)
+        if aligned:                                   # north-up cut-outs in the 2-D product (several bands: colour)
+            draw_northup(ax_d, h, bands)
+            dsca = frame_header(h, 0).get("SCA") if frame_header(h, 0) is not None else "?"
+            if src is not None:
+                title = f"ID{sid} (SCA{dsca}, {'+'.join(bands)})\nmag {src['mag_ab']:.2f}, r50 {src['flux_radius']:.1f} px"
+                title += f"\nz = {z:.4f}" if z is not None else ""
+                title += f"\n{ent['note']}" if ent.get("note") else ""
+                ax_d.set_title(title, fontsize=9)
+        elif src is not None:
+            stamp, dname, dsca = direct_stamp(D, float(src["RA"]), float(src["DEC"]))
         if stamp is not None:
             stamp = np.where(np.isfinite(stamp), stamp, np.nanmedian(stamp))          # masked pixels: no white spots
             v = np.nanpercentile(stamp, [5, 99.5])
@@ -82,9 +146,16 @@ def vi_page(group, entries, out, direct_group=None, zoom: float = 0.0, dpi: int 
             if ent.get("note"):
                 title += f"\n{ent['note']}"
             ax_d.set_title(title, fontsize=9)
-        else:
+        elif not aligned:
             ax_d.set_title(f"ID{sid}: no direct image", fontsize=9)
-        ax_d.set_xlabel("px"); ax_d.set_aspect("equal")
+        if not aligned:
+            ax_d.set_xlabel("px")
+        ax_d.set_aspect("equal")
+        aband = None
+        if aligned:   # the band nearest the line (or the grism centre) for the strip-aligned cut-outs
+            from ..imaging.workflow import BAND_PIVOT_UM
+
+            aband = min(bands, key=lambda b: abs(BAND_PIVOT_UM.get(b.upper(), 99.0) - (lam_line or 1.45)))
         # spectra on one wavelength axis
         sw = h["LINE2D"].header["wave_1"] + np.arange(h["LINE2D"].data.shape[1]) * h["LINE2D"].header["d_wave"]
         t = Table.read(f2.replace("spec_2d_", "spec_1d_").replace("extract2d", "extract1d").replace(".fits", ".dat"), format="ascii")
@@ -99,7 +170,11 @@ def vi_page(group, entries, out, direct_group=None, zoom: float = 0.0, dpi: int 
         panels = [(f"LINE2D-{e}", np.asarray(h[f"WAVE-{e}"].data["wavelength"]), f"exposure {e + 1}") for e in range(nexp)]
         panels.append(("LINE2D", sw, "coadd"))
         for p, (ext, wl, label) in enumerate(panels):
-            ax = fig.add_subplot(inner[p, 1], sharex=axes[0] if axes else None)
+            if aligned:   # the direct image on this strip's geometry: rows = its rows, columns along wavelength
+                cube, idx = (h[f"ALIGN_{aband}"].data, p) if ext != "LINE2D" else (h[f"ALIGNROLL_{aband}"].data, 0)
+                draw_aligned(fig.add_subplot(inner[p, 1]), cube[idx] if cube is not None and idx < len(cube) else None,
+                             aband if p == 0 else "")
+            ax = fig.add_subplot(inner[p, 2 if aligned else 1], sharex=axes[0] if axes else None)
             img = np.nan_to_num(np.asarray(h[ext].data, float))          # masked pixels as 0, not blank
             sel = (wl >= xr[0]) & (wl <= xr[1])
             part = img[:, sel] if sel.any() else img
@@ -115,7 +190,7 @@ def vi_page(group, entries, out, direct_group=None, zoom: float = 0.0, dpi: int 
                 ax.axvline(lam_line, color="C3", lw=0.6, alpha=0.7)
             ax.tick_params(labelbottom=False, labelsize=7)
             axes.append(ax)
-        ax1 = fig.add_subplot(inner[nexp + 1, 1], sharex=axes[0])
+        ax1 = fig.add_subplot(inner[nexp + 1, 2 if aligned else 1], sharex=axes[0])
         ax1.fill_between(wl1, -np.asarray(t[ecol], float), np.asarray(t[ecol], float), color="0.85", step="mid", lw=0)
         ax1.step(wl1, t[col], where="mid", lw=0.6, color="C0", label="optimal" if col.endswith("_opt") else "boxcar")
         if lam_line:

@@ -36,7 +36,7 @@ def main(argv=None):
     _common(p)
     p.add_argument("--groups", nargs="*")
     p.add_argument("--scas", nargs="*", type=int, help="restrict to these SCAs (testing)")
-    for name, steps in (("run-imaging-group", ["prepare", "astrometry", "catalog", "all"]),
+    for name, steps in (("run-imaging-group", ["prepare", "astrometry", "catalog", "mosaic", "all"]),
                         ("run-grism-group", ["prepare", "source-lists", "tracecal", "contamination", "extract2d", "extract1d", "line-search", "stamps", "linemaps", "plots", "all"])):
         p = sub.add_parser(name)
         _common(p)

@@ -134,7 +134,9 @@ def make_lite(full_dir, out_dir=None, group_dir=None, cutout_half: int = 50, dpi
     for f in ("quality.txt", "quality.json", "trace_performance.png", "distortion.png", "trace_offsets.ecsv"):
         if (full / "quality" / f).exists():
             _link(full / "quality" / f, out / "quality" / f)
-    shutil.copy2(full / "imaging/mosaic.png", out / "mosaic.png") if (full / "imaging/mosaic.png").exists() else None
+    for name in ("overview.png", "rgb_mosaic.png", "mosaic.png"):
+        if (full / "imaging" / name).exists():
+            shutil.copy2(full / "imaging" / name, out / name)
     size = sum(p.stat().st_size for p in out.rglob("*") if p.is_file())
     restricted = "RESTRICTED" in (full / "README.md").read_text() if (full / "README.md").exists() else False
     (out / "README.md").write_text(f"""# Lite data product: line emitters ({full.parent.name} / {full.name})
@@ -147,7 +149,7 @@ def make_lite(full_dir, out_dir=None, group_dir=None, cutout_half: int = 50, dpi
 | `catalogs/emission_lines.ecsv` | every common line measured at each source's z: flux, error, S/N (1e-17 erg/s/cm^2) |
 | `catalogs/spec_catalog.ecsv` | direct-image photometry, size, flags, file names |
 | `catalogs/line_candidates.ecsv` | line-search candidates of these sources |
-| `spectra/2d/` | combined 2-D spectra, one FITS per source: SPEC2D (with continuum), LINE2D (continuum removed), CONTAM2D, CONTAMERR2D, DECONTAM2D (contamination removed), WHT2D (inverse variance), COV2D, COVX2D, COVL2D; the same per roll (-ROLL<r>) and per exposure (-<i>) with DQ2D and WAVE-i (wavelength, detector position, trace Jacobian); STATS |
+| `spectra/2d/` | combined 2-D spectra, one FITS per source: SPEC2D (with continuum), LINE2D (continuum removed), CONTAM2D, CONTAMERR2D, DECONTAM2D (contamination removed), WHT2D (inverse variance), COV2D, COVX2D, COVL2D; the same per roll (-ROLL<r>) and per exposure (-<i>) with DQ2D and WAVE-i (wavelength, detector position, trace Jacobian); STATS; direct-image cut-outs per band (DIRECT_<band> north up with WCS; ALIGN_<band> / ALIGNROLL_<band> on the strip geometry); line stamps (STAMP_*); compact sources (header EXTENDED = F) keep only the coadd and, per exposure, LINE2D/WHT2D/DQ2D/WAVE |
 | `spectra/1d/` | 1-D spectra (text): wavelength_um; boxcar and optimal (_opt) flux, error, continuum-removed flux, contamination, covariance |
 | `stamps/` | emission-line stamps, native pixels, per exposure |
 | `linemaps/` | emission-line maps on the sky |
@@ -155,7 +157,7 @@ def make_lite(full_dir, out_dir=None, group_dir=None, cutout_half: int = 50, dpi
 | `vi/` | one VI image per source (`vi_ID<id>.png`) |
 | `science/` | quick-look figures |
 | `quality/` | trace and wavelength quality of the run |
-| `mosaic.png` | whole field |
+| `overview.png`, `rgb_mosaic.png` | whole field |
 
 Units: f_lambda in 1e-17 erg/s/cm^2/A. DQ bit 14 (16384): bright-star halo or ghost.
 """)

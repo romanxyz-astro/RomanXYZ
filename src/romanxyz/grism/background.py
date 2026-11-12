@@ -31,7 +31,11 @@ def create_median_sky(arrays, sca: int, output_dir: str | Path) -> Path:
 
     output_path = median_sky_path(output_dir, sca)
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    med = sigma_clipped_stats(np.dstack(arrays), axis=-1, sigma_upper=2.0, maxiters=10)[1]
+    ny = np.shape(arrays[0])[0]
+    med = np.empty(np.shape(arrays[0]), dtype=float)
+    for r0 in range(0, ny, 256):                # row blocks: each pixel is clipped on its own, so this is exact
+        block = np.dstack([np.asarray(a[r0:r0 + 256], dtype=float) for a in arrays])
+        med[r0:r0 + 256] = sigma_clipped_stats(block, axis=-1, sigma_upper=2.0, maxiters=10)[1]
     hdu = fits.PrimaryHDU(np.asarray(med, dtype=np.float32))
     hdu.header["OBJECT"] = f"SKY_GRISM_SCA{int(sca):02d}"
     hdu.header["NCOMBINE"] = len(arrays)

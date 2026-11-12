@@ -17,7 +17,7 @@ from astropy.table import Table
 
 
 def select_extraction_sources(catalog: Table, min_snr: float = 0.0, max_sources: int = 0,
-                              min_flux_radius: float = 0.0) -> tuple[Table, str]:
+                              min_flux_radius: float = 0.0, require_repeat: bool = False, ids_file: str = "") -> tuple[Table, str]:
     """Thin the direct catalog to sources worth an extraction (SAPPHIRES direct_catalog.py).
 
     ``min_flux_radius`` (px, half-light radius): keep only sources larger than this, e.g. 1 to drop point
@@ -27,6 +27,12 @@ def select_extraction_sources(catalog: Table, min_snr: float = 0.0, max_sources:
     n_in = len(catalog)
     table = catalog
     applied = []
+    if ids_file:                                   # an explicit list wins: no other cut
+        p = Path(ids_file)
+        ids = (np.asarray(Table.read(p, format="ascii.ecsv")["ID"], int) if p.suffix == ".ecsv"
+               else np.loadtxt(p, dtype=int, ndmin=1))
+        table = table[np.isin(np.asarray(table["ID"], int), ids)]
+        return table, f"{n_in} -> {len(table)} sources (ID list {p.name})"
     if min_flux_radius and min_flux_radius > 0 and "flux_radius" in table.colnames:
         r = np.asarray(table["flux_radius"], dtype=float)
         table = table[np.isfinite(r) & (r > float(min_flux_radius))]
@@ -35,6 +41,9 @@ def select_extraction_sources(catalog: Table, min_snr: float = 0.0, max_sources:
         snr = np.asarray(table["snr"], dtype=float)
         table = table[np.isfinite(snr) & (snr >= float(min_snr))]
         applied.append(f"snr>={float(min_snr):g}")
+    if require_repeat and "repeat_confirmed" in table.colnames:      # imaging/confirm.py
+        table = table[np.asarray(table["repeat_confirmed"], bool)]
+        applied.append("repeat-confirmed")
     if max_sources and max_sources > 0 and len(table) > int(max_sources):
         flux = np.nan_to_num(np.asarray(table["kron_flux"], dtype=float), nan=-np.inf)
         table = table[np.sort(np.argsort(flux, kind="stable")[::-1][: int(max_sources)])]

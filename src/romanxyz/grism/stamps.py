@@ -305,7 +305,7 @@ def make_stamps(source_id: str, z: float, source_row: dict, frames: list[dict], 
                                                thumbs=thumbs, zeropoint=zp, sed_uncertainty=float(cfg.get("sed_uncertainty", 0.2)))
         for line in lines:
             lam = STAMP_LINES[line] * (1.0 + z) * 1e-4
-            geo = line_geometry(trace_model, sca, x0, y0, lam, orient["jacobian"])
+            geo = line_geometry(trace_model.for_frame(frame["grism_file"]), sca, x0, y0, lam, orient["jacobian"])
             if geo is None:
                 continue
             xc, yc = int(np.rint(geo["xline"])), int(np.rint(geo["yline"]))
@@ -502,3 +502,39 @@ def make_stamp_products(targets: dict[int, float], frames: dict[str, list[dict]]
     for res in map_workers(_worker, tasks, n_workers):
         results.extend(res)
     return results
+
+
+def embed_stamps(spec2d_path, stamp_path) -> int:
+    """Copy a stamp product into the source's combined 2-D product, every extension prefixed ``STAMP_`` (SCI ->
+    ``STAMP_SCI``, STAMPS -> ``STAMP_INDEX``, ...; the stamp primary header's Z, LINES, ... on ``STAMP_INDEX``).
+    Replaces earlier ``STAMP_*`` extensions; returns the number copied."""
+
+    from astropy.io import fits
+
+    spec2d_path, stamp_path = Path(spec2d_path), Path(stamp_path)
+    if not (spec2d_path.exists() and stamp_path.exists()):
+        return 0
+    with fits.open(stamp_path, memmap=False) as st:
+        prim = st[0].header
+        new = []
+        for h in st[1:]:
+            c = h.copy()
+            c.header["EXTNAME"] = "STAMP_INDEX" if h.name == "STAMPS" else f"STAMP_{h.name}"
+            if h.name == "STAMPS":
+                for key in ("Z", "Z_SRC", "LINES", "N_STAMP", "STAMPSZ", "PIXSCALE"):
+                    if key in prim:
+                        c.header[key] = (prim[key], prim.comments[key])
+                for line in prim.get("COMMENT", []):
+                    c.header["COMMENT"] = str(line)
+            new.append(c)
+    import shutil
+
+    tmp = spec2d_path.with_name(spec2d_path.name + ".tmp")
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        with fits.open(spec2d_path, memmap=False) as h:
+            keep = [x.copy() for x in h if not x.name.startswith("STAMP_")]
+        fits.HDUList(keep + new).writeto(tmp, overwrite=True)
+    shutil.copyfile(tmp, spec2d_path)          # rewrite in place: same inode, so hard links (product folders) follow
+    tmp.unlink()
+    return len(new)

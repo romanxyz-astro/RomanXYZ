@@ -150,7 +150,8 @@ def read_exposure(path: str | Path, wcs_from_truth: bool = True, kind: str | Non
     meta = parse_filename(path)
     if path.suffix == ".asdf":
         opts = asdf_options or {}
-        exposure = _read_asdf(path, meta, gain=opts.get("gain_e_per_dn"), crds_path=opts.get("crds_path"))
+        exposure = _read_asdf(path, meta, gain=opts.get("gain_e_per_dn"), crds_path=opts.get("crds_path"),
+                              smooth_poisson=int(opts.get("smooth_poisson_variance", 25) or 0))
     else:
         exposure = _read_fits(path, meta, wcs_from_truth=wcs_from_truth)
     if kind:
@@ -191,6 +192,7 @@ _META_KEYS = {
     "RG_ELEM": "optical_element",
     "RG_FLAV": "flavour",
     "EXPTIME": "exptime",
+    "RG_ZP": "zeropoint_ab",
 }
 
 
@@ -259,7 +261,25 @@ def asdf_gain(model, gain=None, crds_path=None) -> np.ndarray | float:
                      f"with the reference {ref or '(none named)'}")
 
 
-def _read_asdf(path: Path, meta: dict, gain=None, crds_path=None) -> Exposure:
+def smoothed_poisson_err(err, var_poisson, size: int = 25):
+    """``err`` with its Poisson part replaced by a running median of ``var_poisson`` along detector y (``size`` rows).
+
+    The L2 Poisson variance is computed from each pixel's own measured rate, so pixels that fluctuated low get small
+    errors: inverse-variance weights then lean negative (by ~0.09 of the pixel noise on commissioning frames, more
+    than the whole signal of a faint source).  Along y -- the dispersion direction -- traces vary slowly, so the median
+    keeps their cross-dispersion profile while it breaks the link between a pixel's weight and its own noise."""
+
+    from scipy.ndimage import median_filter
+
+    err = np.asarray(err, float)
+    vp = np.asarray(var_poisson, float)
+    other = np.clip(err ** 2 - np.nan_to_num(vp), 0.0, None)
+    vps = median_filter(np.nan_to_num(np.clip(vp, 0.0, None)), size=(int(size), 1), mode="nearest")
+    out = np.minimum(np.sqrt(other + vps), np.finfo(np.float32).max)     # flagged pixels: huge errors stay finite
+    return np.where(np.isfinite(err) & np.isfinite(vp), out, err).astype(np.float32)
+
+
+def _read_asdf(path: Path, meta: dict, gain=None, crds_path=None, smooth_poisson: int = 25) -> Exposure:
     import roman_datamodels as rdm
 
     with rdm.open(path) as model:
@@ -270,9 +290,20 @@ def _read_asdf(path: Path, meta: dict, gain=None, crds_path=None) -> Exposure:
         if flux_done:  # MJy/sr -> DN/s
             scale = scale / np.float32(model.meta.photometry.conversion_megajanskys)
         sci = np.asarray(model.data, dtype=np.float32) * scale
-        err = np.asarray(model.err, dtype=np.float32) * scale
+        err = np.asarray(model.err, dtype=np.float32)
+        vp = getattr(model, "var_poisson", None) if smooth_poisson else None
+        if vp is not None:
+            err = smoothed_poisson_err(err, vp, smooth_poisson)
+            meta["err_poisson_smoothed"] = int(smooth_poisson)
+        err = err * scale
         dq = np.asarray(model.dq, dtype=np.uint32)
         meta["gain_median"] = float(np.median(scale))
+        ph = getattr(model.meta, "photometry", None)
+        try:   # AB zero point of this exposure in e-/s (as scripts/zeropoint_from_l2.py); per band, from its own keywords
+            conv = float(ph.conversion_megajanskys) * 1e6 * float(ph.pixel_area) / 3631.0 / meta["gain_median"]
+            meta["zeropoint_ab"] = float(-2.5 * np.log10(conv)) if np.isfinite(conv) and conv > 0 else None
+        except (AttributeError, TypeError, ValueError):
+            meta["zeropoint_ab"] = None
         header = fits.Header()
         gwcs_obj = model.meta.wcs
         if gwcs_obj is not None:
@@ -307,7 +338,8 @@ def write_exposure(exposure: Exposure, path: str | Path, history: list[str] | No
     primary = fits.PrimaryHDU()
     meta = exposure.meta
     for key, name in [("RG_KIND", "kind"), ("RG_SCA", "sca"), ("RG_FIELD", "field"), ("RG_ROLL", "roll"),
-                      ("RG_DITH", "dither"), ("RG_ELEM", "optical_element"), ("RG_FLAV", "flavour"), ("EXPTIME", "exptime")]:
+                      ("RG_DITH", "dither"), ("RG_ELEM", "optical_element"), ("RG_FLAV", "flavour"), ("EXPTIME", "exptime"),
+                      ("RG_ZP", "zeropoint_ab")]:
         if meta.get(name) is not None:
             primary.header[key] = meta[name]
     if exposure.path is not None:

@@ -233,8 +233,15 @@ def test_per_roll_coadds():
     cfg = build_grism_config({"extraction": {"wavelength_min_um": 1.38, "wavelength_max_um": 1.62}})
     fl = [_frame(rng) for _ in range(3)]
     meta = [{"roll": 0.1}, {"roll": 359.8}, {"roll": 170.0}]
-    comb = extract2d._combine_2d_source("1", {"RA": 0.0, "DEC": 0.0},
-                                        {"fits": fl, "paths": ["a", "b", "c"], "scas": [1, 1, 1], "meta": meta}, cfg)
+    frames = {"fits": fl, "paths": ["a", "b", "c"], "scas": [1, 1, 1], "meta": meta}
+    # a compact source (r50 below extended_min_flux_radius): coadd + light per-exposure planes, no per-roll coadds
+    small = extract2d._combine_2d_source("1", {"RA": 0.0, "DEC": 0.0, "flux_radius": 1.2}, frames, cfg)
+    names = {h.name for h in small}
+    assert small[0].header["EXTENDED"] is False and "SPEC2D-ROLL0" not in names and "SPEC2D-0" not in names
+    assert {"LINE2D-0", "WHT2D-0", "DQ2D-0", "WAVE-0"} <= names and "CONTAM2D-0" not in names
+    assert extract2d.frame_header(small, 0)["DATAPATH"] == "a" and extract2d.frame_indices(small) == [0, 1, 2]
+    comb = extract2d._combine_2d_source("1", {"RA": 0.0, "DEC": 0.0, "flux_radius": 3.0}, frames, cfg)
+    assert comb[0].header["EXTENDED"] is True and extract2d.frame_header(comb, 2) is comb["SPEC2D-2"].header
     assert comb[0].header["N_ROLL"] == 2
     assert comb["SPEC2D-ROLL0"].header["FRAMES"] == "0,1" and comb["SPEC2D-ROLL1"].header["FRAMES"] == "2"
     w_all, w0, w1 = (np.median(comb[e].data[:, 10:-10]) for e in ("WHT2D", "WHT2D-ROLL0", "WHT2D-ROLL1"))

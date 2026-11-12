@@ -14,7 +14,8 @@ from astropy.table import Table
 def assign_groups(manifest: Table, radius_arcmin: float = 30.0, mode: str = "auto") -> Table:
     """Group exposures: by their ``field`` label, or by sky position (friends of friends within ``radius_arcmin``).
 
-    ``mode``: ``label`` (files without a label go by position), ``position`` (always by position), or ``auto``
+    ``mode``: ``single`` (every exposure in one combined group, ``group_001_all``: several visits, rolls and
+    bands reduced together), ``label`` (files without a label go by position), ``position`` (always by position), or ``auto``
     (the default): by label, unless that leaves a group with grism exposures but no direct image, or the reverse;
     real L2 labels include the observation and visit, so a direct image and its grism exposures taken in
     different visits would otherwise be separated.
@@ -23,6 +24,9 @@ def assign_groups(manifest: Table, radius_arcmin: float = 30.0, mode: str = "aut
     manifest = manifest.copy()
     if len(manifest) == 0:
         raise ValueError("No rate images found: check input_roots / file_patterns")
+    if mode == "single":
+        manifest["group_id"] = ["group_001_all"] * len(manifest)
+        return manifest
     by_position = mode == "position"
     if mode == "auto":
         kinds = {}

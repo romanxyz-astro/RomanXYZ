@@ -19,7 +19,8 @@ imaging:
   astrometry:
     reference_catalog: <gaia.ecsv>   # ra, dec of Gaia stars over the field; or set enabled: false
   source_detection:
-    zeropoint_ab: <ZP>            # e-/s: pixi run python scripts/zeropoint_from_l2.py <direct _cal.asdf files>
+    zeropoint_ab: auto            # e-/s; auto: each exposure's own, from its L2 photometry keywords (any band);
+                                  # or a number / {band: zp} (scripts/zeropoint_from_l2.py)
 grism:
   trace:
     self_calibrate: true

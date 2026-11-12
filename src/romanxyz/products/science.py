@@ -384,6 +384,27 @@ def _draw_direct(ax, st, half: int, disp_sign: float, scale_bar: bool = True):
     ax.tick_params(labelsize=7)
 
 
+def _direct_strip_frame(group, h, ra: float, dec: float, half: int, wave_um: float, mosaics=None):
+    """``(stamp, disp_sign, label)`` for :func:`_draw_direct`: from the band mosaic nearest ``wave_um`` resampled
+    on the first exposure's strip geometry (as the cut-outs in the 2-D products), returned in the detector-like
+    layout ``_draw_direct`` expects (sign +1); without mosaics, the exposure's own detector stamp."""
+
+    from ..imaging.cutouts import Mosaics, strip_orientation
+    from .vi import direct_stamp
+
+    mos = mosaics if mosaics is not None else Mosaics(group)
+    from ..grism.extract2d import frame_header
+
+    if mos and frame_header(h, 0) is not None:
+        o = strip_orientation(frame_header(h, 0), h["WAVE-0"].data)
+        band = mos.nearest_band(wave_um)
+        img = mos.aligned(band, ra, dec, o[0], o[1], n_rows=2 * half + 1, pixel_arcsec=o[2]) if o else None
+        if img is not None:
+            return img.T, 1.0, band
+    st, _, sca = direct_stamp(Path(group), ra, dec, half=half)
+    return st, _disp_sign(h), f"SCA{sca}"
+
+
 def _disp_sign(h) -> float:
     wt = h["WAVE-0"].data
     return float(np.sign(np.median(np.gradient(np.asarray(wt["wavelength"], float), np.asarray(wt["ys"], float)))))
@@ -417,6 +438,9 @@ def oiii_halpha_figure(group: Path, pairs: Table, catalog: Table, out: Path, n: 
     if not len(pairs):
         return None
     pick = pick_examples(pairs, n, min_extended, extended_pix)
+    from ..imaging.cutouts import Mosaics
+
+    mosaics = Mosaics(group)
     cat = {int(r["ID"]): r for r in catalog}
     fig = plt.figure(figsize=(17, 4.4 * len(pick)))
     outer = GridSpec(len(pick), 1, figure=fig, hspace=0.42)
@@ -428,12 +452,12 @@ def oiii_halpha_figure(group: Path, pairs: Table, catalog: Table, out: Path, n: 
         with fits.open(spec2d_of(group, r["file"]), memmap=False) as h:
             L = np.nan_to_num(np.asarray(h["LINE2D"].data, float))
             wl = h["LINE2D"].header["wave_1"] + np.arange(L.shape[1]) * h["LINE2D"].header["d_wave"]
-            sign = _disp_sign(h)
+            st, sign, sca = _direct_strip_frame(group, h, float(c["RA"]), float(c["DEC"]), stamp_half,
+                                                float(r["halpha_A"]) / 1e4, mosaics)
         # direct image, in the spectrum's frame
         ax = fig.add_subplot(g[:, 0])
-        st, _, sca = direct_stamp(Path(group), float(c["RA"]), float(c["DEC"]), half=stamp_half)
         _draw_direct(ax, st, stamp_half, sign)
-        ax.set_title(f"ID{int(r['ID'])} (SCA{sca})  z = {z:.4f}\nmag {c['mag_ab']:.2f}, r50 {c['flux_radius'] * 0.11:.2f}\"", fontsize=9)
+        ax.set_title(f"ID{int(r['ID'])} ({sca})  z = {z:.4f}\nmag {c['mag_ab']:.2f}, r50 {c['flux_radius'] * 0.11:.2f}\"", fontsize=9)
         # full 2-D + 1-D
         s = read_table(Path(group) / "grism/extract1d" / str(r["file"]))
         w1 = np.asarray(s["wavelength_um"], float)
@@ -527,6 +551,9 @@ def rotation_companion_figure(group: Path, pairs: Table, catalog: Table, out: Pa
     if not len(pairs):
         return None
     pick = pick_examples(pairs, n, min_extended, extended_pix)
+    from ..imaging.cutouts import Mosaics
+
+    mosaics = Mosaics(group)
     cat = {int(r["ID"]): r for r in catalog}
     fig = plt.figure(figsize=(16, 3.9 * len(pick)))
     outer = GridSpec(len(pick), 1, figure=fig, hspace=0.45)
@@ -540,14 +567,16 @@ def rotation_companion_figure(group: Path, pairs: Table, catalog: Table, out: Pa
             wl = (h["LINE2D"].header["wave_1"] + np.arange(L.shape[1]) * h["LINE2D"].header["d_wave"]) * 1e4
             wt = h["WAVE-0"].data
             disp = float(np.median(np.gradient(np.asarray(wt["wavelength"], float) * 1e4, np.asarray(wt["ys"], float))))
+            st, sign, sca = _direct_strip_frame(group, h, float(c["RA"]), float(c["DEC"]), stamp_half,
+                                                float(r["halpha_A"]) / 1e4, mosaics)
+        disp = abs(disp) * sign
         mid = L.shape[0] // 2
         # direct image, in the spectrum's frame
         ax = fig.add_subplot(g[0])
-        st, _, sca = direct_stamp(Path(group), float(c["RA"]), float(c["DEC"]), half=stamp_half)
         if st is not None:
             st = np.where(np.isfinite(st), st, np.nanmedian(st))
         _draw_direct(ax, st, stamp_half, np.sign(disp))
-        ax.set_title(f"ID{int(r['ID'])} (SCA{sca})  z = {z:.4f}\nr50 {c['flux_radius'] * 0.11:.2f}\", a/b {c['a'] / c['b']:.1f}", fontsize=9)
+        ax.set_title(f"ID{int(r['ID'])} ({sca})  z = {z:.4f}\nr50 {c['flux_radius'] * 0.11:.2f}\", a/b {c['a'] / c['b']:.1f}", fontsize=9)
         # the two lines in 2-D with row centres
         curves = {}
         for col, (key, lam_obs, name, colour) in enumerate((("Ha", float(r["halpha_A"]), r"H$\alpha$", "C3"),

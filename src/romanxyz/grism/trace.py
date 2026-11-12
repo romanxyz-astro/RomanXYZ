@@ -32,7 +32,8 @@ Either backend can carry a per-SCA :class:`TraceOffsets` correction measured by
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
+import copy
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 import numpy as np
@@ -67,19 +68,28 @@ class TraceOffsets:
     """Per-SCA trace correction from self-calibration (pixels).
 
     Each SCA carries a field model (:func:`field_value`: constant, linear or quadratic in position)
-    for the cross-dispersion (``dx``) and along-dispersion (``dy``) offsets.
+    for the cross-dispersion (``dx``) and along-dispersion (``dy``) offsets.  ``frame`` adds one constant
+    per grism exposure (its pointing offset relative to the direct-image catalog, ``trace_offsets_frames.ecsv``);
+    :meth:`for_frame` binds one exposure's constant, which :meth:`get` then adds.
     """
 
     dx: dict = field(default_factory=dict)  # sca -> (c0, cx, cy)
     dy: dict = field(default_factory=dict)
     dy_sigma: dict = field(default_factory=dict)  # sca -> 1-sigma along-dispersion error of a source (pix)
     default_sigma: float | None = None  # for SCAs without calibrators, when a calibration ran
+    frame: dict = field(default_factory=dict)  # frame key -> (dx, dy) constant of that exposure
+    bound: tuple = (0.0, 0.0)                  # the constant of the exposure bound by for_frame
 
     def get(self, sca: int, x: float = 2044.0, y: float = 2044.0) -> tuple[float, float]:
         out = []
-        for coeffs in (self.dx.get(int(sca)), self.dy.get(int(sca))):
-            out.append(0.0 if coeffs is None else float(field_value(coeffs, x, y)))
+        for coeffs, const in zip((self.dx.get(int(sca)), self.dy.get(int(sca))), self.bound):
+            out.append((0.0 if coeffs is None else float(field_value(coeffs, x, y))) + const)
         return out[0], out[1]
+
+    def for_frame(self, path) -> "TraceOffsets":
+        """These offsets with the constant of the grism exposure ``path`` (any of its file names) bound."""
+
+        return replace(self, bound=self.frame.get(frame_key(path), (0.0, 0.0)))
 
     @classmethod
     def read(cls, path: str | Path | None, apply: bool = True) -> "TraceOffsets":
@@ -96,9 +106,11 @@ class TraceOffsets:
 
         table = Table.read(path, format="ascii.ecsv")
         new_format = "status" in table.colnames
-        dx, dy, dys = {}, {}, {}
+        dx, dy, dys, with_frames = {}, {}, {}, set()
         for row in table:
             sca = int(row["sca"])
+            if apply and new_format and str(row["status"]) in APPLIED_STATUSES + ("small",):
+                with_frames.add(sca)          # per-exposure constants apply on a small field too (good base model)
             if new_format:
                 use = apply and str(row["status"]) in APPLIED_STATUSES
                 sig = float(row["dy_sigma"] if use else row["dy_sigma_raw"])
@@ -115,7 +127,20 @@ class TraceOffsets:
                 dys[sca] = float(row["dy_rms"]) / np.sqrt(n)
         finite = [v for v in dys.values() if np.isfinite(v)]
         default = float(np.median(finite)) if new_format and finite else None
-        return cls(dx=dx, dy=dy, dy_sigma=dys, default_sigma=default)
+        frames = {}
+        fpath = Path(path).with_name("trace_offsets_frames.ecsv")
+        if fpath.exists():
+            for row in Table.read(fpath, format="ascii.ecsv"):
+                if int(row["sca"]) in with_frames:
+                    frames[str(row["frame"])] = (float(row["dx"]), float(row["dy"]))
+        return cls(dx=dx, dy=dy, dy_sigma=dys, default_sigma=default, frame=frames)
+
+
+def frame_key(path) -> str:
+    """The grism exposure a file belongs to: its stem without the pipeline's suffixes (``_prep``, ``_contam``, ...)."""
+
+    stem = Path(str(path)).name.split(".")[0]
+    return re.sub(r"_(prep|bkgsub|contam|contam_spectra|sources)$", "", stem)
 
 
 def _interp_linear_ends(x, xp, fp, n_end: int = 5):
@@ -152,6 +177,15 @@ class TraceModel:
 
         fallback = self.offsets.default_sigma if self.offsets.default_sigma is not None else self.sigma_dy_pix
         return float(self.offsets.dy_sigma.get(int(sca), fallback))
+
+    def for_frame(self, path) -> "TraceModel":
+        """This model with the per-exposure constant of grism exposure ``path`` (shares the curve caches)."""
+
+        if not self.offsets.frame:
+            return self
+        out = copy.copy(self)
+        out.offsets = self.offsets.for_frame(path)
+        return out
 
     def curve(self, sca: int, x0: float, y0: float) -> TraceCurve:  # pragma: no cover - abstract
         raise NotImplementedError

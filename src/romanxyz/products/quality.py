@@ -29,8 +29,9 @@ def _profile_offset(path):
     with fits.open(path, memmap=False) as h:
         s, w = np.nan_to_num(h["SPEC2D"].data.astype(float)), np.nan_to_num(h["WHT2D"].data.astype(float))
         c = np.nan_to_num(h["CONTAM2D"].data.astype(float)) if "CONTAM2D" in h else 0.0
-        scas = [int(h[e].header["SCA"]) for e in range(len(h)) if h[e].name.startswith("SPEC2D-") and h[e].name[7:].isdigit()
-                and "SCA" in h[e].header]
+        from ..grism.extract2d import frame_header, frame_indices
+
+        scas = [int(fh["SCA"]) for fh in (frame_header(h, k) for k in frame_indices(h)) if fh is not None and "SCA" in fh]
     with np.errstate(invalid="ignore", divide="ignore"):
         prof = np.nansum((s - c) * w, axis=1) / np.nansum(w, axis=1)
     rows = np.arange(prof.size)

@@ -192,7 +192,7 @@ def scattered_light_at(spec2d_path, center_A: float, half_rows: int = 3, half_pi
     from .background import SCATTERED_LIGHT
 
     flag = False
-    with fits.open(spec2d_path, memmap=False) as h:
+    with fits.open(spec2d_path, memmap=True, lazy_load_hdus=True) as h:   # only the small DQ2D-k, WAVE-k planes and headers are read
         frac = float(h[0].header.get("SCATFRAC", 0.0))
         for k in range(len(h)):
             name = h[k].name
@@ -220,7 +220,7 @@ def order0_index(source_list_path, trace_cfg: dict, mags: dict, mag_limit: float
 
     sl = Table.read(source_list_path, format="ascii.ecsv")
     sca = int(sl.meta["sca"])
-    tm0 = build_trace_model({**trace_cfg, "order": "0", "wave_range_um": (0.95, 1.95)})
+    tm0 = build_trace_model({**trace_cfg, "order": "0", "wave_range_um": (0.95, 1.95)}).for_frame(source_list_path)
     se0 = Sensitivity({"backend": "optical_model", "order": "0"})
     xy, ids = [], []
     for r in sl:
@@ -245,12 +245,14 @@ def order0_hit(spec2d_path, center_A: float, trees: dict, own_id: int, radius_pi
 
     from astropy.io import fits
 
-    with fits.open(spec2d_path, memmap=False) as h:
+    from .extract2d import frame_header
+
+    with fits.open(spec2d_path, memmap=True, lazy_load_hdus=True) as h:   # only the small DQ2D-k, WAVE-k planes and headers are read
         for i in range(len(h)):
             name = h[i].name
-            if not (name.startswith("WAVE-") and name[5:].isdigit()) or f"SPEC2D-{name[5:]}" not in h:
+            if not (name.startswith("WAVE-") and name[5:].isdigit()) or frame_header(h, name[5:]) is None:
                 continue
-            frame = h[f"SPEC2D-{name[5:]}"].header.get("DATAPATH")
+            frame = frame_header(h, name[5:]).get("DATAPATH")
             if frame not in trees:
                 continue
             w = np.asarray(h[i].data["wavelength"], float) * 1e4

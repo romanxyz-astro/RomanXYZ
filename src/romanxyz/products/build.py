@@ -3,7 +3,7 @@
 ::
 
     README.md            what is where, units, how the confident sample was chosen, provenance
-    imaging/             mosaic_direct.asdf / mosaic_grism.asdf (+ mosaic.png), direct_catalog.ecsv
+    imaging/             <band>_mosaic.asdf (north up, native scale) + previews, overview.png, direct_catalog.ecsv
     catalogs/            spec_catalog.ecsv (direct S/N >= min_snr sources: best line, z, flags, file names),
                          line_candidates.ecsv (every line-search candidate), confident_emitters.ecsv,
                          emission_lines.ecsv (all common lines measured at each confident emitter's z),
@@ -164,18 +164,14 @@ def make_products(group_dir, config: dict, manifest=None, n_workers: int = 1, lo
     spec["file_1d"] = [f"spectra/1d/{files2d[int(i)].name.replace('spec_2d_', 'spec_1d_').replace('.fits', '.dat')}" for i in spec["ID"]]
     spec.meta["description"] = (f"direct-image S/N >= {cfg['min_snr']:g} sources with combined spectra; z_line/anchor/... = "
                                 "best line-search candidate; scat_frac = share of the trace on bright-star halo/ghost pixels")
-    spec.write(d["catalogs"] / "spec_catalog.ecsv", format="ascii.ecsv", overwrite=True)
-    for i in spec["ID"]:
-        p2 = files2d[int(i)]
-        _link(p2, d["spectra/2d"] / p2.name)
-        p1 = group / "grism/extract1d" / p2.name.replace("spec_2d_", "spec_1d_").replace(".fits", ".dat")
-        if p1.exists():
-            _link(p1, d["spectra/1d"] / p1.name)
-    log(f"[products] spec catalog {len(spec)} sources, spectra linked ({time.time() - t0:.0f}s)")
-
-    # -- stamps / line maps for the line-emitter sample ------------------------------
+    # -- stamps / line maps for the line-emitter sample (before the spectra are linked: they go into the 2-D files)
     if cfg["stamps"] and len(targets) and manifest is not None:
         from ..grism.workflow import run_grism_group
+
+        # only the exposures this group was reduced with (a run restricted to some SCAs has no lists for the rest)
+        lists_dir = group / "grism/source_lists"
+        manifest = manifest[[str(k) != "grism" or (lists_dir / (Path(str(f)).stem + "_sources.ecsv")).exists()
+                             for k, f in zip(manifest["kind"], manifest["filepath"])]]
 
         scfg = json.loads(json.dumps(config, default=str))
         scfg.setdefault("grism", {}).setdefault("stamps", {})["targets"] = str(d["catalogs"] / "line_emitter_sample.ecsv")
@@ -193,6 +189,15 @@ def make_products(group_dir, config: dict, manifest=None, n_workers: int = 1, lo
             notes["stamps"] = f"stamps/linemaps failed: {exc}"
             log(f"[products] {notes['stamps']}")
 
+    spec.write(d["catalogs"] / "spec_catalog.ecsv", format="ascii.ecsv", overwrite=True)
+    for i in spec["ID"]:
+        p2 = files2d[int(i)]
+        _link(p2, d["spectra/2d"] / p2.name)
+        p1 = group / "grism/extract1d" / p2.name.replace("spec_2d_", "spec_1d_").replace(".fits", ".dat")
+        if p1.exists():
+            _link(p1, d["spectra/1d"] / p1.name)
+    log(f"[products] spec catalog {len(spec)} sources, spectra linked ({time.time() - t0:.0f}s)")
+
     # -- imaging mosaics (confident emitters marked) ---------------------------------
     marks = None
     if len(conf):
@@ -200,8 +205,12 @@ def make_products(group_dir, config: dict, manifest=None, n_workers: int = 1, lo
         cid = {int(r["ID"]): r for r in cat}
         marks = Table({"RA": [cid[int(i)]["RA"] for i in top["ID"]], "DEC": [cid[int(i)]["DEC"] for i in top["ID"]],
                        "label": [f"{int(i)}" for i in top["ID"]]})
-    write_mosaic(group, d["imaging"] / "mosaic", ("direct", "grism"), int(cfg["mosaic_bin"]), marks, int(cfg["dpi"]),
-                 formats=("asdf",), meta={"pipeline": "RomanXYZ", "version": __version__})
+    native = sorted((group / "imaging/mosaics").glob("*_mosaic.*")) if (group / "imaging/mosaics").exists() else []
+    for f in native:                                  # north-up, native pixel scale, one per band (imaging step mosaic)
+        _link(f, d["imaging"] / f.name)
+    # binned overview of the direct and grism frames, emitters marked (and an ASDF of it only without native mosaics)
+    write_mosaic(group, d["imaging"] / "overview", ("direct", "grism"), int(cfg["mosaic_bin"]), marks, int(cfg["dpi"]),
+                 formats=() if native else ("asdf",), meta={"pipeline": "RomanXYZ", "version": __version__})
     log(f"[products] mosaics ({time.time() - t0:.0f}s)")
 
     # -- VI pages ----------------------------------------------------------------
@@ -275,7 +284,7 @@ The configuration used is in `config_used.yaml`.
 
 | folder | what |
 |---|---|
-| `imaging/` | `mosaic_direct.asdf`, `mosaic_grism.asdf`: whole-field mosaics (array `data`, FITS-WCS keywords `wcs_fits`, `meta`), bin {cfg['mosaic_bin']} ({0.11 * cfg['mosaic_bin']:.2f}"/px), north up; `mosaic.png` (confident emitters circled); `direct_catalog.ecsv` |
+| `imaging/` | `<band>_mosaic.asdf`: north-up mosaic per band at the native pixel scale, every exposure of the group (arrays `data` e-/s, `weight` inverse variance, `nexp`; `wcs` FITS keywords; `meta`), with `<band>_mosaic.png` and `rgb_mosaic.png` previews; `overview.png`: binned direct + grism frames, confident emitters circled; `direct_catalog.ecsv` (several bands: detected in one, `mag_<band>` of all) |
 | `catalogs/` | `spec_catalog.ecsv`: the {n_spec} direct-image sources with S/N >= {cfg['min_snr']:g} and a spectrum (best line, z, flags, file names); `line_candidates.ecsv`: every line-search candidate; `confident_emitters.ecsv` ({n_conf}); `emission_lines.ecsv`: all common lines measured at each confident emitter's z; `broad_line_candidates.ecsv` |
 | `spectra/2d/` | combined 2-D products (one FITS per source; see below) |
 | `spectra/1d/` | 1-D spectra (`wavelength_um`, boxcar `flux`/`fluxerr`/`line_flux`/`contam`/`flux_cov`, the same with `_opt` for the optimal extraction, `contam_err`) |
@@ -293,6 +302,13 @@ contamination model and its error, `DECONTAM2D` = SPEC2D - CONTAM2D, `WHT2D` inv
 (Roman DQ bits; bit 14 = 16384 = RomanXYZ SCATTERED_LIGHT: a bright star's halo or ghost) and `WAVE-i`
 (wavelength, detector x/y, offsets, dlam, wavelength errors, trace Jacobian t_xx..t_yy). `STATS`: per exposure
 SCA, position, wavelength range, errors, roll, line check, `scat_frac`. Header: `SCATFRAC`, `ROLLCHK`, `N_coadd`.
+Direct image (from the band mosaics): `DIRECT_<band>` north-up cut-out with WCS; `ALIGN_<band>` (per exposure) and
+`ALIGNROLL_<band>` (per roll coadd) cubes resampled on the strip geometry -- rows = the 2-D rows (cross-dispersion),
+columns along increasing wavelength (`ROWPA<i>`, `COLPA<i>`). Line stamps (line emitters): `STAMP_*` (layout as
+`stamps/`: `STAMP_SCI`, `STAMP_VAR`, ..., `STAMP_PSF`, `STAMP_INDEX` with Z and LINES, `STAMP_TRACE`, `STAMP_QL_*`).
+Extended sources (header `EXTENDED = T`: direct-image half-light radius >= `EXTMINR` px) carry all of the above;
+compact sources keep the coadd and, per exposure, only `LINE2D-i`, `WHT2D-i`, `DQ2D-i`, `WAVE-i` (the exposure's
+SCA / position / roll / Jacobian on the `LINE2D-i` header), no per-roll coadds, no `ALIGNROLL_*`, no line stamps.
 Fluxes: f_lambda in {config.get('grism', {}).get('extraction', {}).get('flux_scale', '1e-17')} erg/s/cm^2/A; line
 fluxes in `emission_lines.ecsv` in 1e-17 erg/s/cm^2.
 

@@ -1,13 +1,14 @@
 """Reduce one visit of real L2 data in one command (COMMISSIONING.md steps 2-3).
 
-    pixi run python scripts/run_visit.py <visit> [--root DIR] [--gaia gaia.ecsv] [--pattern "*_cal.asdf"]
-                                         [--n-workers 24] [--zeropoint ZP] [--overlay extra.yaml ...]
+    pixi run python scripts/run_visit.py <visit> [--root DIR] [--data DIR] [--combined] [--gaia gaia.ecsv]
+                                         [--pattern "*_cal.asdf"] [--n-workers 24] [--zeropoint ZP] [--overlay extra.yaml ...]
 
 With ``--root`` (default ``$ROMANXYZ_RESTRICTED_ROOT/commissioning``):
 
-1. data in ``<root>/data/<visit>/``; missing CRDS gain references the files name are downloaded
-   (public, from roman-crds.stsci.edu) into ``$CRDS_PATH`` (``--no-fetch`` to skip);
-2. zero point from the direct images' L2 photometry keywords (``zeropoint_from_l2.py``), unless ``--zeropoint``;
+1. data in ``<root>/data/<visit>/`` (or ``--data``, searched recursively); missing CRDS gain references the files
+   name are downloaded (public, from roman-crds.stsci.edu) into ``$CRDS_PATH`` (``--no-fetch`` to skip);
+2. zero point from the direct images' L2 photometry keywords, unless ``--zeropoint``: one band -> its value; several
+   bands -> ``auto`` (each exposure its own); ``--combined``: all exposures one group (``grouping.mode: single``);
 3. config ``<root>/configs/<visit>.yaml`` written from ``configs/flight.yaml`` (kept if it already exists, so
    hand edits survive; ``--rewrite-config`` replaces it);
 4. ``romanxyz reduce`` into ``<root>/work/<visit>/``, log in ``<root>/work/<visit>/reduce.log``;
@@ -30,20 +31,23 @@ import yaml
 HERE = Path(__file__).resolve().parents[1]
 
 
-def zeropoint(files) -> float | None:
+def zeropoint(files) -> dict:
+    """{band: median AB zero point (e-/s)} of the direct images, from their L2 photometry keywords."""
+
     import roman_datamodels as rdm
 
     from romanxyz.io import asdf_gain
 
-    zps = []
+    zps = {}
     for path in files:
         with rdm.open(path) as m:
-            if str(m.meta.instrument.optical_element).upper() in ("GRISM", "PRISM"):
+            band = str(m.meta.instrument.optical_element).upper()
+            if band in ("GRISM", "PRISM"):
                 continue
             ph = m.meta.photometry
             gain = float(np.median(asdf_gain(m, None, None)))
-            zps.append(-2.5 * np.log10(float(ph.conversion_megajanskys) * 1e6 * float(ph.pixel_area) / 3631.0 / gain))
-    return float(np.median(zps)) if zps else None
+            zps.setdefault(band, []).append(-2.5 * np.log10(float(ph.conversion_megajanskys) * 1e6 * float(ph.pixel_area) / 3631.0 / gain))
+    return {b: float(np.median(v)) for b, v in zps.items()}
 
 
 CRDS_URL = "https://roman-crds.stsci.edu/unchecked_get/references/roman/"
@@ -99,10 +103,14 @@ def main():
     ap.add_argument("--zeropoint", type=float, default=None)
     ap.add_argument("--overlay", action="append", default=[], help="extra config overlay(s), applied last")
     ap.add_argument("--rewrite-config", action="store_true")
+    ap.add_argument("--data", type=Path, default=None, help="input directory (default <root>/data/<visit>), searched recursively")
+    ap.add_argument("--combined", action="store_true", help="reduce every exposure as one group (grouping.mode single)")
     ap.add_argument("--no-fetch", action="store_true", help="do not download missing CRDS gain references")
+    ap.add_argument("--resume", action="store_true",
+                    help="with --steps: keep existing outputs (no --overwrite), e.g. to continue a stopped extraction")
     ap.add_argument("--steps", nargs="+", default=None,
                     help="instead of a full reduce, re-run these grism steps (with --overwrite) for every group, e.g. "
-                         "--steps tracecal contamination extract2d extract1d line-search products")
+                         "--steps tracecal contamination extract2d extract1d line-search plots post products")
     a = ap.parse_args()
 
     rroot = os.environ.get("ROMANXYZ_RESTRICTED_ROOT")
@@ -111,7 +119,7 @@ def main():
     if not os.environ.get("CRDS_PATH"):
         sys.exit("export CRDS_PATH first (gain references)")
     root = (a.root or Path(rroot) / "commissioning").expanduser().resolve()
-    data = root / "data" / a.visit
+    data = a.data.expanduser().resolve() if a.data else root / "data" / a.visit
     files = sorted(data.rglob(a.pattern))
     if not files:
         sys.exit(f"no {a.pattern} files under {data}")
@@ -133,22 +141,27 @@ def main():
             sys.exit(f"[run_visit] that config finds no input files: input_roots {old.get('input_roots')}, file_patterns "
                      f"{old.get('file_patterns')}.\n  Fix them, or re-run with --rewrite-config to write a config for {data}.")
     else:
-        zp = a.zeropoint if a.zeropoint is not None else zeropoint(files)
-        if zp is None:
+        zps = {"any": a.zeropoint} if a.zeropoint is not None else zeropoint(files)
+        if not zps:
             sys.exit("no direct images found to compute the zero point; pass --zeropoint")
+        # one band: its zero point; several: each exposure uses its own (from its L2 keywords)
+        zp = round(next(iter(zps.values())), 4) if len(zps) == 1 else "auto"
         cfg = yaml.safe_load((HERE / "configs" / "flight.yaml").read_text())
         cfg["restricted_root"] = str(Path(rroot).expanduser().resolve())
         cfg["input_roots"] = [str(data)]
         cfg["output_root"] = str(work)
         cfg["file_patterns"] = [a.pattern]
-        cfg["imaging"]["source_detection"]["zeropoint_ab"] = round(zp, 4)
+        cfg["imaging"]["source_detection"]["zeropoint_ab"] = zp
+        if a.combined:
+            cfg.setdefault("grouping", {})["mode"] = "single"
         if a.gaia:
             cfg["imaging"]["astrometry"] = {"reference_catalog": str(a.gaia.expanduser().resolve())}
         else:
             cfg["imaging"]["astrometry"] = {"enabled": False}
         cfg_path.write_text(f"# written by scripts/run_visit.py for {a.visit}; edit freely, it is kept on re-runs\n"
                             + yaml.safe_dump(cfg, sort_keys=False))
-        print(f"[run_visit] wrote {cfg_path} (zeropoint_ab {zp:.3f})")
+        print(f"[run_visit] wrote {cfg_path} (zeropoint_ab {zp}; per band: "
+              + ", ".join(f"{b} {v:.3f}" for b, v in sorted(zps.items())) + ")")
 
     configs = ["--config", str(cfg_path)]
     for o in a.overlay:
@@ -170,8 +183,12 @@ def main():
                 if step == "products":          # the product folder (built at the end of a full reduce anyway)
                     call(["make-products", *configs, "--groups", m.stem, "--n-workers", str(a.n_workers)], f"{m.stem}: products")
                     continue
-                call(["run-grism-group", *configs, "--manifest", str(m), "--step", step, "--overwrite", "--n-workers",
-                      str(a.n_workers)], f"{m.stem}: step {step}")
+                if step == "post":              # line-template redshifts etc. (as at the end of a full reduce)
+                    call(["run-post-group", *configs, "--manifest", str(m), *([] if a.resume else ["--overwrite"]),
+                          "--n-workers", str(a.n_workers)], f"{m.stem}: post")
+                    continue
+                call(["run-grism-group", *configs, "--manifest", str(m), "--step", step, *([] if a.resume else ["--overwrite"]),
+                      "--n-workers", str(a.n_workers)], f"{m.stem}: step {step}")
     else:
         call(["reduce", *configs, "--n-workers", str(a.n_workers)], "reducing")
     groups_report(work)

@@ -22,6 +22,11 @@ class GrismConfig:
     min_frames: int = 1
     # Keep each exposure's 2-D cutout next to the coadd (needed for kinematic fits).
     save_frames: bool = True
+    # Extended sources (direct-image half-light radius >= this, px; 0 = every source) keep everything: per-roll
+    # coadds, all per-exposure planes, line stamps / maps (kinematics).  Compact sources keep the coadd and, per
+    # exposure, only ``compact_frame_planes`` (+ WAVE-i) for the per-exposure line checks.
+    extended_min_flux_radius: float = 1.8
+    compact_frame_planes: tuple = ("LINE2D", "WHT2D", "DQ2D")
     # Direct-to-grism astrometric uncertainty added to each source's centroid error (pixels).
     astrometry_sigma_pix: float = 0.0
     # 1-D extraction: boxcar is always written; optimal (Horne 1986) alongside it.
@@ -30,6 +35,11 @@ class GrismConfig:
     source_min_snr: float = 10.0
     source_max_count: int = 0
     source_min_flux_radius: float = 0.0
+    # Only sources the other detection-band exposures confirm (imaging/confirm.py: column repeat_confirmed).
+    source_require_repeat: bool = True
+    # A file of source IDs (one per line, or an ECSV with an ID column): extract exactly these, no other cut
+    # (e.g. forced extraction of known external redshifts).
+    source_ids_file: str = ""
     source_min_coverage: float = 0.3
     detector_npix: int = 4088
     edge_pix: int = 4
@@ -57,7 +67,8 @@ def build_grism_config(user: dict[str, Any] | None = None) -> GrismConfig:
     aliases = {"aperture_pix": "extract1d_aperture_pix", "recenter": "extract1d_recenter",
                "recenter_max_pix": "extract1d_recenter_max_pix", "min_valid_pixels": "extract1d_min_valid_pixels",
                "min_snr": "source_min_snr", "max_count": "source_max_count", "min_coverage": "source_min_coverage",
-               "min_flux_radius": "source_min_flux_radius"}
+               "min_flux_radius": "source_min_flux_radius", "require_repeat": "source_require_repeat",
+               "ids_file": "source_ids_file"}
     valid = set(GrismConfig.__dataclass_fields__)
     clean = {}
     for key, value in flat.items():

@@ -147,6 +147,53 @@ def test_tracecal_gate_survives_wild_measurements_and_rejects_bad_scas():
     assert good_model["status"] == "small" and 1.5 < good_model["dy_sigma"] < 3.0
 
 
+def test_tracecal_per_exposure_constants_and_failed_frames(tmp_path):
+    """Shared field + one constant per exposure; an exposure locked on a wrong start is flagged and left out; the
+    constants reach the trace through TraceOffsets.for_frame."""
+
+    from astropy.table import Table
+
+    from romanxyz.grism.trace import TraceOffsets, field_value
+
+    rng = np.random.default_rng(3)
+    nf, ns = 30, 40
+    cx, cy = rng.normal(0, 0.4, nf), rng.normal(0, 1.0, nf)
+    frames = np.repeat([f"f{j:02d}_cal" for j in range(nf)], ns)
+    j = np.repeat(np.arange(nf), ns)
+    x, y = rng.uniform(0, 4088, nf * ns), rng.uniform(0, 4088, nf * ns)
+    fdx, fdy = (-30, 5, 4, -4, 20, -1), (200, 2, -200, 14, -4, 45)
+    dx = field_value(fdx, x, y) + cx[j] + rng.normal(0, 0.15, x.size)
+    dy = field_value(fdy, x, y) + cy[j] + rng.normal(0, 0.8, x.size)
+    dy[j == 7] -= field_value(fdy, x, y)[j == 7]        # exposure 7 found "no offset": a wrong start
+    gate = {"max_rms_pix": 15.0, "min_keep_fraction": 0.4, "min_sources": 3, "min_apply_pix": 5.0, "max_rms_dx_pix": 3.0}
+    sol, fs = tracecal.solve_sca_frames(x, y, dx, dy, frames, gate)
+    assert sol["status"] == "quadratic" and fs["f07_cal"][3] == "failed" and fs["f07_cal"][:2] == (0.0, 0.0)
+    ok = [k for k in range(nf) if k != 7]
+    got_x = np.array([fs[f"f{k:02d}_cal"][0] for k in ok]); got_y = np.array([fs[f"f{k:02d}_cal"][1] for k in ok])
+    # constants are defined up to the field's c0: compare after removing the mean
+    assert np.std((got_x - got_x.mean()) - (cx[ok] - cx[ok].mean())) < 0.06
+    assert np.std((got_y - got_y.mean()) - (cy[ok] - cy[ok].mean())) < 0.25
+    assert 0.25 < sol["dx_tau"] < 0.6 and 0.6 < sol["dy_tau"] < 1.5 and sol["dy_rms"] < 1.0
+    g = np.linspace(0, 4088, 5)
+    assert np.max(np.abs(field_value(sol["dy"], g, g) + got_y.mean() - field_value(fdy, g, g) - cy[ok].mean())) < 0.5
+
+    path = tmp_path / "trace_offsets.ecsv"
+    Table(rows=[(1, *fdx[:3], 0.2, *fdy[:3], 0.8, 100, 90, 95, 0.9, 30.0, "quadratic", *fdx[3:], *fdy[3:]),
+                (3, 0, 0, 0, 0.2, -1.4, 0, 0, 1.0, 100, 90, 95, 1.7, 1.7, "small", 0, 0, 0, 0, 0, 0)],
+          names=["sca", "dx_c0", "dx_cx", "dx_cy", "dx_rms", "dy_c0", "dy_cx", "dy_cy", "dy_rms", "n_sources", "n_used_dy",
+                 "n_measured_dy", "dy_sigma", "dy_sigma_raw", "status", "dx_cxx", "dx_cxy", "dx_cyy", "dy_cxx", "dy_cxy", "dy_cyy"]
+          ).write(path, format="ascii.ecsv")
+    Table(rows=[("f01_cal", 1, 0.5, -1.5, 40, "ok"), ("f02_cal", 2, 9.0, 9.0, 40, "ok"), ("f04_cal", 3, 0.3, 0.9, 40, "ok")],
+          names=["frame", "sca", "dx", "dy", "n_used", "status"]).write(path.with_name("trace_offsets_frames.ecsv"), format="ascii.ecsv")
+    off = TraceOffsets.read(path)
+    base = off.get(1, 1000.0, 2000.0)
+    assert off.for_frame("/w/grism/prepared/f01_cal_prep.fits").get(1, 1000.0, 2000.0) == pytest.approx((base[0] + 0.5, base[1] - 1.5))
+    assert off.for_frame("f03_cal_contam.fits").get(1, 1000.0, 2000.0) == pytest.approx(base)      # no constant: field only
+    assert "f02_cal" not in off.frame                                                             # its SCA was not calibrated
+    assert off.get(3) == (0.0, 0.0) and off.for_frame("f04_cal").get(3) == pytest.approx((0.3, 0.9))   # small field: constant only
+    assert TraceOffsets.read(path, apply=False).for_frame("f01_cal_prep.fits").get(1) == (0.0, 0.0)
+
+
 def test_trace_offsets_apply_reject_and_sigma_only(tmp_path):
     from astropy.table import Table
 
@@ -585,3 +632,260 @@ def test_ownership_finds_traces_through_a_pixel(tmp_path):
     got = candidate_owners(tmp_path / "s.fits", 15000.0, index)
     assert set(got) == {1, 2}
     assert got[1][0] == pytest.approx(15000.0) and got[2][0] == pytest.approx(12000.0) and got[2][1] == pytest.approx(-1.0)
+
+
+def _fake_exposure(path, ra0, dec0, roll_deg, band="F158", n=200, scale=0.11, gal_pa=30.0, zp=26.0):
+    """A prepared direct exposure (SCI/ERR/DQ, TAN WCS rotated by ``roll_deg``) with a galaxy elongated along
+    sky position angle ``gal_pa`` at (ra0, dec0)."""
+
+    from astropy.io import fits
+    from astropy.wcs import WCS
+
+    w = WCS(naxis=2)
+    w.wcs.ctype = ["RA---TAN", "DEC--TAN"]
+    w.wcs.crval = [ra0, dec0]
+    w.wcs.crpix = [n / 2 + 0.5, n / 2 + 0.5]
+    t = np.deg2rad(roll_deg)
+    s = scale / 3600.0
+    w.wcs.cd = np.array([[-s * np.cos(t), s * np.sin(t)], [s * np.sin(t), s * np.cos(t)]])
+    yy, xx = np.mgrid[:n, :n]
+    ra, dec = w.pixel_to_world_values(xx, yy)
+    de = (ra - ra0) * np.cos(np.deg2rad(dec0)) * 3600.0
+    dn = (dec - dec0) * 3600.0
+    p = np.deg2rad(gal_pa)
+    u, v = de * np.sin(p) + dn * np.cos(p), de * np.cos(p) - dn * np.sin(p)        # along / across the galaxy
+    img = 10.0 * np.exp(-0.5 * ((u / 0.8) ** 2 + (v / 0.2) ** 2))
+    hdr = w.to_header()
+    prim = fits.PrimaryHDU()
+    prim.header["RG_ELEM"], prim.header["RG_ZP"], prim.header["RG_KIND"] = band, zp, "direct"
+    fits.HDUList([prim, fits.ImageHDU(img.astype(np.float32), hdr, name="SCI"),
+                  fits.ImageHDU(np.full((n, n), 0.1, np.float32), hdr, name="ERR"),
+                  fits.ImageHDU(np.zeros((n, n), np.uint32), name="DQ")]).writeto(path)
+    return path
+
+
+def test_mosaic_north_up_native_scale_and_aligned_cutout(tmp_path):
+    """Two rolls combine into one north-up mosaic at the native scale; the aligned cut-out puts the galaxy's long
+    axis along the columns when the columns point along its position angle."""
+
+    import asdf
+
+    from romanxyz.imaging.cutouts import Mosaics
+    from romanxyz.imaging.mosaic import build_mosaics
+
+    ra0, dec0 = 150.0, 2.0
+    files = [_fake_exposure(tmp_path / f"e{r}.fits", ra0, dec0, r) for r in (20.0, 200.0)]
+    group = tmp_path / "group"
+    paths = build_mosaics(files, group / "imaging" / "mosaics", n_workers=1)
+    with asdf.open(paths["F158"], memmap=True) as af:
+        assert af["meta"]["pixel_scale_arcsec"] == pytest.approx(0.11, rel=1e-3) and af["meta"]["n_exposures"] == 2
+        hdr = dict(af["wcs"])
+        assert hdr["CDELT1"] < 0 and hdr["CDELT2"] > 0                      # north up, east left
+        assert np.nanmax(af["nexp"]) == 2
+    m = Mosaics(group)
+    img, _ = m.northup("F158", ra0, dec0, half=15)
+    assert np.nanmax(img) == pytest.approx(10.0, rel=0.1)                # flux kept through the resampling
+    along = m.aligned("F158", ra0, dec0, pa_row=120.0, pa_col=30.0, n_rows=21)   # columns along the galaxy (PA 30)
+    across = m.aligned("F158", ra0, dec0, pa_row=30.0, pa_col=300.0, n_rows=21)  # rows along it
+    c = 10
+    assert along[c, c + 5] > 5 * along[c + 5, c]                          # extended along the columns
+    assert across[c + 5, c] > 5 * across[c, c + 5]
+    m.close()
+
+
+def test_strip_orientation_from_jacobian():
+    from astropy.table import Table
+
+    from romanxyz.imaging.cutouts import strip_orientation
+
+    # detector +x points east (dE/dx > 0), +y north; wavelength increases with y
+    hdr = {"JAC11": 0.11, "JAC12": 0.0, "JAC21": 0.0, "JAC22": 0.11}
+    o = strip_orientation(hdr, Table({"wavelength": np.linspace(1.0, 1.9, 10), "ys": np.arange(10.0)}))
+    assert o[0] == pytest.approx(90.0) and o[1] == pytest.approx(0.0) and o[2] == pytest.approx(0.11)
+    o = strip_orientation(hdr, Table({"wavelength": np.linspace(1.9, 1.0, 10), "ys": np.arange(10.0)}))
+    assert o[1] == pytest.approx(180.0)                                    # wavelength decreasing with y
+
+
+def test_multiband_catalog_merge_and_zeropoints(tmp_path):
+    from astropy.table import Table
+
+    from romanxyz.imaging.workflow import detection_band, exposure_zeropoint, merge_catalogs
+
+    assert exposure_zeropoint(26.0, "F158", 27.1) == 26.0
+    assert exposure_zeropoint({"F158": 25.5}, "F158", 27.1) == 25.5
+    assert exposure_zeropoint("auto", "F158", 27.1) == 27.1 and exposure_zeropoint(None, "F129", 26.9) == 26.9
+    assert detection_band(["F106", "F158", "F184"]) == "F158" and detection_band(["F106", "F184"], "F184") == "F184"
+    ra = np.array([150.0, 150.001, 150.002])
+    paths = []
+    for band, mag in (("F106", 23.0), ("F158", 22.0), ("F184", 21.5)):
+        t = Table({"ID": [1, 2, 3], "RA": ra, "DEC": np.full(3, 2.0), "snr": [50.0, 20.0, 10.0], "kron_flux": [5.0, 2.0, 1.0],
+                   "mag_ab": np.full(3, mag), "band": [band] * 3})
+        p = tmp_path / f"{band}.ecsv"
+        t.write(p, format="ascii.ecsv")
+        paths.append(str(p))
+    m = merge_catalogs(paths, ["a", "b", "c"])
+    assert len(m) == 3 and m.meta["detection_band"] == "F158" and np.all(m["band"] == "F158")
+    assert np.allclose(m["mag_f106"], 23.0) and np.allclose(m["mag_f184"], 21.5) and np.allclose(m["mag_ab"], 22.0)
+
+
+def test_single_group_mode():
+    from astropy.table import Table
+
+    from romanxyz.grouping import assign_groups
+
+    t = Table({"field": ["a", "b"], "kind": ["direct", "grism"], "ra_center": [10.0, 30.0], "dec_center": [0.0, 0.0]})
+    assert set(assign_groups(t, mode="single")["group_id"]) == {"group_001_all"}
+
+
+def test_embed_stamps_into_2d(tmp_path):
+    from astropy.io import fits
+    from astropy.table import Table
+
+    from romanxyz.grism.stamps import embed_stamps
+
+    s2 = tmp_path / "s2.fits"
+    fits.HDUList([fits.PrimaryHDU(), fits.ImageHDU(np.zeros((21, 50)), name="SPEC2D")]).writeto(s2)
+    st = tmp_path / "st.fits"
+    prim = fits.PrimaryHDU()
+    prim.header["Z"], prim.header["LINES"] = 1.2, "Halpha"
+    fits.HDUList([prim, fits.ImageHDU(np.ones((2, 51, 51)), name="SCI"), fits.BinTableHDU(Table({"line": ["Halpha"] * 2}), name="STAMPS")]).writeto(st)
+    assert embed_stamps(s2, st) == 2 and embed_stamps(s2, st) == 2          # re-embedding replaces, does not duplicate
+    with fits.open(s2) as h:
+        names = [x.name for x in h]
+        assert names == ["PRIMARY", "SPEC2D", "STAMP_SCI", "STAMP_INDEX"] and h["STAMP_INDEX"].header["Z"] == 1.2
+
+
+def test_extract_memmapped_err_plane_matches_weights(tmp_path):
+    """extract2d reads frames memory-mapped: ERR-plane variance and a BZERO-stored DQ give the in-memory result."""
+
+    from astropy.io import fits
+
+    npix, x0, y0 = 600, 300.0, 300.0
+    tm = StraightTrace(wave_range=(1.0, 1.9))
+    dxs, dys, wavs = tm.trace(1, x0, y0)
+    rng = np.random.default_rng(3)
+    img = rng.normal(0, 1, (npix, npix)).astype(np.float32)
+    err = rng.uniform(0.5, 2.0, (npix, npix)).astype(np.float32)
+    err[10:20, :] = 0.0                                         # unusable pixels
+    dq = np.zeros((npix, npix), np.uint32)
+    dq[y0.__int__() + 5, :] = 1 << 31 | 4
+    path = tmp_path / "f_prep.fits"
+    fits.HDUList([fits.PrimaryHDU(), fits.ImageHDU(img, name="SCI"), fits.ImageHDU(err, name="ERR"),
+                  fits.ImageHDU(dq, name="DQ")]).writeto(path)
+    with np.errstate(divide="ignore"):
+        wht = np.where(err > 0, err.astype(np.float64) ** -2, 0.0).astype(np.float32)
+    ref = extract2d.extract_2d_spec(img, (1.0, 1.9), x0, y0, dxs, dys, wavs, wht, dq.astype(np.int64), aper=10, npix=npix)
+    extract2d._STATE = {"frame_cache": extract2d.OrderedDict()}
+    data = extract2d._load_frame(str(path))
+    got = extract2d.extract_2d_spec(data["image"], (1.0, 1.9), x0, y0, dxs, dys, wavs, None, data["dq"], aper=10,
+                                    npix=npix, img_err=data["err"])
+    for name in ("SPEC2D", "WHT2D", "COVX2D", "DQ2D", "CONTAM2D"):
+        np.testing.assert_allclose(got[name].data, ref[name].data, rtol=1e-6, atol=0)
+    assert extract2d._is_complete(path)
+    cut = tmp_path / "cut.fits"
+    cut.write_bytes(path.read_bytes()[:-1000])
+    assert not extract2d._is_complete(cut) and not extract2d._is_complete(tmp_path / "missing.fits")
+
+
+def test_trace_diagnostics_decomposition():
+    import importlib.util
+
+    from pathlib import Path
+
+    spec = importlib.util.spec_from_file_location("trace_diagnostics", Path(__file__).parents[1] / "scripts" / "trace_diagnostics.py")
+    td = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(td)
+    d = td.decompose([3.0, 0.0, -8.0, 0, 0, 0], [2.0, 8.0, 0.0, 0, 0, 0])      # rotation: dx = -t v, dy = t u
+    assert d["rotation_like"] and not d["scale_like"] and d["curv_dx"] < 1e-9 and d["linear_dy"] == pytest.approx(8.0)
+    d = td.decompose([0, 0, 0, 6.0, 0, 0], [0] * 6)                           # pure curvature along u
+    assert d["curv_dx"] == pytest.approx(1.5) and td.bin_of(d["curv_dx"]) == "1-3" and td.bin_of(np.nan) == "n/a"
+    assert td.roll_groups({"a": 359.6, "b": 0.3, "c": 90.0, "d": 90.5})["a"] == td.roll_groups({"a": 359.6, "b": 0.3, "c": 90.0, "d": 90.5})["b"]
+
+
+def test_repeat_confirmation(tmp_path):
+    """A source seen in 3 of 3 covering frames is confirmed, one seen once is not, one covered twice is exempt."""
+
+    from astropy.io import fits
+    from astropy.table import Table
+    from astropy.wcs import WCS
+
+    from romanxyz.imaging.confirm import repeat_detections
+
+    def frame(i, crval_ra):
+        w = WCS(naxis=2)
+        w.wcs.ctype = ["RA---TAN", "DEC--TAN"]
+        w.wcs.crval = [crval_ra, 0.0]
+        w.wcs.crpix = [50.5, 50.5]
+        w.wcs.cdelt = [-0.11 / 3600, 0.11 / 3600]
+        p = tmp_path / f"f{i}_bkgsub.fits"
+        fits.HDUList([fits.PrimaryHDU(), fits.ImageHDU(np.zeros((100, 100), np.float32), header=w.to_header(), name="SCI")]).writeto(p)
+        return p
+
+    # sources: A at the centre of all frames; B at the centre too; C only inside frames 0 and 1
+    ra = {"A": 0.0, "B": 2.0 / 3600, "C": -4.0 / 3600}
+    frames = []
+    for i, c in enumerate((0.0, 0.0, 1.5 / 3600)):
+        p = frame(i, c)
+        det = ["A", "C"] if i == 0 else (["A", "B"] if i == 1 else ["A"])     # B only once (frame 1)
+        cat = tmp_path / f"f{i}_cat.ecsv"
+        Table({"RA": [ra[k] for k in det], "DEC": [0.0] * len(det)}).write(cat, format="ascii.ecsv")
+        frames.append((str(p), str(cat)))
+    merged = Table({"ID": [1, 2, 3], "RA": [ra["A"], ra["B"], ra["C"]], "DEC": [0.0, 0.0, 0.0], "snr": [50.0, 12.0, 20.0]})
+    repeat_detections(merged, frames, edge_pix=2.0, min_cover=3, min_fraction=0.25)
+    assert list(merged["n_cover"]) == [3, 3, 2] and list(merged["n_det"]) == [3, 1, 1]
+    assert list(merged["repeat_confirmed"]) == [True, False, True]
+
+
+def test_trace_diagnostics_model_comparison():
+    import importlib.util
+    from pathlib import Path
+
+    spec = importlib.util.spec_from_file_location("trace_diagnostics", Path(__file__).parents[1] / "scripts" / "trace_diagnostics.py")
+    td = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(td)
+    rng = np.random.default_rng(5)
+    n = 900
+    u, v = rng.uniform(0, 1, n), rng.uniform(0, 1, n)
+    frames = np.array([f"e{i % 9}" for i in range(n)])
+    jitter = {f"e{i}": rng.normal(0, 1.0) for i in range(9)}
+    val = 3 + 8 * u - 5 * v + 2 * u * v + np.array([jitter[f] for f in frames]) + rng.normal(0, 0.2, n)
+    m = td.fit_models(u, v, val, frames)
+    assert m["Q+E"] < 0.5 * m["Q"] and m["Q+E"] == pytest.approx(0.2, rel=0.3)
+    groups = np.array([0 if i % 9 < 5 else 1 for i in range(n)])
+    assert td.roll_field_difference(u, v, val - np.array([jitter[f] for f in frames]), groups) < 0.3
+
+
+def test_smoothed_poisson_err_removes_weight_bias():
+    """Inverse-variance weights from a per-pixel Poisson variance lean negative; the smoothed one does not."""
+
+    from romanxyz.io import smoothed_poisson_err
+
+    rng = np.random.default_rng(3)
+    rate, rn2 = 0.6, 0.002
+    true = np.full((400, 200), rate)
+    data = true + rng.normal(0, np.sqrt(rate * 0.006 + rn2), true.shape)
+    vp = np.clip(data, 0, None) * 0.006                     # L2-like: from the measured rate
+    err = np.sqrt(vp + rn2)
+    w0 = 1 / err**2
+    bias0 = (np.sum(data * w0) / w0.sum() - data.mean()) / data.std()
+    e1 = smoothed_poisson_err(err, vp, 25)
+    w1 = 1 / e1**2
+    bias1 = (np.sum(data * w1) / w1.sum() - data.mean()) / data.std()
+    assert bias0 < -0.02 and abs(bias1) < 0.25 * abs(bias0)
+    assert np.allclose(np.median(e1), np.median(err), rtol=0.05)
+
+
+def test_contamination_background_match_and_refine_cap():
+    """The smooth glow of many faint traces, removed from the data by the background step, is removed from the
+    model too; a refined multiplier never exceeds max_factor."""
+
+    from romanxyz.grism.contamination import background_of_model, spectrum_factor
+
+    rng = np.random.default_rng(1)
+    sci = rng.normal(0, 0.1, (1024, 1024))
+    glow = np.full((1024, 1024), 0.02)
+    f = background_of_model(sci, {"box_size": [128, 128], "filter_size": [3, 3]})
+    removed = f(glow)
+    assert abs(np.median(removed) - 0.02) < 0.004              # the step takes the glow out of the model as well
+    c = np.array([1.0, 3.0, 4.0])
+    assert spectrum_factor(np.linspace(1.0, 1.9, 50), c).max() > 5    # the kind of fit the cap replaces

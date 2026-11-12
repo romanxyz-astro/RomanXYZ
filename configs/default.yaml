@@ -7,7 +7,8 @@ file_patterns: ["*_slitless_final.fits", "*_direct_final.fits", "*_cal.asdf", "*
 n_workers: null          # null = half the cores
 
 grouping:
-  mode: auto             # label | position | auto: by field label unless a group would lack grism or direct exposures
+  mode: auto             # single (all exposures one group) | label | position | auto: by field label unless a group
+                         #   would lack grism or direct exposures
   radius_arcmin: 30.0    # friends-of-friends radius when grouping by sky position
 
 asdf:
@@ -15,6 +16,8 @@ asdf:
   # named in each file (looked up in $CRDS_PATH) unless set here (e-/DN).
   gain_e_per_dn: null
   crds_path: null           # null = $CRDS_PATH
+  smooth_poisson_variance: 25   # ERR: Poisson variance as a running median over this many rows (0: L2 err as is); the
+                                #   L2 per-pixel Poisson term makes inverse-variance weights lean negative (faint sources)
 
 simulation:
   # The Wang et al. 2022 sims have a placeholder header WCS; fit one from the
@@ -22,6 +25,11 @@ simulation:
   wcs_from_truth: true
 
 imaging:
+  detection_band: null          # several bands: the band the group catalog detects in (null: nearest the grism centre)
+  mosaic:                       # north-up mosaic per band (step mosaic): cut-outs for the 2-D products and plots
+    enabled: true
+    pixel_scale_arcsec: null    # null: the native scale (median of the inputs' WCS)
+    preview_bin: 8
   background:
     box_size: [128, 128]
     filter_size: [5, 5]
@@ -58,6 +66,11 @@ imaging:
     min_snr: 5.0
     zeropoint_ab: 26.435   # F158, e-/s (measured on the Wang et al. sims against truth)
   merge_radius_arcsec: 0.25
+  repeat_confirmation:          # imaging/confirm.py: is each source detected again in the other detection-band frames?
+    enabled: true               # adds n_cover, n_det, repeat_confirmed to the merged catalog (IDs unchanged)
+    min_cover: 3                # fewer covering frames: too little coverage to judge, kept
+    min_fraction: 0.25          # else detected in >= 2 frames and >= this fraction of the covering ones
+    edge_pix: 8.0
 
 grism:
   trace:
@@ -97,6 +110,8 @@ grism:
     orders: ["1", "0", "2"]    # order 0 is a compact knot that mimics emission lines; aXe backend: order 1 only
     mag_limit: 27.0
     sed_uncertainty: 0.2        # fractional error of the flat-f_nu assumption, added to each source's flux error
+    require_repeat: true        # disperse only repeat-confirmed sources (spike/halo fragments and artefacts are not)
+    match_background: true      # remove from the model what the grism background step removes from the data (no double subtraction)
     morphology: true            # disperse each source's direct-image cutout (grizli-style); Gaussian otherwise
     morphology_min_snr: 20.0    # direct-image S/N needed to use the cutout
     refine:                     # fit the bright sources' spectra to the frame (grizli refine_list); use with morphology
@@ -115,6 +130,7 @@ grism:
     max_count: 0
     min_coverage: 0.3           # fraction of the order-1 trace on the detector
     min_flux_radius: 0.0        # px; e.g. 1.0 keeps only sources larger than one pixel (no point sources)
+    require_repeat: true        # only repeat-confirmed sources (imaging.repeat_confirmation; no-op without the column)
   extraction:
     wavelength_min_um: 0.95
     wavelength_max_um: 1.95
@@ -122,6 +138,11 @@ grism:
     trace_aperture_pix: 10      # 2-D cross-dispersion half-width
     min_frames: 1
     save_frames: true           # keep per-exposure 2-D cutouts (kinematic lensing) next to the coadd
+    extended_min_flux_radius: 1.8   # px (r50); extended sources keep per-roll coadds, all per-exposure planes and
+                                    # stamps / line maps (kinematics); 0 = treat every source as extended
+    compact_frame_planes: [LINE2D, WHT2D, DQ2D]   # per-exposure planes kept for compact sources (+ WAVE-i)
+    plane_cache: true           # extract2d: write each frame's planes transposed first (fast strip reads; ~0.3 GB/frame)
+    keep_plane_cache: false     # remove that cache after the extraction
     astrometry_sigma_pix: 0.0   # direct-to-grism astrometric error added to centroid errors (wave_err_pos)
   extract1d:
     aperture_pix: 2             # boxcar half-width
@@ -149,6 +170,8 @@ grism:
                                 #   its length (of the SCA's 90th percentile): stars too faint to see give noise
     min_keep_fraction: 0.4      # gate: ... or when fewer than this fraction of the measured calibrators survive clipping
     min_apply_pix: 5.0          # apply only offsets larger than this (robust rms); exact models give 2-3 px (estimator bias)
+    frame_max_dx_pix: 2.0       # per-exposure constants: an exposure whose median offset from the SCA field exceeds these
+    frame_max_dy_pix: 6.0       #   (or < half its stars within 1.5x) locked on a wrong start: measured again from the field
   line_search: true
   stamps:                    # kinematic stamps at the emission lines (step stamps; docs/stamps.md)
     enabled: false              # also run within --step all

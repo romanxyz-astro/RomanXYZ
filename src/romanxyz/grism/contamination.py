@@ -243,8 +243,14 @@ def load_thumbnails(path) -> dict:
 
 def build_contamination(header, sca: int, catalog, trace_model, sensitivity, shape=(4088, 4088), zeropoint_ab: float = 26.435,
                         mag_limit: float = 27.0, extra_orders=(), sed_uncertainty: float = 0.2, thumbnails=None,
-                        morph_min_snr: float = 20.0, refine: dict | None = None, sci=None, err=None) -> dict:
+                        morph_min_snr: float = 20.0, refine: dict | None = None, sci=None, err=None, background=None) -> dict:
     """Contamination model of one grism frame: ``{"model", "error", "spectra"}``.
+
+    ``background``: ``f(model) -> the part of the model that the frame's own background subtraction removes`` (see
+    :func:`background_of_model`).  The grism background step takes the smooth glow of the many overlapping faint
+    spectra out of the data, so the model must not put it back: it is subtracted from the model the refined spectra
+    are fitted against and from the model that is written.  (Without it, every faint source sits on a negative
+    baseline of several times its own flux.)
 
     * **morphology** (``thumbnails``, grizli-style): sources with a direct-image cutout
       and S/N >= ``morph_min_snr`` are dispersed with their own image; the others
@@ -314,6 +320,7 @@ def build_contamination(header, sca: int, catalog, trace_model, sensitivity, sha
             add_local(model, r0, c0, loc)
             add_local(var, r0, c0, eps2[i] * loc ** 2)
     refined = np.zeros(len(catalog), bool)
+    bkg = background(model) if background is not None else 0.0
     if do_refine:
         sci = np.asarray(sci, float)
         err = np.asarray(err, float)
@@ -322,8 +329,10 @@ def build_contamination(header, sca: int, catalog, trace_model, sensitivity, sha
         cand = np.where(near[0] & (mag < lim))[0]
         for _ in range(int(refine.get("iterations", 1))):
             for i in cand[np.argsort(mag[cand])]:
-                fit = _refine_one(i, models_of, coeffs.get(i), model, sci, err, order, trace_model, sensitivity, sca,
-                                  x[i], y[i], mag[i], sigma[i], kernels.get(i))
+                fit = _refine_one(i, models_of, coeffs.get(i), model - bkg, sci, err, order, trace_model, sensitivity, sca,
+                                  x[i], y[i], mag[i], sigma[i], kernels.get(i),
+                                  prior_sigma=refine.get("prior_sigma", (1.0, 0.5, 0.5)),
+                                  max_factor=float(refine.get("max_factor", 5.0)))
                 if fit is None:
                     continue
                 cf, rel2 = fit
@@ -343,11 +352,48 @@ def build_contamination(header, sca: int, catalog, trace_model, sensitivity, sha
     for k in range(nc):
         spectra[f"c{k}"] = cols[:, k]
     spectra.meta.update({"lam_mid": LAM_MID, "lam_half": LAM_HALF, "basis": "legendre", "zeropoint_ab": zeropoint_ab})
+    if background is not None:
+        bkg = background(model)
+        spectra.meta["background_removed_median"] = float(np.median(bkg))
+        model = model - bkg
     return {"model": model.astype(np.float32), "error": np.sqrt(np.clip(var, 0, None)).astype(np.float32), "spectra": spectra}
 
 
-def _refine_one(i, models_of, cf_old, model, sci, err, order, tm, sens, sca, x0, y0, mag, sigma, kernel):
-    """Fit one source's spectrum multiplier to the frame; ``(coeffs, (sigma_c0/c0)^2)`` or None."""
+def background_of_model(sci, bkg_cfg: dict, seed: int = 0):
+    """``f(model)``: what the grism background step (:func:`romanxyz.grism.background.subtract_background`, same
+    settings) removes from the model when it is observed with the frame's noise level.
+
+    The model plus a seeded Gaussian realisation of the frame's pixel noise goes through the same step, so its masks
+    (sources above 1 sigma, traces in the large-scale step) behave as on the data; the difference is the removed part.
+    1/f destriping is left out (it acts on detector rows, not on the sky).
+    """
+
+    from astropy.stats import sigma_clipped_stats
+
+    from .background import subtract_background
+
+    _, _, rms = sigma_clipped_stats(np.asarray(sci, float)[200:-200:4, 200:-200:4])
+    cfg = dict(bkg_cfg or {})
+    cfg["one_over_f_channels"] = 0
+
+    def f(model):
+        noisy = np.asarray(model, float) + np.random.default_rng(seed).normal(0.0, float(rms), np.shape(model))
+        clean = subtract_background(noisy, None, cfg)[0]
+        return noisy - np.asarray(clean, float)
+
+    return f
+
+
+def _refine_one(i, models_of, cf_old, model, sci, err, order, tm, sens, sca, x0, y0, mag, sigma, kernel,
+                prior_sigma=(1.0, 0.5, 0.5), max_factor: float = 5.0):
+    """Fit one source's spectrum multiplier to the frame; ``(coeffs, (sigma_c0/c0)^2)`` or None.
+
+    The Legendre coefficients have a Gaussian prior around the flat spectrum (1, 0, 0, ...; widths ``prior_sigma``,
+    the last one repeated for higher orders): a source whose trace is only partly usable (frame edge, masked core,
+    a short stretch above 5 % of its peak) keeps a near-flat multiplier instead of an extrapolated polynomial.  If the
+    multiplier still exceeds ``max_factor`` anywhere along the source's own trace, only a constant factor is fitted,
+    capped at ``max_factor``.
+    """
 
     basis = []
     for k in range(order + 1):
@@ -376,17 +422,39 @@ def _refine_one(i, models_of, cf_old, model, sci, err, order, tm, sens, sca, x0,
     if use.sum() < 10 * (order + 1):
         return None
     w = 1.0 / err[sl_f] ** 2
-    for _ in range(3):
-        A = X[use] * w[use][:, None]
-        G = X[use].T @ A
-        try:
-            c = np.linalg.solve(G, A.T @ target[use])
-        except np.linalg.LinAlgError:
-            return None
-        res = (target - X @ c) * np.sqrt(w)
-        use &= np.abs(res) < 3.0
-    if not np.isfinite(c).all():
+    ps = np.asarray(prior_sigma, float).ravel()
+    ps = np.r_[ps, np.full(max(0, order + 1 - ps.size), ps[-1])][:order + 1]
+
+    def solve(n):
+        """Fit the first ``n`` coefficients (prior-weighted, 3-sigma clipped); ``(c, G)`` or None."""
+
+        P = np.diag(1.0 / ps[:n] ** 2)
+        prior = np.r_[1.0, np.zeros(n - 1)]
+        u = use.copy()
+        for _ in range(3):
+            A = X[u][:, :n] * w[u][:, None]
+            G = X[u][:, :n].T @ A + P
+            try:
+                c = np.linalg.solve(G, A.T @ target[u] + P @ prior)
+            except np.linalg.LinAlgError:
+                return None
+            res = (target - X[..., :n] @ c) * np.sqrt(w)
+            u &= np.abs(res) < 3.0
+        return (c, G) if np.isfinite(c).all() else None
+
+    fit = solve(order + 1)
+    if fit is None:
         return None
+    c, G = fit
+    wavs = tm.trace(sca, x0, y0)[2]
+    if wavs.size and np.max(spectrum_factor(wavs, c)) > max_factor:      # an extrapolated polynomial: a constant only
+        fit = solve(1)
+        if fit is None:
+            return None
+        c1, G = fit
+        c = np.r_[min(float(c1[0]), max_factor), np.zeros(order)]
+        G = np.pad(G, ((0, order), (0, order)))
+        G[1:, 1:] = np.diag(1.0 / ps[1:] ** 2)
     if c[0] <= 0:   # the frame holds no light of this source's predicted spectrum: drop its model
         return np.zeros_like(c), 0.0
     cov = np.linalg.inv(G)

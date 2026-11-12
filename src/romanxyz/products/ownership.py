@@ -25,6 +25,7 @@ import numpy as np
 from astropy.io import fits
 from astropy.table import Table
 
+from ..grism.extract2d import frame_header, frame_indices
 from ..post.lines import REST_LINES
 
 #: anchor -> partners checked at the redshift the line implies (REST_LINES names)
@@ -41,7 +42,7 @@ def frame_trace_index(task):
 
     sl = Table.read(source_list, format="ascii.ecsv")
     sca = int(sl.meta["sca"])
-    tm = build_trace_model({**trace_cfg, "wave_range_um": (0.95, 1.95)})
+    tm = build_trace_model({**trace_cfg, "wave_range_um": (0.95, 1.95)}).for_frame(source_list)
     rows = []
     for r in sl:
         dxs, dys, w = tm.trace(sca, float(r["x0"]), float(r["y0"]))
@@ -60,12 +61,12 @@ def candidate_owners(spec2d_path, center_A: float, index: dict, radius_pix: floa
 
     found = {}
     n_exp = 0
-    with fits.open(spec2d_path, memmap=False) as h:
+    with fits.open(spec2d_path, memmap=True, lazy_load_hdus=True) as h:   # only the small DQ2D-k, WAVE-k planes and headers are read
         for i in range(len(h)):
             name = h[i].name
-            if not (name.startswith("WAVE-") and name[5:].isdigit()) or f"SPEC2D-{name[5:]}" not in h:
+            if not (name.startswith("WAVE-") and name[5:].isdigit()) or frame_header(h, name[5:]) is None:
                 continue
-            frame = h[f"SPEC2D-{name[5:]}"].header.get("DATAPATH")
+            frame = frame_header(h, name[5:]).get("DATAPATH")
             w = np.asarray(h[i].data["wavelength"], float) * 1e4
             if frame not in index or not (w.min() < center_A < w.max()):
                 continue
@@ -161,8 +162,8 @@ def line_ownership(group: Path, emitters: Table, trace_cfg: dict, catalog: Table
         return t
     frames = set()
     for r in t:
-        with fits.open(spec2d_of(group, r["file"]), memmap=False) as h:
-            frames |= {h[k].header.get("DATAPATH") for k in range(len(h)) if h[k].name.startswith("SPEC2D-") and h[k].name[7:].isdigit()}
+        with fits.open(spec2d_of(group, r["file"]), memmap=True, lazy_load_hdus=True) as h:
+            frames |= {frame_header(h, k).get("DATAPATH") for k in frame_indices(h) if frame_header(h, k) is not None}
     lists = [p for p in sorted((group / "grism/source_lists").glob("*_sources.ecsv"))
              if p.name.replace("_sources.ecsv", "_prep.fits") in frames]
     trees = {f: a for f, a in map_workers(frame_trace_index, [(str(p), trace_cfg) for p in lists], n_workers) if len(a)}
