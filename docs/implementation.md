@@ -109,8 +109,8 @@ galaxies were kept, with no masked pixel within 4 px of any of them.
 - Single-frame spikes (sharpness test) are masked as before.
 - SAPPHIRES's jump mask is available (`jump_mask`, compact islands only), but its NIRCam thresholds rarely fire
   on Roman data.
-- Commissioning test frame, SCA 14: about 160,000 DQ pixels, 264 common hot pixels and 6,000–11,000 spike pixels
-  per frame. No bright-star cores and no emission-line knots were hit.
+- On a typical real frame the DQ flags dominate the mask, with a few hundred common hot pixels and several thousand
+  spike pixels per frame; bright-star cores and emission-line knots should not be hit (check the masks).
 
 **Spurious detections** (`imaging.source_detection`): hot pixels and cosmic rays pass SEP's `npixels`,
 because that counts pixels of the *smoothed* image, which spreads one bright pixel over the 5×5 kernel.

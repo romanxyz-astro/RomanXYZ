@@ -106,7 +106,8 @@ def subtract_background(sci: np.ndarray, median_sky: np.ndarray | None = None, c
     if n_channels > 0:
         from ..destripe import destripe
 
-        img, _, note = destripe(img, n_channels=n_channels, columns=False)   # never columns: they are the spectra
+        img, _, note = destripe(img, n_channels=n_channels, columns=False,   # never columns: they are the spectra
+                                method=str(config.get("one_over_f_method", "median")), window=int(config.get("one_over_f_window", 65)))
         notes.append(note)
     return img.astype(np.float32), "; ".join(notes), scattered
 

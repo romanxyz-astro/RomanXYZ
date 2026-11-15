@@ -53,3 +53,24 @@ def test_column_pass_for_direct_images():
     assert col(both) < 0.3 * col(rows_only)
     p = np.s_[205:236, 585:616]
     assert np.sum(both[p] - noise[p]) / np.sum(sky[p]) == pytest.approx(1.0, abs=0.02)
+
+
+def test_highpass_keeps_a_galaxy_halo_and_removes_row_stripes():
+    from romanxyz.destripe import destripe
+
+    rng = np.random.default_rng(4)
+    ny = nx = 1024
+    y, x = np.mgrid[:ny, :nx]
+    halo = 2.0 * np.exp(-np.hypot(x - 500, y - 500) / 120.0)          # a big galaxy's halo, smooth over hundreds of rows
+    stripes = np.repeat(rng.normal(0, 0.05, (ny, 8)), 128, axis=1)       # 1/f: one offset per row per 128-col channel
+    img = halo + stripes + rng.normal(0, 0.02, (ny, nx))
+    good = np.hypot(x - 500, y - 500) > 60                              # a source mask much smaller than the halo
+    hp, _, _ = destripe(img, good=good, n_channels=8, method="highpass", window=65)
+    med, _, _ = destripe(img, good=good, n_channels=8)
+    ring = (np.hypot(x - 500, y - 500) > 150) & (np.hypot(x - 500, y - 500) < 250)
+    # the median method subtracts the halo (boxes); the high-pass method keeps it
+    assert np.mean((hp - halo)[ring]) > -0.02
+    assert np.mean((med - halo)[ring]) < -0.1
+    blank = np.hypot(x - 500, y - 500) > 450
+    row_scatter = lambda a: np.nanstd(np.nanmedian(np.where(blank, a, np.nan)[:, :128], axis=1))
+    assert row_scatter(hp - halo) < 0.3 * row_scatter(img - halo)

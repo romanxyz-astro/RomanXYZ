@@ -28,6 +28,15 @@ The order of precedence is ``missing``, ``offtrace``, ``shift``.  Sources
 with one exposure are ``single``.  Shifts are in native pixels (rows along the
 dispersion), positive when the line sits at a longer wavelength than in the
 reference exposure.
+
+With ``groups`` (the rolls of :func:`romanxyz.grism.extract2d.roll_groups`,
+lists of exposure indices) steps 4 and 6 are judged per roll rather than per
+exposure: a roll's S/N is the inverse-variance combination of its exposures'
+(the reference exposure left out of its own roll), compared with what the
+reference flux predicts for the combination; its shift is the S/N^2-weighted
+mean of its exposures'.  One noisy exposure out of forty then no longer makes
+a source ``missing``, while a line that one roll does not see still does.
+Without ``groups`` every exposure is its own group (the per-exposure test).
 """
 
 from __future__ import annotations
@@ -77,8 +86,11 @@ def _xcen(hdul, j: int, half: int = 2) -> float:
     return float(np.sum(p * rows) / np.sum(p)) if np.sum(p) > 0 else np.nan
 
 
-def roll_consistency(fits_list, cfg: dict | None = None):
-    """Per-exposure ``[{line_shift_pix, line_snr, line_xcen_pix}]`` and a summary ``{status, max_shift_pix, ref, wave_A}``."""
+def roll_consistency(fits_list, cfg: dict | None = None, groups=None):
+    """Per-exposure ``[{line_shift_pix, line_snr, line_xcen_pix}]`` and a summary ``{status, max_shift_pix, ref, wave_A}``.
+
+    ``groups``: exposure indices per roll (default: each exposure alone); ``missing`` and ``shift`` are judged per
+    group (module docstring).  ``max_shift_pix`` is the largest |shift| of a group."""
 
     c = {**DEFAULTS, **(cfg or {})}
     n = len(fits_list)
@@ -98,9 +110,10 @@ def roll_consistency(fits_list, cfg: dict | None = None):
     jj = np.arange(max(j0 - win, 0), min(j0 + win + 1, w0.size))
     tmpl = np.nan_to_num(np.clip(snr0[jj], 0, None))
     d0 = float(np.median(np.abs(np.diff(w0))))
+    flux0 = float(snr0[j0] * s0[j0])                                     # the reference line flux (S/N units x sigma)
     summary.update(ref=ref, wave_A=float(lam0))
     per[ref].update(line_shift_pix=0.0, line_snr=float(snr0[j0]), line_xcen_pix=_xcen(fits_list[ref], j0))
-    status = "ok"
+    noise = np.full(n, np.nan)                                          # each exposure's noise at the line
     lags = np.arange(-float(c["max_lag_pix"]), float(c["max_lag_pix"]) + 0.01, 0.25)
     for k, (w, f, s, snr) in enumerate(profs):
         if k == ref:
@@ -116,16 +129,34 @@ def roll_consistency(fits_list, cfg: dict | None = None):
         jk = int(np.argmin(np.abs(w - lam_k)))
         if not np.isfinite(snr[jk]):
             continue                                              # masked at the line: no test in this exposure
-        snr_k = float(snr[jk])
-        expected = float(snr0[j0] * s0[j0] / s[jk]) if np.isfinite(s[jk]) and s[jk] > 0 else np.nan   # same flux, this noise
-        per[k].update(line_shift_pix=shift, line_snr=snr_k, line_xcen_pix=_xcen(fits_list[k], jk))
-        if np.isfinite(expected) and expected >= c["snr_min"] and snr_k < c["missing_ratio"] * expected:
+        per[k].update(line_shift_pix=shift, line_snr=float(snr[jk]), line_xcen_pix=_xcen(fits_list[k], jk))
+        if np.isfinite(s[jk]) and s[jk] > 0:
+            noise[k] = float(s[jk])
+    status, group_shifts = "ok", [0.0]
+    for members in (groups if groups is not None else [[k] for k in range(n)]):
+        use = [k for k in members if k != ref and np.isfinite(per[k]["line_snr"])]
+        if not use:
+            continue
+        tested = [k for k in use if np.isfinite(noise[k])]
+        if tested:
+            inv = 1.0 / noise[tested]
+            snr_g = float(np.sum(np.array([per[k]["line_snr"] for k in tested]) * inv) / np.sqrt(np.sum(inv ** 2)))
+            expected = flux0 * float(np.sqrt(np.sum(inv ** 2)))   # the same flux, this roll's combined noise
+        else:
+            snr_g = expected = np.nan
+        sh = np.array([per[k]["line_shift_pix"] for k in use], float)
+        wt = np.clip(np.array([per[k]["line_snr"] for k in use], float), 0, None) ** 2
+        ok = np.isfinite(sh) & (wt > 0)
+        shift = float(np.sum(sh[ok] * wt[ok]) / np.sum(wt[ok])) if ok.any() else (float(sh[np.isfinite(sh)][0])
+                                                                                   if np.isfinite(sh).any() else np.nan)
+        if np.isfinite(shift):
+            group_shifts.append(abs(shift))
+        if np.isfinite(expected) and expected >= c["snr_min"] and snr_g < c["missing_ratio"] * expected:
             status = "missing"
         elif status == "ok" and np.isfinite(shift) and abs(shift) > c["max_shift_pix"]:
             status = "shift"
     xc = [p["line_xcen_pix"] for p in per if np.isfinite(p["line_xcen_pix"]) and p["line_snr"] >= c["snr_min"]]
     if status != "missing" and any(abs(x) > c["max_xcen_pix"] for x in xc):
         status = "offtrace"
-    shifts = [abs(p["line_shift_pix"]) for p in per if np.isfinite(p["line_shift_pix"])]
-    summary.update(status=status, max_shift_pix=float(max(shifts)) if shifts else np.nan)
+    summary.update(status=status, max_shift_pix=float(max(group_shifts)) if group_shifts else np.nan)
     return per, summary

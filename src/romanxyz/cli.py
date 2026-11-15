@@ -36,7 +36,7 @@ def main(argv=None):
     _common(p)
     p.add_argument("--groups", nargs="*")
     p.add_argument("--scas", nargs="*", type=int, help="restrict to these SCAs (testing)")
-    for name, steps in (("run-imaging-group", ["prepare", "astrometry", "catalog", "mosaic", "all"]),
+    for name, steps in (("run-imaging-group", ["prepare", "astrometry", "catalog", "mosaic", "catalog-mosaic", "all"]),
                         ("run-grism-group", ["prepare", "source-lists", "tracecal", "contamination", "extract2d", "extract1d", "line-search", "stamps", "linemaps", "plots", "all"])):
         p = sub.add_parser(name)
         _common(p)
@@ -49,7 +49,7 @@ def main(argv=None):
     p = sub.add_parser("run-post-group", help="post-processing: photo-z, line-template redshifts, learned model")
     _common(p)
     p.add_argument("--manifest", required=True)
-    p.add_argument("--step", default="all", choices=["photz", "lineid", "model", "all"])
+    p.add_argument("--step", default="all", choices=["photz", "lineid", "zbest", "model", "all"])
     args = parser.parse_args(argv)
     config = _config(args)
 

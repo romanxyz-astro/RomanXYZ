@@ -2,7 +2,7 @@
 
     pixi run python scripts/status_summary.py <output_root>/<group>
 
-Prints, with the thresholds of the commissioning checklist (~/roman_grism/COMMISSIONING.md):
+Prints, with pass/check thresholds:
 step statuses and errors; tracecal (gate status per SCA, same-star scatter raw and corrected);
 the roll check (fraction of sources whose exposures disagree, median shift); line candidates
 (clean fraction, band-edge leftovers).
@@ -66,7 +66,7 @@ if off.exists():
         if len(lin):
             say(np.nanmax(lin["dx_rms"]) < 1.0, f"corrected SCAs: cross-dispersion star scatter dx_rms {np.nanmin(lin['dx_rms']):.2f}-"
                 f"{np.nanmax(lin['dx_rms']):.2f} px (want < 1; the offsets themselves, up to {np.nanmax(np.abs(lin['dx_c0'])):.0f} px, "
-                f"are the correction); then scripts/centring_test.py on the extraction")
+                f"are the correction); then the centring test (products quality/centring_test.ecsv)")
         if t.meta.get("coarse_alignment"):
             print(f"        coarse alignment (data vs model translation): {', '.join(t.meta['coarse_alignment'])}")
         if t.meta.get("pair_n"):
@@ -92,11 +92,13 @@ if rc.exists():
 
 lc = run / "grism" / "line_search" / "line_candidates.ecsv"
 if lc.exists():
-    t = Table.read(lc, format="ascii.ecsv")
+    from romanxyz.grism.line_search import best_per_source
+
+    t = best_per_source(Table.read(lc, format="ascii.ecsv"))     # one row per source (rank 1)
     c = np.asarray(t["center_A"], float)
     edge = np.mean((c < 10000) | (c > 19000)) if len(t) else 0.0
     print("-- line candidates")
-    print(f"        {len(t)} candidates, {int(np.sum(t['clean']))} clean")
+    print(f"        {len(t)} sources with a line (best candidate), {int(np.sum(t['clean']))} clean")
     say(edge < 0.03, f"within 500 A of 0.95/1.95 um: {edge:.1%} (want ~0 with the band-edge cut)")
     if "roll_check" in t.colnames:
         print(f"        clean candidates by roll check: {dict(Counter(str(s) for s in t['roll_check'][np.asarray(t['clean'], bool)]))}")

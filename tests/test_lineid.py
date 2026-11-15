@@ -113,3 +113,34 @@ def test_posteriors_normalise():
     p = np.array([m["p"] for m in r.modes])
     assert p.sum() == pytest.approx(1.0, abs=0.02) and r.modes[0]["anchor"] == "Ha"
     assert {m["anchor"] for m in r.modes} >= {"Ha", "OII3727"}
+
+
+def test_morphological_kernel_and_explains_bits():
+    """An extended source with blended [OIII]4959+5007 and Halpha broadened to ~70 A FWHM by the
+    source's extent along the dispersion.  With ``morph_fwhm_A`` the kernel is the LSF (+) the morphology, the
+    doublet partner keeps its credit (the close-pair reach stays the LSF's), and the [OIII] + Halpha redshift explains
+    both strong peaks (``explains`` bits over ``peaks``, strongest first)."""
+
+    from romanxyz.post.lines import morph_fwhm_A
+
+    z, morph = 1.428, 70.0
+    wave_A = np.arange(0.95e4, 1.95e4, 10.0)
+    rng = np.random.default_rng(3)
+    flam = rng.normal(0.0, 1.0, wave_A.size)
+    for name, amp in (("OIII5007", 30.0), ("OIII4959", 10.0), ("Ha", 15.0), ("NII6583", 3.0), ("Hb", 3.5)):
+        obs = REST_LINES[name] * (1 + z)
+        s = np.hypot(float(instrumental_sigma_A(np.array([obs]))[0]), morph / 2.3548)
+        flam += amp * np.exp(-0.5 * ((wave_A - obs) / s) ** 2)
+    r = li.identify_spectrum(wave_A / 1e4, flam, np.ones(wave_A.size), morph_fwhm_A=morph)
+    assert r.z == pytest.approx(z, abs=0.003) and r.anchor == "OIII5007"
+    assert r.sigma_px > 2.5 * float(instrumental_sigma_A(np.array([15000.0]))[0]) / 10.0
+    assert len(r.peaks) >= 2 and r.peaks[0][1] >= r.peaks[1][1]
+    strong = [k for k, (lam, snr) in enumerate(r.peaks) if snr >= 10]
+    best = r.modes[0]
+    assert all(best["explains"] >> k & 1 for k in strong)
+    # helper: a point source adds nothing; NaN in, 0 out; 3 px Gaussian sigma beyond a 2.5 px PSF
+    assert morph_fwhm_A(1.0, 2.5) == 0.0 and morph_fwhm_A(np.nan) == 0.0
+    assert morph_fwhm_A(3.0, 2.5) == pytest.approx(np.sqrt((2.3548 * 3) ** 2 - 2.5**2) * 10.9)
+    # the default (no morphology) kernel is unchanged
+    r0 = li.identify_spectrum(*spectrum(1.2, {"Ha": 15.0, "NII6583": 4.0}))
+    assert r0.sigma_px == pytest.approx(float(np.median(instrumental_sigma_A(np.arange(0.97e4, 1.92e4, 10.0)))) / 10.0, rel=1e-3)

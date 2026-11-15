@@ -29,6 +29,22 @@ ROMAN_BANDS = {
 }
 
 
+#: G150 dispersion (A per detector pixel along the trace; ~10.9 at 1.2 um, near constant).
+DISPERSION_A_PX = 10.9
+
+
+def morph_fwhm_A(sigma_disp_px, psf_fwhm_px: float = 1.6, disp_A_px: float = DISPERSION_A_PX):
+    """Line FWHM (A) that a source's extent along the dispersion adds to the line-spread function: the Gaussian
+    sigma of its direct-image profile along the dispersion (pixels; :func:`romanxyz.grism.line_search.source_width`)
+    as a FWHM with the PSF (``psf_fwhm_px``, already in the LSF) removed in quadrature.  0 for a point source; NaN
+    in, 0 out."""
+
+    s = np.asarray(sigma_disp_px, float)
+    fw = 2.3548 * np.nan_to_num(s, nan=0.0)
+    out = np.sqrt(np.clip(fw**2 - psf_fwhm_px**2, 0.0, None)) * disp_A_px
+    return out if out.ndim else float(out)
+
+
 def instrumental_sigma_A(wave_A, d_wave_A: float | None = None, spatial_fwhm_px: float | None = None, psf_fwhm_px: float = 1.6):
     """Gaussian sigma (A) of the G150 line-spread function: a constant ~21.7 A FWHM for a point source,
     plus the source's extent along the dispersion (``spatial_fwhm_px`` beyond the PSF, ``d_wave_A`` per pixel)."""

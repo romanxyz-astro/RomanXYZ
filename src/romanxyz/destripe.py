@@ -78,6 +78,60 @@ def remove_channel_stripes(img, good=None, n_channels: int = 32, min_pixels: int
     return img - model, model
 
 
+def _highpass(r, enough, window):
+    """r minus its running median over the usable entries (interpolated over the unusable ones); 0 where unusable."""
+
+    from scipy.ndimage import median_filter
+
+    idx = np.flatnonzero(enough)
+    if idx.size < max(5, window // 2):
+        return np.zeros_like(r)
+    smooth = np.interp(np.arange(r.size), idx, median_filter(r[idx], size=int(window), mode="nearest"))
+    return np.where(enough, r - smooth, 0.0)
+
+
+def remove_channel_stripes_highpass(img, good=None, n_channels: int = 32, window: int = 65, min_pixels: int = 20,
+                                    offsets: bool = True):
+    """High-pass 1/f (v0.4): per readout channel, the row medians minus their running median along the columns
+    (``window`` rows), plus one robust offset per channel relative to the detector; returns ``(clean, model)``.
+
+    The per-row median of :func:`remove_channel_stripes` takes the light of a large galaxy or bright-star halo that
+    reaches beyond the source mask as a stripe and over-subtracts it in channel-wide boxes with straight edges (and
+    leaves rows with < ``min_pixels`` usable pixels uncorrected); a halo is smooth over hundreds of rows, so the running
+    median keeps it while the row-to-row 1/f stripes are removed.  In grism frames (dispersion along the columns) a
+    spectrum's continuum is smooth along the columns too."""
+
+    img = np.asarray(img, float)
+    good = np.isfinite(img) if good is None else np.asarray(good, bool)
+    model = np.zeros_like(img)
+    edges = channel_edges(img.shape[1], n_channels)
+    offs = []
+    for c0, c1 in zip(edges[:-1], edges[1:]):
+        block = np.ma.masked_array(img[:, c0:c1], mask=~good[:, c0:c1])
+        med = _clipped_median(block, axis=1)
+        enough = (~block.mask).sum(axis=1) >= min_pixels
+        model[:, c0:c1] = _highpass(np.where(enough, med, np.nan), enough, window)[:, None]
+        offs.append(float(np.ma.median(block)) if (~block.mask).any() else np.nan)
+    if offsets and np.isfinite(offs).any():
+        ref = np.nanmedian(offs)
+        for (c0, c1), o in zip(zip(edges[:-1], edges[1:]), offs):
+            if np.isfinite(o):
+                model[:, c0:c1] += o - ref
+    return img - model, model
+
+
+def remove_column_stripes_highpass(img, good=None, window: int = 65, min_pixels: int = 100):
+    """Column pass of the high-pass 1/f (direct images only): column medians minus their running median along x."""
+
+    img = np.asarray(img, float)
+    good = np.isfinite(img) if good is None else np.asarray(good, bool)
+    block = np.ma.masked_array(img, mask=~good)
+    med = _clipped_median(block, axis=0)
+    enough = (~block.mask).sum(axis=0) >= min_pixels
+    hp = _highpass(np.where(enough, med, np.nan), enough, window)
+    return img - hp[None, :], np.broadcast_to(hp[None, :], img.shape).copy()
+
+
 def remove_column_stripes(img, good=None, min_pixels: int = 100):
     """Subtract each column's clipped median (direct images only); returns ``(clean, model)``."""
 
@@ -90,15 +144,23 @@ def remove_column_stripes(img, good=None, min_pixels: int = 100):
     return img - model, model
 
 
-def destripe(img, good=None, n_channels: int = 32, columns: bool = False, mask_cfg: dict | None = None):
-    """Channel row stripes, then (optionally) column stripes, with sources masked; returns ``(clean, model, note)``."""
+def destripe(img, good=None, n_channels: int = 32, columns: bool = False, mask_cfg: dict | None = None,
+             method: str = "median", window: int = 65):
+    """Channel row stripes, then (optionally) column stripes, with sources masked; returns ``(clean, model, note)``.
+
+    ``method``: ``median`` (per-row median per channel, the SAPPHIRES recipe) or ``highpass`` (v0.4: only the
+    row-to-row / column-to-column part, :func:`remove_channel_stripes_highpass`; keeps large galaxy halos)."""
 
     mask_cfg = mask_cfg or {}
     ok = stripe_mask(img, good, **mask_cfg)
-    clean, model = remove_channel_stripes(img, ok, n_channels)
-    note = f"1/f: row stripes removed per readout channel ({n_channels})"
+    hp = str(method).lower() == "highpass"
+    if hp:
+        clean, model = remove_channel_stripes_highpass(img, ok, n_channels, window=int(window))
+    else:
+        clean, model = remove_channel_stripes(img, ok, n_channels)
+    note = f"1/f: row stripes removed per readout channel ({n_channels}{', high-pass %d rows' % int(window) if hp else ''})"
     if columns:
-        clean, cmodel = remove_column_stripes(clean, ok)
+        clean, cmodel = (remove_column_stripes_highpass(clean, ok, window=int(window)) if hp else remove_column_stripes(clean, ok))
         model = model + cmodel
         note += " + column stripes"
     return clean, model, note

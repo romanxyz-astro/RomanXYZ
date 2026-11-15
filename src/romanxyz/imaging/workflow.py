@@ -3,7 +3,10 @@
 Steps, each resumable:
 
 ``prepare``     read the direct rate image (fitting the WCS from truth for the
-                Wang et al. sims) and subtract a two-pass Background2D.
+                Wang et al. sims) and subtract a two-pass Background2D (v0.3 options: a
+                source mask grown with source size, optionally the deep-mosaic segmentation
+                projected back, and an order-2 surface per SCA; then the detector-fixed
+                dot / string / streak map from the per-SCA detector stacks, applied as NaN).
 ``astrometry``  DAOStarFinder + reference-catalog match; the solved shift and
                 rotation are written per ``pair_key`` and applied to the
                 prepared direct image (the grism step applies them to the
@@ -29,7 +32,7 @@ from ..io import read_exposure, write_exposure
 from ..parallel import map_workers
 from ..status import error_note, status_row, write_status
 
-VALID_STEPS = ["prepare", "astrometry", "catalog", "mosaic", "all"]
+VALID_STEPS = ["prepare", "astrometry", "catalog", "mosaic", "catalog-mosaic", "all"]
 
 
 def truth_path(value) -> str:
@@ -42,7 +45,7 @@ def truth_path(value) -> str:
 
 
 def imaging_dirs(output_dir: Path) -> dict[str, Path]:
-    return {name: output_dir / name for name in ("prepared", "astrometry", "catalogs", "mosaics", "plots", "status")}
+    return {name: output_dir / name for name in ("prepared", "astrometry", "catalogs", "mosaics", "masks", "plots", "status")}
 
 
 def run_imaging_group(group_manifest, output_root, config: dict, step: str = "all", run: bool = True,
@@ -78,6 +81,7 @@ def run_imaging_group(group_manifest, output_root, config: dict, step: str = "al
             "cfg": cfg,
             "wcs_from_truth": bool(config.get("simulation", {}).get("wcs_from_truth", True)),
             "asdf": dict(config.get("asdf", {})),
+            "sca": int(row["sca"]),
         }
         for row, key in zip(direct, keys)
     ]
@@ -91,8 +95,31 @@ def run_imaging_group(group_manifest, output_root, config: dict, step: str = "al
                    if art.get("common_hot_pixels", True) else recurring_hot_pixel_files(direct, dirs["prepared"], art, config, kind="direct"))
             for task in tasks:
                 task["hot_mask"] = hot.get(int(direct[direct["filepath"] == task["filepath"]]["sca"][0]))
+        smask = dict(cfg.get("background", {}).get("source_mask", {}))
+        deep = None
+        if smask.get("enabled", False) and smask.get("deep_mosaic"):
+            from .srcmask import build_deep_mask
+
+            mosaics = smask["deep_mosaic"] if isinstance(smask["deep_mosaic"], (list, tuple)) else [smask["deep_mosaic"]]
+            base = Path(smask.get("deep_mask") or dirs["masks"] / "deep_mask.npy")
+            deep = []
+            for k, mos in enumerate(mosaics):       # one per band: the bands' pointings differ
+                path = base if len(mosaics) == 1 else base.with_name(f"{base.stem}_{Path(str(mos)).stem.split('_')[0]}.npy")
+                deep.append(str(build_deep_mask(mos, path, smask, n_workers=n_workers)))
+                rows.append(status_row("deep-mask", str(mos), deep[-1], "completed", "grown deep-mosaic segmentation"))
+        for task in tasks:
+            task["deep_mask"] = deep
         for out in map_workers(_prepare_worker, tasks, n_workers):
             rows.append(status_row("prepare", out["input"], out["output"], out["status"], out["notes"]))
+        ds = dict(art.get("detector_stack", {}))
+        if art.get("enabled", False) and ds.get("enabled", False):
+            maps = detector_artifact_files(direct, tasks, dirs["masks"], ds, deep, n_workers=n_workers, overwrite=overwrite)
+            for sca, (path, info) in sorted(maps.items()):
+                rows.append(status_row("detector-artifacts", f"SCA{sca:02d}", path, "completed",
+                                       ", ".join(f"{k}={v}" for k, v in info.items() if k.endswith("_px") or k == "n_clusters")))
+            app = [(t["prepared"], maps[t["sca"]][0]) for t in tasks if t["sca"] in maps and Path(t["prepared"]).exists()]
+            for (prep, _), n in zip(app, map_workers(_apply_map_worker, app, n_workers)):
+                rows.append(status_row("detector-artifacts-apply", prep, prep, "completed", f"{n} px masked"))
 
     offsets_path = dirs["astrometry"] / "astrometry_offsets.ecsv"
     if step in ("astrometry", "all"):
@@ -118,6 +145,9 @@ def run_imaging_group(group_manifest, output_root, config: dict, step: str = "al
             repeat_detections(merged, detection_frames(direct, dirs["prepared"], dirs["catalogs"], merged.meta.get("detection_band")),
                               match_arcsec=float(cfg.get("merge_radius_arcsec", 0.25)), edge_pix=float(rc.get("edge_pix", 8.0)),
                               min_cover=int(rc.get("min_cover", 3)), min_fraction=float(rc.get("min_fraction", 0.25)))
+        ds = dict(cfg.get("artifacts", {}).get("detector_stack", {}))
+        if ds.get("enabled", False) and len(merged):
+            add_artifact_flags(merged, direct, dirs, ds)
         merged.write(catalog_path, format="ascii.ecsv", overwrite=True)
         from .catalog import merge_thumbnails
 
@@ -138,11 +168,25 @@ def run_imaging_group(group_manifest, output_root, config: dict, step: str = "al
         try:
             paths = build_mosaics(prepared, dirs["mosaics"], n_workers=n_workers, scale_arcsec=mos_cfg.get("pixel_scale_arcsec"),
                                   preview_bin=int(mos_cfg.get("preview_bin", 8)), overwrite=overwrite,
-                                  meta={"group": group_id})
+                                  meta={"group": group_id}, combine=str(mos_cfg.get("combine", "mean")),
+                                  clip={"min_n": mos_cfg.get("clip_min_n", 5), "nsig": mos_cfg.get("clip_sigma", 3.0),
+                                        "frac": mos_cfg.get("clip_frac", 0.1), "tile": mos_cfg.get("clip_tile", 1024),
+                                        "cache_dir": mos_cfg.get("cache_dir")})
             rows.append(status_row("mosaic", f"{len(prepared)} prepared exposures", dirs["mosaics"], "completed",
                                    f"bands {', '.join(paths)}"))
         except Exception as exc:  # noqa: BLE001
             rows.append(status_row("mosaic", f"{len(prepared)} prepared exposures", dirs["mosaics"], "error", error_note(exc)))
+
+    cm_cfg = dict(cfg.get("catalog_mosaic", {}))
+    if step == "catalog-mosaic" or (step == "all" and cm_cfg.get("enabled", False)):
+        # v0.4: positions of bright/saturated sources and forced photometry from the band mosaics (.mosaic_phot)
+        from .mosaic_phot import refine_catalog
+
+        try:
+            note = refine_catalog(catalog_path, dirs["mosaics"], dirs["prepared"], cm_cfg)
+            rows.append(status_row("catalog-mosaic", str(dirs["mosaics"]), catalog_path, "completed", note))
+        except Exception as exc:  # noqa: BLE001
+            rows.append(status_row("catalog-mosaic", str(dirs["mosaics"]), catalog_path, "error", error_note(exc)))
 
     write_status(rows, dirs["status"] / "imaging_status.ecsv")
     return {"group_id": group_id, "dirs": dirs, "catalog": catalog_path, "offsets": offsets_path, "status": rows}
@@ -162,13 +206,110 @@ def _prepare_worker(task: dict) -> dict:
     try:
         exposure = read_exposure(task["filepath"], wcs_from_truth=task["wcs_from_truth"], asdf_options=task.get("asdf"))
         notes = mask_artifacts(exposure, dict(task["cfg"].get("artifacts", {})), task.get("hot_mask"))
-        model, sub = background_subtract(exposure.sci, task["cfg"].get("background", {}))
+        bcfg = dict(task["cfg"].get("background", {}))
+        big = None
+        smask = dict(bcfg.get("source_mask", {}))
+        if smask.get("enabled", False):
+            from .srcmask import own_grown_mask, project_deep_mask
+
+            good = np.isfinite(exposure.sci)
+            seg_img = exposure.sci
+            nch = int(bcfg.get("one_over_f_channels", 0) or 0)
+            if nch > 0 or bcfg.get("one_over_f_columns", False):
+                # segment a destriped copy: on the raw frame the 1/f stripes (strong in F146) are segmented and grown
+                # into most of the detector, and the 1/f fit below is then left with too few pixels
+                from ..destripe import destripe
+
+                seg_img, _, _ = destripe(exposure.sci - np.nanmedian(exposure.sci[good]), good=good, n_channels=max(nch, 1),
+                                         columns=bool(bcfg.get("one_over_f_columns", False)),
+                                         method=str(bcfg.get("one_over_f_method", "median")),
+                                         window=int(bcfg.get("one_over_f_window", 65)))
+            own = own_grown_mask(seg_img, good, smask)
+            big = own.copy()
+            for dm in task.get("deep_mask") or []:
+                big |= project_deep_mask(dm, exposure.wcs.celestial, exposure.sci.shape)
+            notes.append(f"grown source mask {100 * own.mean():.1f}% (own) / {100 * big.mean():.1f}% (+ deep) of the detector")
+        model, sub = background_subtract(exposure.sci, bcfg, extra_mask=big, stripe_mask=None if big is None else own)
         exposure.sci = sub.astype(np.float32)
-        notes.append(f"Background2D subtracted (median level {np.nanmedian(model):.4f} e-/s)")
+        notes.append(f"{'2-D polynomial background' if bcfg.get('method') == 'poly' else 'Background2D'} subtracted "
+                     f"(median level {np.nanmedian(model):.4f} e-/s)")
         write_exposure(exposure, out, history=notes)
         return {"input": task["filepath"], "output": str(out), "status": "completed", "notes": "; ".join(notes)}
     except Exception as exc:  # noqa: BLE001 - recorded in the status table
         return {"input": task["filepath"], "output": str(out), "status": "error", "notes": error_note(exc)}
+
+
+def _apply_map_worker(task):
+    from astropy.io import fits
+
+    from .artifacts import apply_artifact_map
+
+    return apply_artifact_map(task[0], fits.getdata(task[1]))
+
+
+def _detector_stack_task(task):
+    import json
+
+    from astropy.io import fits
+
+    from .artifacts import classify_detector_stack, detector_stack
+
+    stack, fixed, bad, npt = detector_stack(task["frames"], task["cfg"])
+    amap, info = classify_detector_stack(stack, fixed, task["cfg"], task["regions"], bad=bad)
+    info["n_pointings"], info["n_exposures"] = npt, len(task["frames"])
+    hdr = fits.Header()
+    hdr["BITS"] = ("1 dot, 2 string, 4 streak, 8 cold", "detector artifact classes")
+    fits.HDUList([fits.PrimaryHDU(amap, hdr), fits.ImageHDU(stack, name="STACK"),
+                  fits.ImageHDU(fixed.astype(np.uint8), name="FIXED")]).writeto(task["out"], overwrite=True)
+    Path(task["out"]).with_suffix(".json").write_text(json.dumps(info, indent=1, default=float))
+    return task["sca"], task["out"], info
+
+
+def detector_artifact_files(direct: Table, tasks: list, out_dir: Path, ds: dict, deep_mask=None, n_workers: int = 1,
+                            overwrite: bool = False) -> dict:
+    """Detector-fixed dot / string / streak map per SCA (:mod:`.artifacts`) from the prepared direct exposures of
+    all bands, ``<out_dir>/artifacts_SCAxx.fits`` (+ ``.json`` summary); ``{sca: (path, info)}``."""
+
+    import json
+
+    from .artifacts import cluster_pointings
+
+    pt = cluster_pointings(direct["ra_center"], direct["dec_center"], float(ds.get("pointing_tol_deg", 0.005)))
+    by_path = {str(r["filepath"]): int(p) for r, p in zip(direct, pt)}
+    cfg = {k: v for k, v in ds.items() if k not in ("enabled", "regions")}
+    out, todo = {}, []
+    for sca in sorted({t["sca"] for t in tasks}):
+        path = Path(out_dir) / f"artifacts_SCA{sca:02d}.fits"
+        frames = [{"path": t["prepared"], "pointing": by_path[t["filepath"]], "deep_mask": deep_mask}
+                  for t in tasks if t["sca"] == sca and Path(t["prepared"]).exists()]
+        if len(frames) < 3:
+            continue
+        if path.exists() and path.with_suffix(".json").exists() and not overwrite:
+            out[sca] = (str(path), json.loads(path.with_suffix(".json").read_text()))
+            continue
+        regions = [r for r in ds.get("regions", []) or [] if int(r.get("sca", -1)) == sca]
+        todo.append({"sca": sca, "frames": frames, "cfg": cfg, "regions": regions, "out": str(path)})
+    # ~3 GB per SCA (all exposures of the SCA in memory)
+    for sca, path, info in map_workers(_detector_stack_task, todo, max(1, min(int(n_workers), int(ds.get("max_workers", 9))))):
+        out[sca] = (path, info)
+    return out
+
+
+def add_artifact_flags(merged: Table, direct: Table, dirs: dict, ds: dict) -> Table:
+    """``artifact_flag`` (uint8, bits 1 dot / 2 string / 4 streak): the source's radius (``flag_radius_scale`` x
+    flux_radius, ``flag_min_radius``..``flag_max_radius`` px) overlaps a masked artifact region in any direct exposure
+    covering it.  In place; IDs unchanged."""
+
+    from .artifacts import artifact_flags
+
+    maps = {int(p.stem[-2:]): str(p) for p in Path(dirs["masks"]).glob("artifacts_SCA??.fits")}
+    frames = [(str(dirs["prepared"] / (Path(str(r["filepath"])).stem + "_bkgsub.fits")), int(r["sca"])) for r in direct]
+    fr = np.asarray(merged["flux_radius"], float) if "flux_radius" in merged.colnames else np.zeros(len(merged))
+    radius = np.clip(float(ds.get("flag_radius_scale", 2.0)) * np.nan_to_num(fr, nan=0.0), float(ds.get("flag_min_radius", 3.0)),
+                     float(ds.get("flag_max_radius", 50.0)))
+    merged["artifact_flag"] = artifact_flags(merged["RA"], merged["DEC"], radius, frames, maps)
+    merged.meta["artifact_flag"] = "bits: 1 detector dot (group), 2 string, 4 streak/claw, 8 cold pixel; within the source radius in any covering exposure"
+    return merged
 
 
 def recurring_hot_pixel_files(table: Table, out_dir: Path, art: dict, config: dict, kind: str) -> dict:

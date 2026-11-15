@@ -468,7 +468,8 @@ def _template_gain(F, ivar, no_credit=None, robust=None):
 
 
 def score_redshifts(wave_A, num, den2, cover, good, noise_scale: float, sigma_k_px: float, peaks_px,
-                    edge_A: float = 500.0, phot: PhotPrior | None = None, z_max: float = 12.0, max_modes: int = 8):
+                    edge_A: float = 500.0, phot: PhotPrior | None = None, z_max: float = 12.0, max_modes: int = 8,
+                    close_sigma_px: float | None = None):
     """Every redshift mode the detected peaks allow, best first, with posteriors.
 
     ``peaks_px`` are (fractional) pixel positions of the detected features.
@@ -484,7 +485,15 @@ def score_redshifts(wave_A, num, den2, cover, good, noise_scale: float, sigma_k_
     Returns a list of dicts (``z``, ``anchor``, ``logpost``, ``gain``,
     ``nuisance_gain``, ``p``, ``ln_prior_line``, ``ln_photz``, ``ln_break``,
     ``model_snr`` and ``meas_snr`` per in-band line, ``n_lines``), normalised
-    so the ``p`` of the returned modes sum to one.
+    so the ``p`` of the returned modes sum to one; each also carries
+    ``modes_all`` (every kept mode: ``z``, ``anchor``, ``ln_data``,
+    ``ln_prior``, ``ln_photz``, ``ln_break``, ``n_lines``, ``explains``: bitmask of the peaks, in the order of
+    ``peaks_px``, that the mode explains -- claimed, its seed, or within :data:`NEAR_PEAK_FWHM` of a claimed one).
+
+    ``close_sigma_px``: the kernel sigma that sets the :data:`CLOSE_PAIR_FWHM` reach (default ``sigma_k_px``).  With
+    a kernel broadened for the source's morphology the reach stays that of the line-spread function: the broad
+    kernel already absorbs an extended line's shoulders, and a reach of 3 broadened FWHM would deny the [OIII]4959
+    partner (13 px from 5007 at z = 1.8) any credit while a nuisance line still collects it in full.
     """
 
     wave_A = np.asarray(wave_A, float)
@@ -551,7 +560,7 @@ def score_redshifts(wave_A, num, den2, cover, good, noise_scale: float, sigma_k_
         return (msnr[:, :, None] * resp).sum(1) >= 0.5 * pk_snr[None, :]  # (n_h, n_p)
 
     ssn0 = np.where(meas, nm / np.sqrt(np.where(d2 > 0, d2, np.inf)) / noise_scale, -np.inf)
-    close = np.abs(xpix[:, :, None] - xpix[:, None, :]) <= CLOSE_PAIR_FWHM * 2.3548 * sigma_k_px
+    close = np.abs(xpix[:, :, None] - xpix[:, None, :]) <= CLOSE_PAIR_FWHM * 2.3548 * (close_sigma_px or sigma_k_px)
     no_credit = (close & (ssn0[:, None, :] > ssn0[:, :, None]) & meas[:, None, :]).any(2)
     at_peak = (np.abs(dx) <= 1.5 + LINE_SHIFT_PX).any(2)
     weak = ~at_peak | edge_zone
@@ -579,6 +588,10 @@ def score_redshifts(wave_A, num, den2, cover, good, noise_scale: float, sigma_k_
     sep = np.abs(peaks_px[:, None] - peaks_px[None, :]) <= NEAR_PEAK_FWHM * 2.3548 * sigma_k_px
     near_claimed = (claimed[:, None, :] & sep[None, :, :]).any(2)
     unclaimed &= ~near_claimed
+    # the peaks each hypothesis explains (claimed, its seed, or structure of a claimed feature), as a bitmask over
+    # ``peaks_px`` in the order given (post/zbest.py: a strong, clean, on-trace peak must be explained)
+    explained = ~unclaimed
+    explains = (explained[:, :62].astype(np.int64) << np.arange(min(len(peaks_px), 62), dtype=np.int64)).sum(1)
     nuis_gain = (np.maximum(pk_snr**2 - 2 * NUISANCE_COST, 0.0)[None, :] * unclaimed).sum(1)
     brighter = unclaimed & (pk_snr[None, :] > msnr.max(1)[:, None])
     nuis_gain -= 2 * NUISANCE_BRIGHTER_COST * brighter.sum(1)
@@ -618,6 +631,17 @@ def score_redshifts(wave_A, num, den2, cover, good, noise_scale: float, sigma_k_
     lp = logpost[kept]
     p = np.exp(lp - lp.max())
     p /= p.sum()
+    # every kept mode with its log terms apart (SAPPHIRES ``modes_all``), so a new photo-z / size prior or a
+    # recalibrated line prior can be applied later without refitting (post/zbest.py):
+    # logpost = ln_data + ln_prior + ln_photz + ln_break
+    with np.errstate(invalid="ignore"):
+        nl = np.sum((msnr >= 3.0) & (np.nan_to_num(ssnr, nan=-1.0) >= 3.0) & meas, axis=1)
+    modes_all = {
+        "z": z_seed[kept].astype(float), "anchor": [str(LINE_ALIAS.get(anchors[i], anchors[i])) for i in kept],
+        "ln_data": (0.5 * (gain[kept] + nuis_gain[kept])).astype(float), "ln_prior": ln_line[kept].astype(float),
+        "ln_photz": np.asarray(ln_pz)[kept].astype(float), "ln_break": np.asarray(ln_brk)[kept].astype(float),
+        "n_lines": nl[kept].astype(int), "explains": explains[kept].astype(np.int64),
+    }
     out = []
     for j, i in enumerate(kept[:max_modes]):
         inb = np.where(meas[i])[0]
@@ -628,7 +652,8 @@ def score_redshifts(wave_A, num, den2, cover, good, noise_scale: float, sigma_k_
             "n_unclaimed": int(unclaimed[i].sum()),
             "model_snr": {LINE_ALIAS.get(names[k], names[k]): float(msnr[i, k]) for k in inb},
             "meas_snr": {LINE_ALIAS.get(names[k], names[k]): float(ssnr[i, k]) for k in inb},
-            "n_lines": int(np.sum((msnr[i, inb] >= 3.0) & (ssnr[i, inb] >= 3.0))),
+            "n_lines": int(np.sum((msnr[i, inb] >= 3.0) & (ssnr[i, inb] >= 3.0))), "explains": int(explains[i]),
+            "modes_all": modes_all,
         })
     return out
 
@@ -697,6 +722,9 @@ class LineIdResult:
     meas_snr: dict = field(default_factory=dict)
     flags: list = field(default_factory=list)
     modes: list = field(default_factory=list)
+    modes_all: dict = field(default_factory=dict)  # every kept mode, log terms apart (score_redshifts)
+    peaks: list = field(default_factory=list)      # the seed peaks [(wave_A, snr)], strongest first (modes' ``explains`` bits)
+    sigma_px: float = np.nan                       # matched-filter kernel sigma (pixels of the 1-D spectrum)
 
     @property
     def ambiguous(self) -> bool:
@@ -704,13 +732,19 @@ class LineIdResult:
 
 
 def identify_spectrum(wave_um, flam, elam, phot: PhotPrior | None = None, detect_snr: float = 4.0,
-                      spatial_fwhm_px: float | None = None, max_peaks: int = 6) -> LineIdResult:
+                      spatial_fwhm_px: float | None = None, max_peaks: int = 6,
+                      morph_fwhm_A: float | None = None) -> LineIdResult:
     """Detect emission lines in a (continuum-subtracted) 1-D spectrum and identify the redshift.
 
     ``flam``/``elam`` in any common unit.  The matched filter's noise is
     calibrated on the data (correlated noise from resampling), peaks narrower
     than the line-spread function and peaks at the band edges are rejected, and
     the six strongest seed :func:`score_redshifts`.
+
+    ``morph_fwhm_A``: the source's extent along the dispersion beyond the PSF, as a line FWHM in Angstrom
+    (:func:`romanxyz.post.lines.morph_fwhm_A`); the matched filter's kernel is then the line-spread function and
+    this added in quadrature (an extended source's lines are broader than the LSF: a point-source kernel splits
+    them into several peaks and measures them on their cores).  None or 0: the point-source kernel.
     """
 
     out = LineIdResult()
@@ -719,7 +753,12 @@ def identify_spectrum(wave_um, flam, elam, phot: PhotPrior | None = None, detect
         out.flags.append("low_coverage")
         return out
     d_wave = float(np.median(np.diff(wave_A)))
-    sig_px = float(np.median(instrumental_sigma_A(wave_A[good], d_wave, spatial_fwhm_px)) / d_wave)
+    sig_A = float(np.median(instrumental_sigma_A(wave_A[good], d_wave, spatial_fwhm_px)))
+    sig_lsf_px = sig_A / d_wave
+    if morph_fwhm_A is not None and np.isfinite(morph_fwhm_A) and morph_fwhm_A > 0:
+        sig_A = float(np.hypot(sig_A, morph_fwhm_A / 2.3548))
+    sig_px = sig_A / d_wave
+    out.sigma_px = sig_px
     snr = matched_filter_snr(flam, elam, good, sig_px)
     narrow = matched_filter_snr(flam, elam, good, 0.5)
 
@@ -751,8 +790,10 @@ def identify_spectrum(wave_um, flam, elam, phot: PhotPrior | None = None, detect
     pk = pk[order]
     num, den2, cover = matched_filter_parts(flam, elam, good, sig_px)
     phot = phot or PhotPrior()
-    modes = score_redshifts(wave_A, num, den2, cover, good, out.noise_scale, sig_px, _subpixel_peaks(snr, pk),
-                            edge_A=EDGE_REJECT_UM * 1e4, phot=phot)
+    pk_sub = _subpixel_peaks(snr, pk)
+    out.peaks = [(float(np.interp(x, np.arange(len(wave_A)), wave_A)), float(snr[i])) for x, i in zip(pk_sub, pk)]
+    modes = score_redshifts(wave_A, num, den2, cover, good, out.noise_scale, sig_px, pk_sub,
+                            edge_A=EDGE_REJECT_UM * 1e4, phot=phot, close_sigma_px=sig_lsf_px)
     if not modes:
         out.flags.append("no_hypothesis")
         return out
@@ -763,6 +804,7 @@ def identify_spectrum(wave_um, flam, elam, phot: PhotPrior | None = None, detect
     if len(modes) > 1:
         out.z_second, out.anchor_second, out.p_second = modes[1]["z"], modes[1]["anchor"], modes[1]["p"]
     out.modes = modes
+    out.modes_all = modes[0].get("modes_all", {})
     if out.ambiguous:
         out.flags.append("ambiguous")
     return out

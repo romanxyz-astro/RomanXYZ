@@ -194,6 +194,42 @@ def test_tracecal_per_exposure_constants_and_failed_frames(tmp_path):
     assert TraceOffsets.read(path, apply=False).for_frame("f01_cal_prep.fits").get(1) == (0.0, 0.0)
 
 
+def test_tracecal_small_field_constants_carry_the_visit_offset(tmp_path):
+    """A good base model (small field) but a visit-wide pointing offset (here +1.4 px dx / +1.1 px dy),
+    two exposures per SCA 0.4 px apart across the dispersion.  The applied per-exposure constants must carry the
+    offset (they were measured relative to the unapplied field, ~0, and shrunk to the 0.05 px floor)."""
+
+    from astropy.table import Table
+
+    from romanxyz.grism.trace import TraceOffsets
+
+    rng = np.random.default_rng(8)
+    ns = 60
+    frames = np.repeat(["e0_cal", "e1_cal"], ns)
+    shift = np.repeat([0.2, -0.2], ns)                                   # exposure-to-exposure: -0.4 px
+    x, y = rng.uniform(0, 4088, 2 * ns), rng.uniform(0, 4088, 2 * ns)
+    dx = 1.4 + shift + 0.2 * (x / 4088 - 0.5) + rng.normal(0, 0.3, x.size)
+    dy = 1.1 - 1.4 + rng.normal(0, 1.0, x.size)                          # measured dy carries the -1.4 px estimator bias
+    gate = {"max_rms_pix": 15.0, "min_keep_fraction": 0.4, "min_sources": 3, "min_apply_pix": 5.0, "max_rms_dx_pix": 3.0}
+    sol, fs = tracecal.solve_sca_frames(x, y, dx, dy, frames, gate)
+    assert sol["status"] == "small"
+    assert fs["e0_cal"][0] == pytest.approx(1.6, abs=0.12) and fs["e1_cal"][0] == pytest.approx(1.2, abs=0.12)
+    assert fs["e0_cal"][1] == pytest.approx(1.1, abs=0.3) and fs["e1_cal"][1] == pytest.approx(1.1, abs=0.3)
+    path = tmp_path / "trace_offsets.ecsv"
+    Table(rows=[(4, *sol["dx"][:3], sol["dx_rms"], *sol["dy"][:3], sol["dy_rms"], 2 * ns, sol["n_used_dy"], sol["n_measured_dy"],
+                 sol["dy_sigma"], sol["dy_sigma_raw"], sol["status"])],
+          names=["sca", "dx_c0", "dx_cx", "dx_cy", "dx_rms", "dy_c0", "dy_cx", "dy_cy", "dy_rms", "n_sources", "n_used_dy",
+                 "n_measured_dy", "dy_sigma", "dy_sigma_raw", "status"]).write(path, format="ascii.ecsv")
+    Table(rows=[(f, 4, *v) for f, v in fs.items()], names=["frame", "sca", "dx", "dy", "n_used", "status"]
+          ).write(path.with_name("trace_offsets_frames.ecsv"), format="ascii.ecsv")
+    off = TraceOffsets.read(path)
+    got = [off.for_frame(f"{f}_prep.fits").get(4, 1000.0, 3000.0) for f in ("e0_cal", "e1_cal")]
+    assert np.mean([g[0] for g in got]) == pytest.approx(1.4, abs=0.1) and np.mean([g[1] for g in got]) == pytest.approx(1.1, abs=0.3)
+    # a 3 px offset across the dispersion is not "small": the field is applied
+    big, _ = tracecal.solve_sca_frames(x, y, dx + 1.6, dy, frames, gate)
+    assert big["status"] in trace.APPLIED_STATUSES
+
+
 def test_trace_offsets_apply_reject_and_sigma_only(tmp_path):
     from astropy.table import Table
 
@@ -335,6 +371,79 @@ def test_roll_check_statuses():
     assert roll_consistency([_frame(lam)])[1]["status"] == "single"
     assert roll_consistency([_frame(None), _frame(None)])[1]["status"] == "none"
     assert roll_consistency([_frame(9700.0), _frame(None)])[1]["status"] == "none"   # band-edge zone is not tested
+
+
+def test_roll_check_judges_rolls_not_single_exposures():
+    """With roll groups, one exposure that misses the line among many of its roll is not "missing"; a roll that
+    does not see the line at all still is."""
+
+    from romanxyz.grism.rollcheck import roll_consistency
+
+    lam = 14000.0
+    fl = [_frame(lam)] + [_frame(lam, amp=50.0) for _ in range(6)] + [_frame(None)]
+    assert roll_consistency(fl)[1]["status"] == "missing"                          # per exposure (v0.1)
+    assert roll_consistency(fl, groups=[list(range(8))])[1]["status"] == "ok"
+    fl2 = [_frame(lam) for _ in range(4)] + [_frame(None) for _ in range(3)]
+    assert roll_consistency(fl2, groups=[[0, 1, 2, 3], [4, 5, 6]])[1]["status"] == "missing"
+    per, s = roll_consistency([_frame(lam), _frame(lam, shift_px=12.9), _frame(lam, shift_px=12.9)], groups=[[0], [1, 2]])
+    assert s["status"] == "shift" and s["max_shift_pix"] == pytest.approx(12.9, abs=0.5)
+
+
+def test_line_ranking_penalises_contamination_and_keeps_top3():
+    """score_eff = score x (1 - contam_frac); contaminated / contam-edge lines rank last; distinct z only."""
+
+    from astropy.table import Table
+
+    c = [{"z": 1.0, "score": 30.0, "contam_frac": 0.6, "contam_edge": False},     # a contamination residual
+         {"z": 1.3, "score": 12.0, "contam_frac": 0.05, "contam_edge": False},    # the real line
+         {"z": 1.3005, "score": 11.0, "contam_frac": 0.05, "contam_edge": False}, # same z, other anchor: dropped
+         {"z": 0.7, "score": 20.0, "contam_frac": 0.1, "contam_edge": True},
+         {"z": 2.2, "score": 8.0, "contam_frac": 0.0, "contam_edge": False}]
+    r = line_search.rank_candidates([dict(x) for x in c])
+    assert [x["z"] for x in r] == [1.3, 2.2, 0.7] and [x["rank"] for x in r] == [1, 2, 3]
+    assert r[0]["score_eff"] == pytest.approx(12.0 * 0.95)
+    r = line_search.rank_candidates([dict(x) for x in c], {"demote_contaminated": False, "n_candidates": 2})
+    assert [x["z"] for x in r] == [0.7, 1.0]                   # 20 x 0.9 = 18 > 30 x 0.4 = 12 > 12 x 0.95
+    r = line_search.rank_candidates([dict(x) for x in c], {"demote_contaminated": False, "contam_penalty": False})
+    assert r[0]["z"] == 1.0                                    # v0.1: the raw score wins
+    t = Table({"ID": [1, 1, 1, 2], "rank": [1, 2, 3, 1], "score": [5.0, 9.0, 1.0, 3.0], "z": [1.3, 1.0, 2.0, 0.5]})
+    best = line_search.best_per_source(t)
+    assert list(best["ID"]) == [1, 2] and list(best["z"]) == [1.3, 0.5]
+    t.remove_column("rank")
+    assert list(line_search.best_per_source(t)["z"]) == [1.0, 0.5]       # tables without rank: highest score
+
+
+def test_line_search_chunk_rows_top3(monkeypatch):
+    """The workflow's line-search rows: up to three ranked candidates per source, one row each, in the
+    line_candidates column order (rank 1 the clean line, not the brighter contaminated one)."""
+
+    from romanxyz.grism import workflow
+
+    wave = np.arange(9600.0, 19500.0, 10.0)
+    flux = np.zeros_like(wave)
+    for c, a in ((13000.0, 12.0), (16400.0, 6.0)):              # a contaminated feature and a clean line
+        flux += a * np.exp(-0.5 * ((wave - c) / 9.2) ** 2)
+    contam = np.where(np.abs(wave - 13000.0) < 150, 2.0, 0.0)
+    total = flux + 1.0 + contam
+    err = np.full_like(wave, 0.3)
+    monkeypatch.setattr(line_search, "read_1d_spectrum", lambda path, est: (wave, flux, err, total, contam, np.zeros_like(wave)))
+    rows = workflow._line_search_chunk((["x/extract1d/spec_1d_g_GRISM_ID42_comb.dat"], "optimal", 500.0, {}))
+    assert len(rows) == 2 and all(len(r) == 17 for r in rows) and [r[2] for r in rows] == [1, 2]
+    assert rows[0][0] == 42 and rows[0][5] == pytest.approx(16400.0, abs=5) and rows[1][13] > 0.3
+
+
+def test_contamination_edge_flag():
+    """A line where a neighbour's trace starts (a step in the contamination model), or under much brighter
+    contamination, is flagged; one on smooth, weak contamination is not."""
+
+    wave = np.arange(10000.0, 11000.0, 10.0)
+    line = np.exp(-0.5 * ((wave - 10500.0) / 10.0) ** 2)
+    flat = np.full_like(wave, 0.2)
+    step = np.where(wave > 10520.0, 2.0, 0.0)
+    assert not line_search.contamination_edge(wave, line, flat, 10500.0)
+    assert line_search.contamination_edge(wave, line, step, 10500.0)
+    assert line_search.contamination_edge(wave, line, np.full_like(wave, 4.0), 10500.0)
+    assert not line_search.contamination_edge(wave, line, step, 10200.0)             # far from the step
 
 
 def test_line_search_ignores_band_edges(monkeypatch):
@@ -787,21 +896,6 @@ def test_extract_memmapped_err_plane_matches_weights(tmp_path):
     assert not extract2d._is_complete(cut) and not extract2d._is_complete(tmp_path / "missing.fits")
 
 
-def test_trace_diagnostics_decomposition():
-    import importlib.util
-
-    from pathlib import Path
-
-    spec = importlib.util.spec_from_file_location("trace_diagnostics", Path(__file__).parents[1] / "scripts" / "trace_diagnostics.py")
-    td = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(td)
-    d = td.decompose([3.0, 0.0, -8.0, 0, 0, 0], [2.0, 8.0, 0.0, 0, 0, 0])      # rotation: dx = -t v, dy = t u
-    assert d["rotation_like"] and not d["scale_like"] and d["curv_dx"] < 1e-9 and d["linear_dy"] == pytest.approx(8.0)
-    d = td.decompose([0, 0, 0, 6.0, 0, 0], [0] * 6)                           # pure curvature along u
-    assert d["curv_dx"] == pytest.approx(1.5) and td.bin_of(d["curv_dx"]) == "1-3" and td.bin_of(np.nan) == "n/a"
-    assert td.roll_groups({"a": 359.6, "b": 0.3, "c": 90.0, "d": 90.5})["a"] == td.roll_groups({"a": 359.6, "b": 0.3, "c": 90.0, "d": 90.5})["b"]
-
-
 def test_repeat_confirmation(tmp_path):
     """A source seen in 3 of 3 covering frames is confirmed, one seen once is not, one covered twice is exempt."""
 
@@ -834,25 +928,6 @@ def test_repeat_confirmation(tmp_path):
     repeat_detections(merged, frames, edge_pix=2.0, min_cover=3, min_fraction=0.25)
     assert list(merged["n_cover"]) == [3, 3, 2] and list(merged["n_det"]) == [3, 1, 1]
     assert list(merged["repeat_confirmed"]) == [True, False, True]
-
-
-def test_trace_diagnostics_model_comparison():
-    import importlib.util
-    from pathlib import Path
-
-    spec = importlib.util.spec_from_file_location("trace_diagnostics", Path(__file__).parents[1] / "scripts" / "trace_diagnostics.py")
-    td = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(td)
-    rng = np.random.default_rng(5)
-    n = 900
-    u, v = rng.uniform(0, 1, n), rng.uniform(0, 1, n)
-    frames = np.array([f"e{i % 9}" for i in range(n)])
-    jitter = {f"e{i}": rng.normal(0, 1.0) for i in range(9)}
-    val = 3 + 8 * u - 5 * v + 2 * u * v + np.array([jitter[f] for f in frames]) + rng.normal(0, 0.2, n)
-    m = td.fit_models(u, v, val, frames)
-    assert m["Q+E"] < 0.5 * m["Q"] and m["Q+E"] == pytest.approx(0.2, rel=0.3)
-    groups = np.array([0 if i % 9 < 5 else 1 for i in range(n)])
-    assert td.roll_field_difference(u, v, val - np.array([jitter[f] for f in frames]), groups) < 0.3
 
 
 def test_smoothed_poisson_err_removes_weight_bias():
@@ -889,3 +964,13 @@ def test_contamination_background_match_and_refine_cap():
     assert abs(np.median(removed) - 0.02) < 0.004              # the step takes the glow out of the model as well
     c = np.array([1.0, 3.0, 4.0])
     assert spectrum_factor(np.linspace(1.0, 1.9, 50), c).max() > 5    # the kind of fit the cap replaces
+
+
+def test_guide_flag_bits():
+    from romanxyz.metadata import GUIDE_UNGUIDED, GUIDE_WIM_ON_SPECTRAL, guide_flag
+
+    assert guide_flag("grism", "WSM-TRACK") == 0
+    assert guide_flag("direct", "WIM-TRACK") == 0
+    assert guide_flag("grism", "WIM-TRACK") == GUIDE_WIM_ON_SPECTRAL
+    assert guide_flag("grism", "unguided") == GUIDE_UNGUIDED
+    assert guide_flag("direct", "") == 0

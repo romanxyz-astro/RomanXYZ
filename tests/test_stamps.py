@@ -163,6 +163,11 @@ def test_targets_from_line_search(tmp_path):
     t = Table({"ID": [1, 1, 2, 3], "z": [1.0, 2.0, 0.5, 0.7], "score": [1.0, 3.0, 2.0, 5.0], "clean": [True, True, True, False]})
     t.write(tmp_path / "c.ecsv", format="ascii.ecsv")
     assert stampmod.stamp_targets(None, tmp_path / "c.ecsv") == {1: 2.0, 2: 0.5}
+    # top-n tables: the rank-1 candidate, if clean (a clean rank 2 does not replace an unclean rank 1)
+    t["rank"] = [1, 2, 1, 1]
+    t["clean"] = [True, True, False, True]
+    t.write(tmp_path / "r.ecsv", format="ascii.ecsv")
+    assert stampmod.stamp_targets(None, tmp_path / "r.ecsv") == {1: 1.0, 3: 0.7}
 
 
 def test_psf_resampling_is_centred_and_odd():

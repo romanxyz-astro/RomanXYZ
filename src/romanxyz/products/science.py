@@ -113,10 +113,9 @@ def broad_line_candidates(group: Path, candidates: Table, min_snr: float = 15.0,
     """Broad lines (intrinsic FWHM in ``fwhm_kms``, :func:`intrinsic_fwhm_kms`) on a compact source's own
     continuum (observed EW in ``ew_A``: features with no continuum under them are contaminants -- order 0,
     ghost arcs), line-shaped, in every exposure, off scattered light."""
-    t = candidates.copy()
-    t.sort("score", reverse=True)
-    _, first = np.unique(np.asarray(t["ID"]), return_index=True)
-    t = t[np.sort(first)]
+    from ..grism.line_search import best_per_source
+
+    t = best_per_source(candidates)                   # the rank-1 candidate of each source
     r50 = np.asarray(t["flux_radius"], float) if "flux_radius" in t.colnames else np.zeros(len(t))
     t["fwhm_kms"] = intrinsic_fwhm_kms(t["fwhm_A"], t["center_A"], np.nan_to_num(r50))
     sel = (t["snr"] >= min_snr) & (np.nan_to_num(t["fwhm_kms"]) >= fwhm_kms[0]) & (np.nan_to_num(t["fwhm_kms"]) <= fwhm_kms[1]) & \
@@ -143,7 +142,7 @@ def broad_line_candidates(group: Path, candidates: Table, min_snr: float = 15.0,
     keep = []
     for r in t:
         try:
-            with fits.open(spec2d_of(group, r["file"]), memmap=False) as h:
+            with fits.open(spec2d_of(group, r["file"]), memmap=True, lazy_load_hdus=True) as h:
                 ex = exposure_line_flux(h, float(r["center_A"]))
                 shape = line_shape(h, float(r["center_A"]), r50_pix=float(r["flux_radius"]) if "flux_radius" in t.colnames else None,
                                    fwhm_A=float(r["fwhm_A"]), max_outer=max_outer)
@@ -207,7 +206,7 @@ def rotation_curves(group: Path, emitters: Table, catalog: Table, out: Path, n: 
     rows, picked = [], []
     for _, r, c, align, elong in cands:
         try:
-            with fits.open(spec2d_of(group, r["file"]), memmap=False) as h:
+            with fits.open(spec2d_of(group, r["file"]), memmap=True, lazy_load_hdus=True) as h:
                 line = np.asarray(h["LINE2D"].data, float)
                 wave = (h["LINE2D"].header["wave_1"] + np.arange(line.shape[1]) * h["LINE2D"].header["d_wave"]) * 1e4
         except Exception:  # noqa: BLE001
@@ -287,10 +286,9 @@ def oiii_halpha_pairs(group: Path, candidates: Table, catalog: Table, min_snr: f
     from .emitters import line_on_trace, line_shape
 
     cat = {int(r["ID"]): r for r in catalog}
-    t = candidates.copy()
-    t.sort("score", reverse=True)
-    _, first = np.unique(np.asarray(t["ID"]), return_index=True)
-    t = t[np.sort(first)]
+    from ..grism.line_search import best_per_source
+
+    t = best_per_source(candidates)                   # the rank-1 candidate of each source
     t = t[(np.asarray(t["z"], float) > z_range[0] - 0.05) & (np.asarray(t["z"], float) < z_range[1] + 0.05)]
     if "order0" in t.colnames:
         t = t[~np.asarray(t["order0"], bool)]
@@ -335,7 +333,7 @@ def oiii_halpha_pairs(group: Path, candidates: Table, catalog: Table, min_snr: f
         r50 = float(c["flux_radius"])
         ok = True
         try:
-            with fits.open(path, memmap=False) as h:
+            with fits.open(path, memmap=True, lazy_load_hdus=True) as h:
                 for lam in (lo, lh):
                     ex = exposure_line_flux(h, lam)
                     off, _ = line_on_trace(h, lam)
@@ -449,7 +447,7 @@ def oiii_halpha_figure(group: Path, pairs: Table, catalog: Table, out: Path, n: 
         c = cat[int(r["ID"])]
         z = float(r["z"])
         g = outer[k].subgridspec(2, 4, width_ratios=[1.25, 4.2, 1.5, 1.5], height_ratios=[1, 1.5], wspace=0.25, hspace=0.08)
-        with fits.open(spec2d_of(group, r["file"]), memmap=False) as h:
+        with fits.open(spec2d_of(group, r["file"]), memmap=True, lazy_load_hdus=True) as h:
             L = np.nan_to_num(np.asarray(h["LINE2D"].data, float))
             wl = h["LINE2D"].header["wave_1"] + np.arange(L.shape[1]) * h["LINE2D"].header["d_wave"]
             st, sign, sca = _direct_strip_frame(group, h, float(c["RA"]), float(c["DEC"]), stamp_half,
@@ -561,7 +559,7 @@ def rotation_companion_figure(group: Path, pairs: Table, catalog: Table, out: Pa
         c = cat[int(r["ID"])]
         z = float(r["z"])
         g = outer[k].subgridspec(1, 4, width_ratios=[1.0, 1.25, 1.25, 1.6], wspace=0.32)
-        with fits.open(spec2d_of(group, r["file"]), memmap=False) as h:
+        with fits.open(spec2d_of(group, r["file"]), memmap=True, lazy_load_hdus=True) as h:
             L = np.asarray(h["LINE2D"].data, float)
             Wt = np.asarray(h["WHT2D"].data, float)
             wl = (h["LINE2D"].header["wave_1"] + np.arange(L.shape[1]) * h["LINE2D"].header["d_wave"]) * 1e4

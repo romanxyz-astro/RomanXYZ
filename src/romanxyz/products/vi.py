@@ -16,7 +16,7 @@ import numpy as np
 from astropy.io import fits
 from astropy.table import Table
 from astropy.wcs import WCS
-from ..grism.extract2d import frame_header
+from ..grism.extract2d import frame_header, frame_indices
 
 #: lines labelled on VI pages (vacuum rest wavelength, A): display name
 LABEL_LINES = {
@@ -116,7 +116,7 @@ def vi_page(group, entries, out, direct_group=None, zoom: float = 0.0, dpi: int 
         lam_line = float(ent["center_A"]) / 1e4 if ent.get("center_A") is not None and np.isfinite(ent.get("center_A")) else None
         z = float(ent["z"]) if ent.get("z") is not None and np.isfinite(ent.get("z")) else None
         h = fits.open(f2)
-        nexp = sum(1 for x in h if x.name.startswith("LINE2D-") and x.name[7:].isdigit())
+        nexp = len(frame_indices(h))
         bands = embedded_bands(h)
         aligned = bool(bands)
         inner = outer[k].subgridspec(nexp + 2, 3 if aligned else 2, width_ratios=[1, 0.34, 5.5] if aligned else [1, 5.5],

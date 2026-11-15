@@ -16,7 +16,9 @@ def main():
     ap.add_argument("--tol", type=float, default=0.005, help="|dz|/(1+z) tolerance")
     args = ap.parse_args()
     g = Path(args.group_dir)
-    cand = Table.read(g / "grism/line_search/line_candidates.ecsv")
+    from romanxyz.grism.line_search import best_per_source
+
+    cand = best_per_source(Table.read(g / "grism/line_search/line_candidates.ecsv"))   # rank 1 per source
     truth = Table.read(g / "imaging/catalogs/direct_catalog_truth.ecsv")
     j = join(cand, truth, keys="ID")
     j = j[(j["truth_id"] > 0) & (~j["truth_star"])]

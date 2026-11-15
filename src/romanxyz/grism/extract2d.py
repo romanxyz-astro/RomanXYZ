@@ -33,10 +33,13 @@ from .contamination import relative_error2_of
 
 _STATE: dict = {}
 
-#: Grism frames kept resident per worker (SCI, ERR->WHT, DQ, EMLINE at 4088^2 ~ 270 MB each).
-# > the frames of any one source (a combined group puts 80+ grism exposures on a source): a smaller LRU evicts the
-# very frame needed next when a source's frames are cycled.  Entries are memory maps + a compact contamination table.
-FRAME_CACHE_MAX_ENTRIES = 256
+#: Grism frames kept open per worker (LRU; ``extraction.frame_cache_frames``).  Entries are memory maps (plus the
+# frame's contamination-spectra table, memory-mapped from the plane cache), so a worker's resident size grows with
+# the pages it has touched in every open frame: the bound keeps it at a few hundred MB.  A source on more frames
+# than this re-opens them, which is cheap with the plane cache (memory maps; header and WCS are kept separately).
+FRAME_CACHE_FRAMES = 24
+#: Frame headers + celestial WCS kept per worker (small; building a WCS costs ~30 ms).
+FRAME_META_MAX_ENTRIES = 2048
 SOURCES_PER_TASK = 64
 
 
@@ -258,7 +261,10 @@ def extract_2d_sources(source_lists: dict[str, Path], catalog, output_dir, confi
     """Extract and coadd 2-D spectra for every source that lands on at least one grism frame.
 
     ``frame_info`` maps each grism file to ``{"roll": deg}``; frames are coadded
-    per roll angle as well as all together.
+    per roll as well as all together, a roll being the frames whose sky dispersion
+    direction at the source agrees within ``config.roll_group_tol_deg``
+    (:func:`roll_groups`; the telescope roll only when a frame has no WCS).
+    Each worker keeps ``config.frame_cache_frames`` frames open (:func:`_load_frame`).
 
     ``plane_cache``: first write each frame's planes transposed (``<grism>/extract2d_cache``, ~0.3 GB per frame), so
     a trace -- a strip of ~20 detector columns along y -- is contiguous on disk instead of spanning ~900 full rows;
@@ -303,7 +309,7 @@ def extract_2d_sources(source_lists: dict[str, Path], catalog, output_dir, confi
              "continuum_cfg": continuum_cfg or {}, "continuum_mode": str((continuum_cfg or {}).get("mode", "trace")),
              "zeropoint_ab": zeropoint_ab, "astrometry_sigma_pix": float(getattr(config, "astrometry_sigma_pix", 0.0)),
              "frame_info": {str(k): dict(v) for k, v in (frame_info or {}).items()}, "sed_uncertainty": float(sed_uncertainty),
-             "thumbnails": thumbnails}
+             "thumbnails": thumbnails, "frame_cache_max": int(getattr(config, "frame_cache_frames", FRAME_CACHE_FRAMES))}
     if n_workers <= 1 or len(tasks) <= 1:
         _init_worker(state)
         for task in tasks:
@@ -357,6 +363,10 @@ def _build_plane_cache(task: dict) -> str:
             save("contam", ch[0].data if ch[0].data is not None else ch[1].data, np.float32)
             if "ERR" in ch:
                 save("contam_err", ch["ERR"].data, np.float32)
+    if _spectra_path(path).exists():          # the contamination spectra as arrays: memory-mapped, not parsed per open
+        spectra = _ContamSpectra(_spectra_path(path))
+        for name in _ContamSpectra.FIELDS:
+            np.save(out / f"spectra_{name}.npy", getattr(spectra, name))
     done.touch()
     return "built"
 
@@ -387,6 +397,7 @@ def _init_worker(state: dict):
 
     _STATE = dict(state)
     _STATE["frame_cache"] = OrderedDict()
+    _STATE["frame_meta"] = OrderedDict()
     _STATE["trace_model"] = build_trace_model(state["trace_config"])
     _STATE["sensitivity"] = Sensitivity(state["sens_config"])
     from .contamination import load_thumbnails
@@ -422,6 +433,21 @@ class _TransposedView:
 class _ContamSpectra:
     """``*_contam_spectra.ecsv`` as sorted arrays (``.get(ID, default)`` -> ``(morph, coeffs or None, eps2)``, as
     :func:`read_contam_spectra`) -- a few bytes per source instead of a Python tuple + array each."""
+
+    FIELDS = ("ids", "morph", "refined", "eps2", "coef")
+
+    @classmethod
+    def from_cache(cls, cache: Path):
+        """The arrays :func:`_build_plane_cache` saved (``spectra_<field>.npy``), memory-mapped."""
+
+        self = cls.__new__(cls)
+        for name in cls.FIELDS:
+            f = cache / f"spectra_{name}.npy"
+            try:
+                setattr(self, name, np.load(f, mmap_mode="r"))
+            except ValueError:               # an empty array cannot be memory-mapped
+                setattr(self, name, np.load(f))
+        return self
 
     def __init__(self, path):
         from astropy.table import Table
@@ -464,7 +490,9 @@ def _open_cached_planes(path, cache: Path):
         return None
     if not use_image_emline:
         planes["line"] = None
-    if _spectra_path(path).exists():
+    if (cache / "spectra_ids.npy").exists():
+        planes["spectra"] = _ContamSpectra.from_cache(cache)
+    elif _spectra_path(path).exists():
         planes["spectra"] = _ContamSpectra(_spectra_path(path))
     return planes, []
 
@@ -495,7 +523,9 @@ def _open_frame_planes(path, contam_path):
 
 def _load_frame(path: str) -> dict:
     """One grism frame's planes, memory-mapped (only the pixels a source samples are read; the OS page cache is
-    shared by all workers), kept in a small LRU of open files."""
+    shared by all workers), kept in an LRU of ``frame_cache_max`` open frames (``extraction.frame_cache_frames``).
+    The frame's header and celestial WCS are kept in a larger LRU of their own, so a re-opened frame does not
+    rebuild its WCS."""
 
     cache = _STATE["frame_cache"]
     if path in cache:
@@ -505,11 +535,20 @@ def _load_frame(path: str) -> dict:
     if _STATE.get("cache_dir"):
         opened = _open_cached_planes(path, Path(_STATE["cache_dir"]) / Path(path).stem)
     cache[path] = opened or _open_frame_planes(path, _contam_path(path))
-    while len(cache) > FRAME_CACHE_MAX_ENTRIES:
+    meta = _STATE.setdefault("frame_meta", OrderedDict())
+    planes = cache[path][0]
+    if path in meta:
+        meta.move_to_end(path)
+        planes["header"], planes["_wcs"] = meta[path]
+    else:
+        meta[path] = (planes["header"], _frame_wcs(planes))
+        while len(meta) > FRAME_META_MAX_ENTRIES:
+            meta.popitem(last=False)
+    while len(cache) > max(int(_STATE.get("frame_cache_max", FRAME_CACHE_FRAMES)), 1):
         _, (_, files) = cache.popitem(last=False)
         for f in files:
             f.close()
-    return cache[path][0]
+    return planes
 
 
 def _worker(task: dict) -> list[dict]:
@@ -854,20 +893,41 @@ def _coadd(fits_list, wave_sample):
     return combined, W, coverage, np.nan_to_num(covx), np.nan_to_num(covl), arr_w
 
 
-def roll_groups(rolls, tol_deg: float = 0.5) -> list[list[int]]:
-    """Frame indices grouped by roll angle (angles within ``tol_deg`` are one roll), in order of first appearance."""
+def roll_groups(angles, tol_deg: float = 2.0) -> list[list[int]]:
+    """Frame indices grouped by angle (deg, on the circle), in order of first appearance.
 
-    groups: list[tuple[float, list[int]]] = []
-    for idx, roll in enumerate(rolls):
-        r = float(roll) if roll is not None and np.isfinite(roll) else np.nan
-        for ref, members in groups:
-            same = (np.isnan(r) and np.isnan(ref)) or abs(((r - ref) + 180.0) % 360.0 - 180.0) <= tol_deg
-            if same:
-                members.append(idx)
-                break
-        else:
-            groups.append((r, [idx]))
-    return [members for _, members in groups]
+    The sorted angles are split wherever two neighbours are more than ``tol_deg`` apart (single linkage, so the
+    grouping does not depend on the frame order); NaN angles form one group.  extract2d groups by the sky dispersion
+    direction at the source (``PA_DISP``): the telescope roll of a frame carries a per-SCA offset (of order a degree)
+    and drifts across a mosaic (meridian convergence), which split one roll into several.
+    """
+
+    a = np.array([np.nan if x is None else float(x) for x in angles], float)
+    label = np.full(a.size, -1)
+    finite = np.flatnonzero(np.isfinite(a))
+    if finite.size:
+        v = a[finite] % 360.0
+        order = np.argsort(v, kind="stable")
+        s = v[order]
+        cut = np.diff(np.r_[s, s[0] + 360.0]) > float(tol_deg)     # the gap after each sorted angle (last: wrap-around)
+        cid = np.r_[0, np.cumsum(cut[:-1])]
+        if not cut[-1]:                                              # no gap across 0/360: the last run joins the first
+            cid[cid == cid[-1]] = 0
+        label[finite[order]] = cid
+    groups: dict = {}
+    for i, lab in enumerate(label):
+        groups.setdefault(int(lab), []).append(i)
+    return list(groups.values())
+
+
+def dispersion_angles(meta) -> list[float]:
+    """The angle each frame is grouped by (:func:`roll_groups`): ``pa_disp`` at the source when every frame has one,
+    else the telescope ``roll``."""
+
+    pa = np.array([float(m.get("pa_disp", np.nan)) for m in meta], float)
+    if pa.size and np.all(np.isfinite(pa)):
+        return pa.tolist()
+    return [float(m.get("roll", np.nan)) for m in meta]
 
 
 def _combine_2d_source(source_id, source_row, frames, config):
@@ -882,7 +942,15 @@ def _combine_2d_source(source_id, source_row, frames, config):
 
     The same coadd is made for the frames of each roll angle
     (``<PLANE>-ROLL<r>`` extensions); with ``save_frames`` every frame is also
-    kept on its native sampling (``<PLANE>-<i>``).
+    kept on its native sampling (``<PLANE>-<i>``).  Rolls are the groups of
+    :func:`roll_groups` on the sky dispersion direction at the source
+    (``pa_disp``, tolerance ``roll_group_tol_deg``); the -ROLL<r> coadds,
+    ``ALIGNROLL_*``, STATS ``roll_index`` and the roll check share them.
+
+    HDU order (header ``HDUORDER = META_FIRST``): primary, coadd planes, STATS,
+    ``DIRECT_/ALIGN_/ALIGNROLL_`` cut-outs, every ``WAVE-k`` (with the
+    exposure's metadata, :func:`frame_header`), every ``DQ2D-k``, the -ROLL<r>
+    coadds, then the per-exposure planes, exposure by exposure.
     """
 
     from astropy.io import fits
@@ -894,12 +962,14 @@ def _combine_2d_source(source_id, source_row, frames, config):
     n_frames = len(frames["fits"])
     meta = frames.get("meta") or [{} for _ in range(n_frames)]
     rolls = [m.get("roll", np.nan) for m in meta]
-    groups = roll_groups(rolls)
+    angles = dispersion_angles(meta)
+    roll_tol = float(getattr(config, "roll_group_tol_deg", 2.0))
+    groups = roll_groups(angles, roll_tol)
     roll_of = {idx: r for r, members in enumerate(groups) for idx in members}
     combined, W, coverage, covx, covl, arr_w = _coadd(frames["fits"], wave_sample)
     from .rollcheck import roll_consistency
 
-    line_check, roll_summary = roll_consistency(frames["fits"], getattr(config, "roll_check", None))
+    line_check, roll_summary = roll_consistency(frames["fits"], getattr(config, "roll_check", None), groups=groups)
 
     from .background import SCATTERED_LIGHT
 
@@ -929,6 +999,7 @@ def _combine_2d_source(source_id, source_row, frames, config):
     hdu.header["DEC0"] = (float(source_row["DEC"]), "source Dec [deg]")
     hdu.header["N_coadd"] = (n_frames, "Number of coadded frames")
     hdu.header["N_ROLL"] = (len(groups), "Number of roll angles (-ROLL<r> coadds)")
+    hdu.header["ROLLTOL"] = (roll_tol, "rolls: PA_DISP within this is one roll [deg]")
     hdu.header["ROLLCHK"] = (roll_summary["status"], "exposures agree on the lines: ok/shift/missing/offtrace/none/single")
     hdu.header["ROLLSHFT"] = (_card_value(roll_summary["max_shift_pix"]), "max |line shift| between exposures [pix]")
     hdu.header["ROLLREF"] = (int(roll_summary["ref"]), "reference exposure of the line check (-1: none)")
@@ -970,21 +1041,44 @@ def _combine_2d_source(source_id, source_row, frames, config):
     extended = is_extended(source_row, config)
     hdu.header["EXTENDED"] = (extended, "r50 >= EXTMINR: per-roll coadds, all per-exposure planes, stamps")
     hdu.header["EXTMINR"] = (float(getattr(config, "extended_min_flux_radius", 0.0)), "extended-source r50 limit [pix]")
-    hdus = [hdu, *coadd_hdus(combined, W, coverage, covx, covl), fits.BinTableHDU(stats, name="STATS")]
+    save_frames = bool(getattr(config, "save_frames", True))
+    hdu.header["NFRAMEHD"] = (n_frames if save_frames else 0, "exposures with per-exposure HDUs (WAVE-k, k=0..n-1)")
+    hdu.header["HDUORDER"] = ("META_FIRST", "WAVE-k (+ exposure metadata), DQ2D-k before the planes")
+    roll_hdus = []
     for r, members in enumerate(groups if extended else []):
         planes, Wr, cov_r, cx_r, cl_r, _ = _coadd([frames["fits"][i] for i in members], wave_sample)
-        roll_hdus = coadd_hdus(planes, Wr, cov_r, cx_r, cl_r, suffix=f"-ROLL{r}", what=f"roll {r}")
-        for h in roll_hdus:
-            h.header["ROLL"] = (_card_value(rolls[members[0]]), "roll angle of this coadd [deg]")
+        part = coadd_hdus(planes, Wr, cov_r, cx_r, cl_r, suffix=f"-ROLL{r}", what=f"roll {r}")
+        pa = np.array([angles[i] for i in members], float)
+        for h in part:
+            h.header["ROLL"] = (_card_value(rolls[members[0]]), "roll angle of this coadd's first frame [deg]")
+            h.header["PA_DISP"] = (_card_value(_circular_mean(pa)), "mean grouping angle (PA_DISP) of the frames [deg]")
             h.header["FRAMES"] = (",".join(map(str, members)), "frame indices in this coadd")
-        hdus.extend(roll_hdus)
+        roll_hdus.extend(part)
+    # Readers that walk the exposures (line search, ownership, selection) open lazily and need only the headers,
+    # WAVE-k and DQ2D-k: those come first and contiguous, the large per-exposure planes last.
+    hdus = [hdu, *coadd_hdus(combined, W, coverage, covx, covl), fits.BinTableHDU(stats, name="STATS")]
     hdus.extend(direct_cutout_hdus(source_row, frames, meta, groups if extended else [],
                                    _STATE.get("mosaics") if "_STATE" in globals() else None,
                                    int(config.trace_aperture_pix), half=int(getattr(config, "direct_cutout_half", 25))))
-    if getattr(config, "save_frames", True):
+    frame_hdus = []
+    if save_frames:
         keep = None if extended else (*tuple(getattr(config, "compact_frame_planes", ("LINE2D", "WHT2D", "DQ2D"))), "WAVE")
-        hdus.extend(_frame_hdus(frames, keep))
+        frame_hdus = _frame_hdus(frames, keep)
+    small = ("WAVE-", "DQ2D-")
+    for prefix in small:
+        hdus.extend(h for h in frame_hdus if h.name.startswith(prefix))
+    hdus.extend(roll_hdus)
+    hdus.extend(h for h in frame_hdus if not h.name.startswith(small))
     return fits.HDUList(hdus)
+
+
+def _circular_mean(deg) -> float:
+    deg = np.asarray(deg, float)
+    deg = deg[np.isfinite(deg)]
+    if not deg.size:
+        return np.nan
+    r = np.deg2rad(deg)
+    return float(np.degrees(np.arctan2(np.sin(r).mean(), np.cos(r).mean())) % 360.0)
 
 
 def is_extended(source_row, config) -> bool:
@@ -1000,19 +1094,60 @@ def is_extended(source_row, config) -> bool:
     return bool(np.isfinite(r) and r >= limit)
 
 
-def frame_indices(h) -> list[int]:
-    """Exposure indices ``k`` of the per-exposure extensions (``WAVE-k``) of a 2-D product."""
+def frame_count(h) -> int:
+    """Number of exposures with per-exposure extensions (``WAVE-k`` for k = 0 .. n-1), from the primary header only.
 
-    return sorted(int(x.name[5:]) for x in h if x.name.startswith("WAVE-") and x.name[5:].isdigit())
+    Readers of the 2-D products should loop ``for k in range(frame_count(h))`` on a file opened with
+    ``memmap=True, lazy_load_hdus=True`` and look the extensions up by name (:func:`frame_hdu`): products written
+    with ``HDUORDER = META_FIRST`` hold every WAVE-k (with the exposure metadata) and DQ2D-k before the large
+    per-exposure planes, so such a reader never touches those.  ``len(h)``, iterating over ``h`` or ``name in h``
+    for a missing name read every header in the file.  ``NFRAMEHD`` is written by the current extract2d; older
+    products fall back to ``N_COADD`` (their frames were saved unless ``save_frames`` was off, which
+    :func:`frame_hdu` tolerates).
+    """
+
+    hdr = h[0].header
+    for key in ("NFRAMEHD", "N_COADD"):
+        if key in hdr:
+            return int(hdr[key] or 0)
+    ks = [int(x.name[5:]) for x in h if x.name.startswith("WAVE-") and x.name[5:].isdigit()]   # not an extract2d product
+    return max(ks) + 1 if ks else 0
+
+
+def frame_hdu(h, name: str, k):
+    """Extension ``<name>-<k>``, or None if the product has none (finding that out reads every header: look up only
+    planes the product keeps -- compact sources, header ``EXTENDED = F``, keep ``compact_frame_planes`` + WAVE)."""
+
+    try:
+        return h[f"{name}-{int(k)}"]
+    except (KeyError, IndexError):
+        return None
+
+
+def frame_indices(h) -> list[int]:
+    """Exposure indices ``k`` of the per-exposure extensions (``WAVE-k``) of a 2-D product (from the primary header;
+    older products without per-exposure HDUs give those that exist)."""
+
+    n = frame_count(h)
+    if n and h[0].header.get("NFRAMEHD") is None and frame_hdu(h, "WAVE", 0) is None:
+        return []                                                  # an older product written without save_frames
+    return list(range(n))
 
 
 def frame_header(h, k):
-    """Exposure ``k``'s metadata header (X0, Y0, SCA, DATAPATH, ROLL, PA_DISP, JAC11..22): on ``SPEC2D-k``, or on
-    ``LINE2D-k`` for compact sources (which keep no per-exposure SPEC2D); None if absent."""
+    """Exposure ``k``'s metadata header (X0, Y0, SCA, DATAPATH, ROLL, PA_DISP, JAC11..22), or None.
 
-    for name in (f"SPEC2D-{k}", f"LINE2D-{k}"):
-        if name in h and "DATAPATH" in h[name].header:
-            return h[name].header
+    On ``WAVE-k`` (current products, one of the small extensions at the front of the file); older products carry
+    it on ``SPEC2D-k``, or on ``LINE2D-k`` for compact sources (which keep no per-exposure SPEC2D)."""
+
+    wave = frame_hdu(h, "WAVE", k)
+    if wave is not None and "DATAPATH" in wave.header:
+        return wave.header
+    names = ("SPEC2D", "LINE2D") if h[0].header.get("EXTENDED", True) else ("LINE2D", "SPEC2D")
+    for name in names:
+        x = frame_hdu(h, name, k)
+        if x is not None and "DATAPATH" in x.header:
+            return x.header
     return None
 
 
@@ -1105,14 +1240,15 @@ def _frame_hdus(frames, keep=None):
     out = []
     meta = frames.get("meta") or [{} for _ in frames["fits"]]
     names = [n for n in FRAME_EXTENSIONS if keep is None or n in keep]
-    meta_on = "SPEC2D" if "SPEC2D" in names else "LINE2D"      # the exposure's metadata header (frame_header)
+    # the exposure's metadata header (frame_header): on WAVE-k, and as before on SPEC2D-k (LINE2D-k when compact)
+    meta_on = ("WAVE", "SPEC2D" if "SPEC2D" in names else "LINE2D")
     for idx, hdul in enumerate(frames["fits"]):
         for name in names:
             if name not in hdul:
                 continue
             h = hdul[name].copy()
             h.header["EXTNAME"] = f"{name}-{idx}"
-            if name == meta_on:
+            if name in meta_on:
                 h.header["X0"] = hdul[0].header["x0"]
                 h.header["Y0"] = hdul[0].header["y0"]
                 h.header["SCA"] = int(frames["scas"][idx])

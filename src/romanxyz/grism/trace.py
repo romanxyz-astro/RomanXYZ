@@ -97,7 +97,9 @@ class TraceOffsets:
 
         ``apply=False`` keeps only the wavelength errors (``dy_sigma_raw``, what the
         uncorrected model is off by) and no correction.  SCAs the calibration
-        ``rejected`` or found ``small`` get no correction and their raw error either way.
+        ``rejected`` get no correction and their raw error either way; ``small`` SCAs get no field but their
+        exposures' constants, which tracecal measures from the raw star offsets there (the SCA's mean offset
+        included: a visit-wide pointing offset is corrected even where the model needs no field).
         """
 
         if not path or not Path(path).exists():
@@ -331,7 +333,7 @@ class OpticalModelTrace(TraceModel):
     """Trace from the roman_disperser optical model (order 1 by default).
 
     ``model_path`` may contain ``{sca}`` (e.g. ``..._SCA{sca}.yaml``): one model file per SCA, each in
-    roman_disperser's format (an in-flight rebuild fitted SCA by SCA, see RomanXYZ_cal ``--per-sca``).
+    roman_disperser's format (e.g. an in-flight model rebuilt SCA by SCA).
     """
 
     name = "optical_model"

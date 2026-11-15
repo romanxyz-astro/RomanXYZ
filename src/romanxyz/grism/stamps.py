@@ -31,8 +31,8 @@ import numpy as np
 
 from .. import __version__
 from .contamination import add_local, load_thumbnails
-from .extract2d import (_card_value, _copy_source_row_to_header, own_source_model, position_sigma_pix, read_contam_spectra,
-                        roll_groups, sky_orientation, trace_continuum, trace_jacobian)
+from .extract2d import (_card_value, _copy_source_row_to_header, dispersion_angles, own_source_model, position_sigma_pix,
+                        read_contam_spectra, roll_groups, sky_orientation, trace_continuum, trace_jacobian)
 from .line_search import LINES
 
 #: Vacuum rest wavelengths (A) of lines a stamp can be centred on.
@@ -49,7 +49,8 @@ def stamp_output_path(output_dir, target: str, source_id) -> Path:
 
 
 def stamp_targets(targets_path=None, line_candidates=None) -> dict[int, float]:
-    """``{ID: z}`` from a target table (columns ``ID``, ``z``) or the best clean line-search candidate per ID."""
+    """``{ID: z}`` from a target table (columns ``ID``, ``z``) or the line-search's best candidate per ID (rank 1),
+    when clean."""
 
     from astropy.table import Table
 
@@ -59,6 +60,10 @@ def stamp_targets(targets_path=None, line_candidates=None) -> dict[int, float]:
     if line_candidates is None or not Path(line_candidates).exists():
         return {}
     t = Table.read(line_candidates, format="ascii.ecsv")
+    if "rank" in t.colnames:                # top-n candidates per source: the best (rank 1), if clean
+        from .line_search import best_per_source
+
+        t = best_per_source(t)
     if "clean" in t.colnames:
         t = t[np.asarray(t["clean"], bool)]
     best: dict[int, tuple[float, float]] = {}
@@ -291,14 +296,17 @@ def make_stamps(source_id: str, z: float, source_row: dict, frames: list[dict], 
     zp = float(cfg.get("zeropoint_ab", 26.435))
     sigma_pos = position_sigma_pix(source_row, float(cfg.get("astrometry_sigma_pix", 0.0)))
     lines = [ln for ln in cfg.get("lines", ["Halpha"]) if ln in STAMP_LINES]
+    fheaders = [fits.getheader(f["grism_file"], "SCI") for f in frames]
+    orients = [sky_orientation(h, float(f["x0"]), float(f["y0"])) for h, f in zip(fheaders, frames)]
+    # rolls as in extract2d: grouped by the sky dispersion direction at the source
+    angles = dispersion_angles([{"pa_disp": o["pa_disp"], "roll": float(f.get("roll", np.nan))} for o, f in zip(orients, frames)])
     roll_index = {}
-    for r, group in enumerate(roll_groups([float(f.get("roll", np.nan)) for f in frames], float(cfg.get("roll_tol_deg", 0.5)))):
+    for r, group in enumerate(roll_groups(angles, float(cfg.get("roll_tol_deg", 2.0)))):
         roll_index.update({k: r for k in group})
     stamps = []
     for i, frame in enumerate(frames):
         sca, x0, y0 = int(frame["sca"]), float(frame["x0"]), float(frame["y0"])
-        fheader = fits.getheader(frame["grism_file"], "SCI")
-        orient = sky_orientation(fheader, x0, y0)
+        fheader, orient = fheaders[i], orients[i]
         own_data = {"header": fheader, "spectra": read_contam_spectra(
             Path(frame["grism_file"]).with_name(Path(frame["grism_file"]).name.replace("_prep.fits", "_contam_spectra.ecsv")))}
         own_model, own_eps2 = own_source_model(source_id, source_row, frame, own_data, trace_model=trace_model, sens=sens,
@@ -364,8 +372,11 @@ def make_stamps(source_id: str, z: float, source_row: dict, frames: list[dict], 
     return {"stamps": stamps}
 
 
-def quicklook(stamps: list[dict], tol_deg: float = 0.5) -> list[dict]:
-    """Per (line, roll angle): stamps shifted to put the line centre on the central pixel, inverse-variance averaged."""
+def quicklook(stamps: list[dict], tol_deg: float = 2.0) -> list[dict]:
+    """Per (line, roll): stamps shifted to put the line centre on the central pixel, inverse-variance averaged.
+
+    Rolls are the stamps' ``roll_index`` (:func:`make_stamps`: grouped by the dispersion direction at the source);
+    stamps without one are grouped by their ``pa_disp`` within ``tol_deg``."""
 
     from scipy.ndimage import shift
 
@@ -373,7 +384,14 @@ def quicklook(stamps: list[dict], tol_deg: float = 0.5) -> list[dict]:
     for line in sorted({s["meta"]["line"] for s in stamps}):
         sel = [s for s in stamps if s["meta"]["line"] == line]
         rolls = [s["meta"]["roll"] for s in sel]
-        for r_index, group in enumerate(roll_groups(rolls, tol_deg)):
+        if all(int(s["meta"].get("roll_index", -1)) >= 0 for s in sel):
+            by_roll: dict = {}
+            for k, s in enumerate(sel):
+                by_roll.setdefault(int(s["meta"]["roll_index"]), []).append(k)
+            grouped = sorted(by_roll.items())
+        else:
+            grouped = enumerate(roll_groups(dispersion_angles([s["meta"] for s in sel]), tol_deg))
+        for r_index, group in grouped:
             acc = {k: 0.0 for k in QL_PLANES}
             wsum = 0.0
             for k in group:
@@ -450,7 +468,7 @@ def write_stamp_product(path, source_id, z, source_row: dict, stamps: list[dict]
         from astropy.table import vstack
 
         hdus.append(fits.BinTableHDU(vstack(rows), name="TRACE"))
-        ql = quicklook(stamps, float(config.get("roll_tol_deg", 0.5)))
+        ql = quicklook(stamps, float(config.get("roll_tol_deg", 2.0)))
         if ql and config.get("quicklook", True):
             for name in QL_PLANES:
                 hdus.append(fits.ImageHDU(np.array([q["planes"][name] for q in ql], np.float32), name=f"QL_{name}"))

@@ -26,14 +26,19 @@ and is applied only when the offsets exceed ``min_apply_pix``.  The table record
 * ``dy_sigma_raw`` -- the same *without* correction: the robust rms of the
   measured offsets about zero (what an uncalibrated trace model is off by);
 * ``status`` -- ``quadratic``, ``linear`` or ``constant`` (applied), ``rejected`` (failed the
-  gate) or ``small`` (offsets below ``min_apply_pix``: the estimator's own bias
-  would dominate), neither corrected.
+  gate) or ``small`` (``dy`` offsets below ``min_apply_pix``, where the estimator's own bias
+  would dominate, and ``dx`` offsets below ``min_apply_dx_pix``): the field is not applied, but the
+  per-exposure constants carry the SCA's mean offset (below).
 
 On top of the field, each grism exposure gets one constant per offset: its pointing relative to the
-direct-image catalog, which differs from exposure to exposure by about 0.4 px across and 1 px along the
+direct-image catalog, which differs from exposure to exposure by a fraction of a pixel to about a pixel across and along the
 dispersion (several rolls and dithers: tens of exposures per SCA).  Field and constants are fitted together
-(:func:`solve_sca_frames`); a constant from few stars is shrunk toward zero by its error against the measured
-spread of the constants.  An exposure whose stars mostly disagree with the shared field locked on a wrong
+(:func:`solve_sca_frames`); a constant from few stars is shrunk toward zero by its error against the spread of
+the constants (measured on SCAs with at least three well-sampled exposures, else the prior ``frame_tau_prior_pix``).
+On a ``small`` SCA the field is not applied, so each exposure's constant is measured from the raw star offsets: the
+field's mean over its stars (``dy`` corrected for the estimator bias ``dy_bias_pix``) plus its shrunk deviation.  A
+visit-wide pointing offset (the same ~1 px shift on all SCAs) is then corrected even where
+the base model needs no field.  An exposure whose stars mostly disagree with the shared field locked on a wrong
 start; it is left out of the fit, measured again starting each star at the field's prediction, and keeps no
 constant if it still disagrees.  The constants go to ``trace_offsets_frames.ecsv``.
 
@@ -453,15 +458,16 @@ def _pair_check(src: Table, correction) -> dict:
 
 
 def solve_sca(x, y, dx, dy, max_rms_pix: float = 15.0, min_keep_fraction: float = 0.4, min_sources: int = 3,
-              min_apply_pix: float = 5.0, max_rms_dx_pix: float = 3.0, max_order: int = 2) -> dict:
+              min_apply_pix: float = 5.0, max_rms_dx_pix: float = 3.0, max_order: int = 2, min_apply_dx_pix: float = 2.0) -> dict:
     """One SCA's offsets from its calibrators, with the acceptance gate.
 
     ``rejected`` when fewer than ``min_sources`` (or ``min_keep_fraction`` of the
     measured) calibrators survive clipping, or their residual rms exceeds
     ``max_rms_pix`` (``max_rms_dx_pix`` across the dispersion).  ``max_order`` 1 never fits a quadratic.  ``small`` when the measured offsets are within
-    ``min_apply_pix`` of zero (robust rms): the model is already good to the
-    estimator's own bias (about -1.4 px on exact models), so correcting would
-    only add it.  Neither is corrected; both get ``dy_sigma = dy_sigma_raw``.
+    ``min_apply_pix`` of zero (robust rms) along the dispersion and ``min_apply_dx_pix`` across it: the model is
+    already good to the estimator's own bias (about -1.4 px on exact models), so a field would only add it.
+    Neither field is applied (a small SCA's exposure constants still are, :func:`solve_sca_frames`); both get
+    ``dy_sigma = dy_sigma_raw``.
     """
 
     x, y, dy = np.asarray(x, float), np.asarray(y, float), np.asarray(dy, float)
@@ -470,11 +476,12 @@ def solve_sca(x, y, dx, dy, max_rms_pix: float = 15.0, min_keep_fraction: float 
     n_meas = int(np.isfinite(dy).sum())
     cdy, rdy, ndy, order = _fit_field(x, y, dy, min_quadratic=nq) if n_meas else (np.zeros(6), np.nan, 0, 0)
     raw = _robust_rms(dy)
+    raw_dx = _robust_rms(dx)
     n_par = {0: 1, 1: 3, 2: 6}[order]
     if ndy < min_sources or not np.isfinite(rdy) or rdy > max_rms_pix or ndy < min_keep_fraction * n_meas \
             or not rdx <= max_rms_dx_pix:
         status, sigma = "rejected", raw
-    elif raw < min_apply_pix:
+    elif raw < min_apply_pix and not raw_dx >= min_apply_dx_pix:
         status, sigma = "small", raw
     else:
         status, sigma = {0: "constant", 1: "linear", 2: "quadratic"}[order], float(rdy * np.sqrt(1.0 + n_par / ndy))
@@ -487,11 +494,14 @@ def _source_table(per_source) -> Table:
                  dtype=[int, int, float, float, float, float, int, float, float])
 
 
-def _shrunk_constants(r, inv, n_frames: int, use, tau_floor: float = 0.05):
+def _shrunk_constants(r, inv, n_frames: int, use, tau_floor: float = 0.05, tau_prior: float | None = None):
     """Per-exposure constants of the residuals ``r``: clipped means shrunk toward 0 by ``n / (n + s^2/tau^2)``.
 
     ``s`` is the stars' scatter about their exposure's median; ``tau`` the spread of the exposures' means (from
-    those with at least 5 stars, their own noise taken out).  Returns ``(const, n, s, tau)``."""
+    those with at least 5 stars, their own noise taken out, at least ``tau_floor``).  With fewer than three such
+    exposures (an SCA seen twice) the spread cannot be measured and ``tau_prior`` (the expected exposure-to-exposure
+    spread) is used, else ``tau_floor`` -- which would shrink well-measured constants of such an SCA almost to 0.
+    Returns ``(const, n, s, tau)``."""
 
     fin = use & np.isfinite(r)
     med = np.zeros(n_frames)
@@ -505,7 +515,7 @@ def _shrunk_constants(r, inv, n_frames: int, use, tau_floor: float = 0.05):
     n = np.bincount(inv[ok], minlength=n_frames)
     mean = np.divide(np.bincount(inv[ok], weights=r[ok], minlength=n_frames), n, out=np.zeros(n_frames), where=n > 0)
     rich = n >= 5
-    tau = tau_floor
+    tau = tau_floor if tau_prior is None else max(float(tau_prior), tau_floor)
     if rich.sum() >= 3:
         spread = 1.4826 * np.median(np.abs(mean[rich] - np.median(mean[rich])))
         tau = float(np.sqrt(max(spread ** 2 - np.median(s ** 2 / n[rich]), tau_floor ** 2)))
@@ -513,15 +523,22 @@ def _shrunk_constants(r, inv, n_frames: int, use, tau_floor: float = 0.05):
 
 
 def solve_sca_frames(x, y, dx, dy, frames, gate: dict, max_dx_pix: float = 2.0, max_dy_pix: float = 6.0,
-                     min_agree: float = 0.5, n_iter: int = 4) -> tuple[dict, dict]:
+                     min_agree: float = 0.5, n_iter: int = 4, dy_bias: float = -1.4,
+                     tau_prior: tuple = (0.4, 1.0)) -> tuple[dict, dict]:
     """One SCA's field (:func:`solve_sca`) together with one ``(dx, dy)`` constant per exposure ``frames``.
 
     An exposure is ``failed`` when its median offset from the field exceeds ``max_dx_pix`` / ``max_dy_pix`` or
     fewer than ``min_agree`` of its stars lie within 1.5x those of the field: left out of the field fit, no
     constant.  Returns ``(sol, frame_sol)``: ``sol`` as :func:`solve_sca` plus ``dx_tau``/``dy_tau`` (spread of the
     constants); ``frame_sol[frame] = (dx, dy, n_used, status)``, status ``ok``, ``failed`` or ``none`` (no
-    measurement, or the SCA was rejected).  On an SCA whose field is ``small`` (a good base model) the field is not
-    applied but the constants are."""
+    measurement, or the SCA was rejected).  ``tau_prior``: the (dx, dy) exposure-to-exposure spread assumed when
+    the SCA has too few exposures to measure it (:func:`_shrunk_constants`).
+
+    On an SCA whose field is ``small`` (a good base model) the field is not applied, so the constants are not
+    relative to it: each is the field's mean over the exposure's stars (its constant term included; ``dy`` minus
+    the estimator bias ``dy_bias``) plus the exposure's shrunk deviation -- the raw star offsets of that exposure.
+    Exposures of a small SCA without a constant of their own (``failed`` / ``none``) get the field's mean over all
+    the SCA's stars."""
 
     x, y, dx, dy = (np.asarray(a, float) for a in (x, y, dx, dy))
     keys, inv = np.unique(np.asarray(frames, str), return_inverse=True)
@@ -541,8 +558,8 @@ def solve_sca_frames(x, y, dx, dy, frames, gate: dict, max_dx_pix: float = 2.0, 
                     agree = np.mean((np.abs(rx[k]) < 1.5 * max_dx_pix) & (np.abs(ry[k]) < 1.5 * max_dy_pix))
                     failed[j] = abs(np.median(rx[k])) > max_dx_pix or abs(np.median(ry[k])) > max_dy_pix or agree < min_agree
             use = ~failed[inv]
-            cx, _, _, tx = _shrunk_constants(rx, inv, nf, use)
-            cy, n, _, ty = _shrunk_constants(ry, inv, nf, use)
+            cx, _, _, tx = _shrunk_constants(rx, inv, nf, use, tau_prior=tau_prior[0])
+            cy, n, _, ty = _shrunk_constants(ry, inv, nf, use, tau_prior=tau_prior[1])
             cx[failed], cy[failed], n[failed] = 0.0, 0.0, 0
             tau = (tx, ty)
             sol = solve_sca(x, y, np.where(use, dx - cx[inv], np.nan), np.where(use, dy - cy[inv], np.nan), **gate)
@@ -550,10 +567,20 @@ def solve_sca_frames(x, y, dx, dy, frames, gate: dict, max_dx_pix: float = 2.0, 
                 break
     applied = sol["status"] in fitted
     has = np.bincount(inv[np.isfinite(dy)], minlength=nf) > 0
+    base = np.zeros((nf, 2))
+    if sol["status"] == "small":                  # the field is not applied: the constants carry its mean offset
+        fx, fy = field_value(sol["dx"], x, y), field_value(sol["dy"], x, y) - dy_bias
+        ok = np.isfinite(dx) & np.isfinite(dy) & ~failed[inv]
+        common = (float(np.mean(fx[ok])), float(np.mean(fy[ok]))) if ok.any() else (float(sol["dx"][0]), float(sol["dy"][0] - dy_bias))
+        for j in range(nf):
+            k = ok & (inv == j)
+            base[j] = (float(np.mean(fx[k])), float(np.mean(fy[k]))) if (k.any() and not failed[j]) else common
     frame_sol = {}
     for j, key in enumerate(keys):
         status = "none" if not (applied and has[j]) else ("failed" if failed[j] else "ok")
         c = (float(cx[j]), float(cy[j])) if status == "ok" else (0.0, 0.0)
+        if applied:
+            c = (c[0] + base[j, 0], c[1] + base[j, 1])
         frame_sol[str(key)] = (*c, int(n[j]) if status == "ok" else 0, status)
     sol["dx_tau"], sol["dy_tau"] = tau
     return sol, frame_sol
@@ -572,7 +599,9 @@ def _solve_scas(src: Table, frames, gate: dict, config: dict) -> tuple[dict, dic
         good = well_measured(sub["n_rows"], float(config.get("min_rows_fraction", 0.75)))
         out[sca], fs = solve_sca_frames(sub["x0"], sub["y0"], np.where(good, sub["dx"], np.nan), np.where(good, sub["dy"], np.nan),
                                         frames[k], gate, max_dx_pix=float(config.get("frame_max_dx_pix", 2.0)),
-                                        max_dy_pix=float(config.get("frame_max_dy_pix", 6.0)))
+                                        max_dy_pix=float(config.get("frame_max_dy_pix", 6.0)),
+                                        dy_bias=float(config.get("dy_bias_pix", -1.4)),
+                                        tau_prior=tuple(float(v) for v in config.get("frame_tau_prior_pix", (0.4, 1.0))))
         per_frame.update({f: (sca, *v) for f, v in fs.items()})
     return out, per_frame
 
@@ -591,7 +620,7 @@ def calibrate_traces(frames: dict[str, Path], source_lists: dict[str, Path], cat
     per_frame = dict(zip(frames, map_workers(_calibrate_frame, tasks, n_workers)))
     gate = {"max_rms_pix": float(config.get("max_rms_pix", 15.0)), "min_keep_fraction": float(config.get("min_keep_fraction", 0.4)),
             "min_sources": int(config.get("min_sources", 3)), "min_apply_pix": float(config.get("min_apply_pix", 5.0)),
-            "max_rms_dx_pix": float(config.get("max_rms_dx_pix", 3.0))}
+            "max_rms_dx_pix": float(config.get("max_rms_dx_pix", 3.0)), "min_apply_dx_pix": float(config.get("min_apply_dx_pix", 2.0))}
     def solve():
         table = _source_table([row for rows in per_frame.values() for row in rows])
         names = [Path(str(key)).stem for key, rows in per_frame.items() for _ in rows]
@@ -623,7 +652,10 @@ def calibrate_traces(frames: dict[str, Path], source_lists: dict[str, Path], cat
     out_src.write(output_path.with_name("trace_offsets_per_source.ecsv"), format="ascii.ecsv", overwrite=True)
     ftab = Table(rows=[(f, *v) for f, v in sorted(frame_sols.items())] or None, names=["frame", "sca", "dx", "dy", "n_used", "status"],
                  dtype=[str, int, float, float, int, str])
-    ftab.meta["model"] = "per-exposure constants added to the SCA field (pixels); failed / none: no constant"
+    ftab.meta["model"] = ("per-exposure constants (pixels) added to the SCA field; failed / none: no constant. On SCAs "
+                          "with status small (field not applied) the constant is the whole offset of the exposure "
+                          "(field mean over its stars, dy minus dy_bias_pix, + its deviation); failed / none there: the SCA mean")
+    ftab.meta["dy_bias_pix"] = float(config.get("dy_bias_pix", -1.4))
     ftab.write(output_path.with_name("trace_offsets_frames.ecsv"), format="ascii.ecsv", overwrite=True)
     rows = []
     for sca, sol in sols.items():
@@ -637,9 +669,10 @@ def calibrate_traces(frames: dict[str, Path], source_lists: dict[str, Path], cat
              "dx_frame_rms", "dy_frame_rms", "n_frames_ok", "n_frames_failed"]
     table = Table(rows=rows or None, names=names, dtype=[int] + [float] * 8 + [int, int, int, float, float, str] + [float] * 8 + [int, int])
     applied = {sca for sca, sol in sols.items() if sol["status"] in APPLIED_STATUSES}
+    small = {sca for sca, sol in sols.items() if sol["status"] == "small"}
     const = {f: v[2] for f, v in frame_sols.items()}
-    correction = [float(field_value(sols[int(r["sca"])]["dy"], r["x0"], r["y0"])) + const.get(f, 0.0) if int(r["sca"]) in applied else 0.0
-                  for r, f in zip(src, frame_of)]
+    correction = [(float(field_value(sols[int(r["sca"])]["dy"], r["x0"], r["y0"])) if int(r["sca"]) in applied else 0.0)
+                  + (const.get(f, 0.0) if int(r["sca"]) in applied | small else 0.0) for r, f in zip(src, frame_of)]
     table.meta["backend"] = getattr(trace_model, "name", "")
     table.meta["model"] = "offset = c0 + cx u + cy v + cxx u^2 + cxy u v + cyy v^2, u, v = x, y / 4088 (pixels)"
     table.meta["gate"] = gate

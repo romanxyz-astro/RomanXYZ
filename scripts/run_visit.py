@@ -1,4 +1,4 @@
-"""Reduce one visit of real L2 data in one command (COMMISSIONING.md steps 2-3).
+"""Reduce one visit of real L2 data in one command.
 
     pixi run python scripts/run_visit.py <visit> [--root DIR] [--data DIR] [--combined] [--gaia gaia.ecsv]
                                          [--pattern "*_cal.asdf"] [--n-workers 24] [--zeropoint ZP] [--overlay extra.yaml ...]
@@ -115,7 +115,7 @@ def main():
 
     rroot = os.environ.get("ROMANXYZ_RESTRICTED_ROOT")
     if not rroot:
-        sys.exit("export ROMANXYZ_RESTRICTED_ROOT first (COMMISSIONING.md section 1)")
+        sys.exit("export ROMANXYZ_RESTRICTED_ROOT first (the directory that keeps restricted data and products)")
     if not os.environ.get("CRDS_PATH"):
         sys.exit("export CRDS_PATH first (gain references)")
     root = (a.root or Path(rroot) / "commissioning").expanduser().resolve()
@@ -197,7 +197,7 @@ def main():
         text = out.stdout + out.stderr
         (g / "status_summary.txt").write_text(text)
         print(text)
-    print(f"[run_visit] done. Checklist meaning: ~/roman_grism/COMMISSIONING.md section 4")
+    print("[run_visit] done. See status_summary.txt in each group for the checks.")
 
 
 if __name__ == "__main__":

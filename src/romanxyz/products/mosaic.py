@@ -29,7 +29,7 @@ def frames(group: Path, kind: str):
 
 
 def binned(path, b):
-    with fits.open(path, memmap=False) as h:
+    with fits.open(path, memmap=True, lazy_load_hdus=True) as h:
         d = np.asarray(h["SCI"].data, float)
         w = WCS(h["SCI"].header)
     ny, nx = (d.shape[0] // b) * b, (d.shape[1] // b) * b

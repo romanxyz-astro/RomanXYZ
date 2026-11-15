@@ -10,6 +10,12 @@ Written to ``imaging/mosaics/<band>_mosaic.asdf`` -- arrays ``data`` (e-/s per n
 (inverse variance) and ``nexp``, with ``wcs`` (FITS keywords of the grid) and ``meta`` -- plus ``<band>_mosaic.png``
 (binned preview) and, with three or more bands, ``rgb_mosaic.png``.  The arrays are memory-mapped when read
 (:class:`romanxyz.imaging.cutouts.Mosaics`), so cut-outs never load a whole mosaic.
+
+``combine: clip`` (v0.3): where at least ``clip_min_n`` exposures overlap, samples with
+``|s - median| > clip_sigma / sqrt(w) + clip_frac |median|`` are rejected before the weighted mean (detector dots and
+residual spikes carried by a minority of the exposures); with fewer, the plain inverse-variance mean.  Each exposure
+is resampled once into ``cache_dir`` (an SSD directory; ~140 MB per exposure, removed per band) and the mosaic is
+combined in ``clip_tile``-px tiles.  ``weight`` is then the sum of the kept weights, ``nexp`` the overlapping count.
 """
 
 from __future__ import annotations
@@ -146,10 +152,110 @@ def _rgb_preview(arrays: list, out: Path, binning: int, dpi: int = 300):
     plt.close(fig)
 
 
+def clipped_combine(s, w, min_n: int = 5, nsig: float = 3.0, frac: float = 0.1):
+    """``(mean, weight, n, n_rejected)`` over axis 0 of samples ``s`` with weights ``w`` (0 / NaN = no sample):
+    the prototype's clipped weighted mean where ``n >= min_n``, the weighted mean elsewhere."""
+
+    import warnings
+
+    s = np.asarray(s, np.float32)
+    w = np.asarray(w, np.float32)
+    ok = np.isfinite(s) & (w > 0)
+    n = ok.sum(0)
+    ww = np.where(ok, w, 0.0)
+    sv = np.where(ok, s, 0.0)
+    den = ww.sum(0)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        mean = np.where(den > 0, (ww * sv).sum(0) / den, np.nan)
+    clip = n >= int(min_n)
+    if not clip.any():
+        return mean.astype(np.float32), den.astype(np.float32), n, np.zeros(n.shape, np.int32)
+    with warnings.catch_warnings(), np.errstate(invalid="ignore", divide="ignore"):
+        warnings.simplefilter("ignore", RuntimeWarning)
+        med = np.nanmedian(np.where(ok, s, np.nan), axis=0)
+        bad = ok & (np.abs(s - med) > nsig / np.sqrt(np.where(ok, w, 1.0)) + frac * np.abs(med)) & clip[None]
+        kw = np.where(bad, 0.0, ww)
+        kden = kw.sum(0)
+        kmean = np.where(kden > 0, (kw * sv).sum(0) / kden, np.nan)
+    use = clip & (kden > 0)
+    out = np.where(use, kmean, mean).astype(np.float32)
+    wout = np.where(use, kden, den).astype(np.float32)
+    return out, wout, n, np.where(use, bad.sum(0), 0).astype(np.int32)
+
+
+def _resample_to_cache(task):
+    """:func:`resample_exposure` of one exposure, written to ``<cache>/<k>_{s,w}.npy``; returns its box or None."""
+
+    path, header, shape, cache, k = task
+    res = resample_exposure((path, header, shape))
+    if res is None:
+        return None
+    ya, xa, num, den = res
+    with np.errstate(invalid="ignore", divide="ignore"):
+        np.save(Path(cache) / f"{k}_s.npy", np.where(den > 0, num / den, np.nan).astype(np.float32))
+    np.save(Path(cache) / f"{k}_w.npy", den.astype(np.float32))
+    return k, ya, xa, num.shape[0], num.shape[1]
+
+
+def _clip_tile(task):
+    y0, y1, x0, x1, entries, cache, opts = task
+    if not entries:
+        return y0, x0, None
+    s = np.full((len(entries), y1 - y0, x1 - x0), np.nan, np.float32)
+    w = np.zeros_like(s)
+    for i, (k, ya, xa, h, wd) in enumerate(entries):
+        a0, a1, b0, b1 = max(y0, ya), min(y1, ya + h), max(x0, xa), min(x1, xa + wd)
+        ss = np.load(Path(cache) / f"{k}_s.npy", mmap_mode="r")
+        sw = np.load(Path(cache) / f"{k}_w.npy", mmap_mode="r")
+        s[i, a0 - y0:a1 - y0, b0 - x0:b1 - x0] = ss[a0 - ya:a1 - ya, b0 - xa:b1 - xa]
+        w[i, a0 - y0:a1 - y0, b0 - x0:b1 - x0] = sw[a0 - ya:a1 - ya, b0 - xa:b1 - xa]
+    data, wt, n, nrej = clipped_combine(s, w, opts["min_n"], opts["nsig"], opts["frac"])
+    return y0, x0, (data, wt, n.astype(np.uint16), int(nrej.sum()), int((n >= opts["min_n"]).sum()))
+
+
+def _combine_clipped(files, header, shape, out_dir, band, n_workers, cache_dir, opts):
+    """``(data, den, nexp)`` memory maps of one band, clipped combine; plus a stats dict."""
+
+    import shutil
+
+    from ..parallel import map_workers
+
+    cache = Path(cache_dir or out_dir) / f".resampled_{band}"
+    cache.mkdir(parents=True, exist_ok=True)
+    boxes = [b for b in map_workers(_resample_to_cache, [(f, header, shape, str(cache), k) for k, f in enumerate(files)], n_workers)
+             if b is not None]
+    out = {k: np.lib.format.open_memmap(out_dir / f".{band}_{k}.npy", mode="w+", dtype=np.float32 if k != "nexp" else np.uint16,
+                                        shape=shape) for k in ("data", "den", "nexp")}
+    out["data"][:] = np.nan
+    out["den"][:] = 0
+    out["nexp"][:] = 0
+    t = int(opts.get("tile", 1024))
+    tasks = []
+    for y0 in range(0, shape[0], t):
+        for x0 in range(0, shape[1], t):
+            y1, x1 = min(y0 + t, shape[0]), min(x0 + t, shape[1])
+            ent = [b for b in boxes if b[1] < y1 and b[1] + b[3] > y0 and b[2] < x1 and b[2] + b[4] > x0]
+            if ent:
+                tasks.append((y0, y1, x0, x1, ent, str(cache), opts))
+    nrej = nclip = 0
+    for y0, x0, res in map_workers(_clip_tile, tasks, n_workers):
+        if res is None:
+            continue
+        data, wt, n, r, c = res
+        sl = (slice(y0, y0 + data.shape[0]), slice(x0, x0 + data.shape[1]))
+        out["data"][sl], out["den"][sl], out["nexp"][sl] = data, wt, n
+        nrej += r
+        nclip += c
+    shutil.rmtree(cache, ignore_errors=True)
+    return out, {"combine": "clip", "clip_pixels": int(nclip), "rejected_samples": int(nrej), "clip_min_n": int(opts["min_n"]),
+                 "clip_sigma": float(opts["nsig"]), "clip_frac": float(opts["frac"])}
+
+
 def build_mosaics(prepared: list, out_dir, n_workers: int = 1, scale_arcsec: float | None = None, preview_bin: int = 8,
-                  overwrite: bool = False, meta: dict | None = None) -> dict:
+                  overwrite: bool = False, meta: dict | None = None, combine: str = "mean", clip: dict | None = None) -> dict:
     """Per-band mosaics of ``prepared`` direct exposures (FITS from the imaging prepare step); returns
-    ``{band: path}``.  Existing mosaics are kept unless ``overwrite``."""
+    ``{band: path}``.  Existing mosaics are kept unless ``overwrite``.  ``combine``: ``mean`` (inverse-variance) or
+    ``clip`` (``clip``: ``min_n``, ``nsig``, ``frac``, ``tile``, ``cache_dir``; see the module docstring)."""
 
     import asdf
 
@@ -171,30 +277,40 @@ def build_mosaics(prepared: list, out_dir, n_workers: int = 1, scale_arcsec: flo
         if path.exists() and not overwrite:
             continue
         files = [str(p) for p, (b, _, _) in zip(prepared, feet) if b == band]
-        tmp = {k: np.lib.format.open_memmap(out_dir / f".{band}_{k}.npy", mode="w+", dtype=np.float32 if k != "nexp" else np.uint16,
-                                            shape=shape) for k in ("num", "den", "nexp")}
-        for k in tmp:
-            tmp[k][:] = 0
-        step = max(int(n_workers), 1)
-        for i in range(0, len(files), step):                 # in batches: each result is ~140 MB
-            for res in map_workers(resample_exposure, [(f, header, shape) for f in files[i:i + step]], n_workers):
-                if res is None:
-                    continue
-                ya, xa, num, den = res
-                sl = (slice(ya, ya + num.shape[0]), slice(xa, xa + num.shape[1]))
-                tmp["num"][sl] += num
-                tmp["den"][sl] += den
-                tmp["nexp"][sl] += (den > 0).astype(np.uint16)
-        data = np.lib.format.open_memmap(out_dir / f".{band}_data.npy", mode="w+", dtype=np.float32, shape=shape)
-        for j in range(0, shape[0], 2048):                   # chunked: no full-size temporaries
-            d = tmp["den"][j:j + 2048]
-            with np.errstate(invalid="ignore", divide="ignore"):
-                data[j:j + 2048] = np.where(d > 0, tmp["num"][j:j + 2048] / d, np.nan)
+        stats = {"combine": "mean"}
+        if combine == "clip":
+            c = dict(clip or {})
+            opts = {"min_n": int(c.get("min_n", 5)), "nsig": float(c.get("nsig", 3.0)), "frac": float(c.get("frac", 0.1)),
+                    "tile": int(c.get("tile", 1024))}
+            tmp, stats = _combine_clipped(files, header, shape, out_dir, band, n_workers, c.get("cache_dir"), opts)
+            data = tmp.pop("data")
+        else:
+            tmp = {k: np.lib.format.open_memmap(out_dir / f".{band}_{k}.npy", mode="w+",
+                                                dtype=np.float32 if k != "nexp" else np.uint16, shape=shape)
+                   for k in ("num", "den", "nexp")}
+            for k in tmp:
+                tmp[k][:] = 0
+            step = max(int(n_workers), 1)
+            for i in range(0, len(files), step):                 # in batches: each result is ~140 MB
+                for res in map_workers(resample_exposure, [(f, header, shape) for f in files[i:i + step]], n_workers):
+                    if res is None:
+                        continue
+                    ya, xa, num, den = res
+                    sl = (slice(ya, ya + num.shape[0]), slice(xa, xa + num.shape[1]))
+                    tmp["num"][sl] += num
+                    tmp["den"][sl] += den
+                    tmp["nexp"][sl] += (den > 0).astype(np.uint16)
+            data = np.lib.format.open_memmap(out_dir / f".{band}_data.npy", mode="w+", dtype=np.float32, shape=shape)
+            for j in range(0, shape[0], 2048):                   # chunked: no full-size temporaries
+                d = tmp["den"][j:j + 2048]
+                with np.errstate(invalid="ignore", divide="ignore"):
+                    data[j:j + 2048] = np.where(d > 0, tmp["num"][j:j + 2048] / d, np.nan)
         # plain-ndarray views of the memory maps: asdf serialises ndarrays, and the views copy nothing into memory
         af = asdf.AsdfFile({"data": data.view(np.ndarray), "weight": tmp["den"].view(np.ndarray),
                             "nexp": tmp["nexp"].view(np.ndarray), "wcs": header,
                             "meta": {"band": band, "pixel_scale_arcsec": scale, "n_exposures": len(files),
-                                     "units": "e-/s per native pixel", "orientation": "north up, east left", **(meta or {})}})
+                                     "units": "e-/s per native pixel", "orientation": "north up, east left", **stats,
+                                     **(meta or {})}})
         af.write_to(path)
         _preview(data, out_dir / f"{band or 'direct'}_mosaic.png", f"{band}: {len(files)} exposures, north up, east left, "
                  f"{scale:.3f}\"/px (preview binned {preview_bin}x)", preview_bin)

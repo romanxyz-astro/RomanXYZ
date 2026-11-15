@@ -33,7 +33,7 @@ def direct_cutout(group: Path, ra: float, dec: float, out: Path, half: int = 50)
     from astropy.wcs import WCS
 
     for f in sorted((Path(group) / "imaging" / "prepared").glob("*.fits")):
-        with fits.open(f, memmap=False) as h:
+        with fits.open(f, memmap=True, lazy_load_hdus=True) as h:
             w = WCS(h["SCI"].header)
             x, y = w.world_to_pixel_values(ra, dec)
             ny, nx = h["SCI"].data.shape
@@ -103,9 +103,9 @@ def make_lite(full_dir, out_dir=None, group_dir=None, cutout_half: int = 50, dpi
     best = {}
     cand = out / "catalogs/line_candidates.ecsv"
     if cand.exists():
-        c = Table.read(cand, format="ascii.ecsv")
-        c.sort("score", reverse=True)
-        for r in c:
+        from ..grism.line_search import best_per_source
+
+        for r in best_per_source(Table.read(cand, format="ascii.ecsv")):
             best.setdefault(int(r["ID"]), r)
     zs = {int(r["ID"]): float(r["z"]) for r in sample}
     own = {}
@@ -148,8 +148,8 @@ def make_lite(full_dir, out_dir=None, group_dir=None, cutout_half: int = 50, dpi
 | `catalogs/oiii_halpha_pairs.ecsv` | [OIII]5008 + Halpha galaxies: both line wavelengths, z, S/N of each line |
 | `catalogs/emission_lines.ecsv` | every common line measured at each source's z: flux, error, S/N (1e-17 erg/s/cm^2) |
 | `catalogs/spec_catalog.ecsv` | direct-image photometry, size, flags, file names |
-| `catalogs/line_candidates.ecsv` | line-search candidates of these sources |
-| `spectra/2d/` | combined 2-D spectra, one FITS per source: SPEC2D (with continuum), LINE2D (continuum removed), CONTAM2D, CONTAMERR2D, DECONTAM2D (contamination removed), WHT2D (inverse variance), COV2D, COVX2D, COVL2D; the same per roll (-ROLL<r>) and per exposure (-<i>) with DQ2D and WAVE-i (wavelength, detector position, trace Jacobian); STATS; direct-image cut-outs per band (DIRECT_<band> north up with WCS; ALIGN_<band> / ALIGNROLL_<band> on the strip geometry); line stamps (STAMP_*); compact sources (header EXTENDED = F) keep only the coadd and, per exposure, LINE2D/WHT2D/DQ2D/WAVE |
+| `catalogs/line_candidates.ecsv` | line-search candidates of these sources (up to 3 per source; `rank` 1 = best) |
+| `spectra/2d/` | combined 2-D spectra, one FITS per source: SPEC2D (with continuum), LINE2D (continuum removed), CONTAM2D, CONTAMERR2D, DECONTAM2D (contamination removed), WHT2D (inverse variance), COV2D, COVX2D, COVL2D; the same per roll (-ROLL<r>) and per exposure (-<i>) with DQ2D and WAVE-i (wavelength, detector position, trace Jacobian); STATS; direct-image cut-outs per band (DIRECT_<band> north up with WCS; ALIGN_<band> / ALIGNROLL_<band> on the strip geometry); exposure metadata on WAVE-i; compact sources (header EXTENDED = F) keep only the coadd and, per exposure, LINE2D/WHT2D/DQ2D/WAVE |
 | `spectra/1d/` | 1-D spectra (text): wavelength_um; boxcar and optimal (_opt) flux, error, continuum-removed flux, contamination, covariance |
 | `stamps/` | emission-line stamps, native pixels, per exposure |
 | `linemaps/` | emission-line maps on the sky |

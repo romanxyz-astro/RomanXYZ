@@ -26,7 +26,7 @@ from ..grism.trace import APPLIED_STATUSES, field_value
 def _profile_offset(path):
     from scipy.optimize import curve_fit
 
-    with fits.open(path, memmap=False) as h:
+    with fits.open(path, memmap=True, lazy_load_hdus=True) as h:
         s, w = np.nan_to_num(h["SPEC2D"].data.astype(float)), np.nan_to_num(h["WHT2D"].data.astype(float))
         c = np.nan_to_num(h["CONTAM2D"].data.astype(float)) if "CONTAM2D" in h else 0.0
         from ..grism.extract2d import frame_header, frame_indices

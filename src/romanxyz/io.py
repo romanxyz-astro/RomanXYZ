@@ -233,7 +233,8 @@ def asdf_labels(model, path: Path) -> dict:
             "dither": f"e{exposure}" if _valid(exposure) else re.sub(r"[^0-9T]", "", str(getattr(meta.exposure, "start_time", ""))),
             "exptime": float(getattr(meta.exposure, "exposure_time", np.nan)),
             "ra_center": float(getattr(meta.wcsinfo, "ra_ref", np.nan)), "dec_center": float(getattr(meta.wcsinfo, "dec_ref", np.nan)),
-            "flavour": "romancal"}
+            "flavour": "romancal",
+            "guide_mode": str(getattr(getattr(meta, "guide_star", None), "guide_mode", "") or "")}
 
 
 def asdf_gain(model, gain=None, crds_path=None) -> np.ndarray | float:
@@ -265,8 +266,8 @@ def smoothed_poisson_err(err, var_poisson, size: int = 25):
     """``err`` with its Poisson part replaced by a running median of ``var_poisson`` along detector y (``size`` rows).
 
     The L2 Poisson variance is computed from each pixel's own measured rate, so pixels that fluctuated low get small
-    errors: inverse-variance weights then lean negative (by ~0.09 of the pixel noise on commissioning frames, more
-    than the whole signal of a faint source).  Along y -- the dispersion direction -- traces vary slowly, so the median
+    errors: inverse-variance weights then lean negative (by a few per cent to ~0.1 of the pixel noise, which can
+    exceed the whole signal of a faint source).  Along y -- the dispersion direction -- traces vary slowly, so the median
     keeps their cross-dispersion profile while it breaks the link between a pixel's weight and its own noise."""
 
     from scipy.ndimage import median_filter

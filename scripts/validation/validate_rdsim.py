@@ -26,6 +26,9 @@ wl = np.asarray(z["wavelengths"]) / 1e4
 truth = Table.read(g / "imaging/catalogs/direct_catalog_truth.ecsv")
 cat = Table.read(g / "imaging/catalogs/direct_catalog.ecsv")
 cand = Table.read(g / "grism/line_search/line_candidates.ecsv")
+from romanxyz.grism.line_search import best_per_source  # noqa: E402
+
+cand = best_per_source(cand)          # one row per source (rank 1)
 gal = truth[~truth["truth_star"]]
 
 # --- redshifts --------------------------------------------------------------

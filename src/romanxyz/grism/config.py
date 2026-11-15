@@ -27,6 +27,11 @@ class GrismConfig:
     # exposure, only ``compact_frame_planes`` (+ WAVE-i) for the per-exposure line checks.
     extended_min_flux_radius: float = 1.8
     compact_frame_planes: tuple = ("LINE2D", "WHT2D", "DQ2D")
+    # Exposures whose sky dispersion direction at the source (PA_DISP) agrees within this (deg) are one roll: the
+    # -ROLL<r> coadds, ALIGNROLL_*, STATS roll_index and the roll check use these groups.
+    roll_group_tol_deg: float = 2.0
+    # extract2d: grism frames kept open per worker (LRU); bounds the worker's memory.
+    frame_cache_frames: int = 24
     # Direct-to-grism astrometric uncertainty added to each source's centroid error (pixels).
     astrometry_sigma_pix: float = 0.0
     # 1-D extraction: boxcar is always written; optimal (Horne 1986) alongside it.

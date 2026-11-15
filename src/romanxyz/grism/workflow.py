@@ -204,13 +204,18 @@ def run_grism_group(group_manifest, output_root, config: dict, step: str = "all"
         ls_cfg = gcfg_raw.get("line_search_quality", {})
         estimator = str(ls_cfg.get("estimator", "optimal"))
         edge_A = float(ls_cfg.get("edge_A", 500.0))
-        outs = map_workers(_line_search_chunk, [(c, estimator, edge_A) for c in _chunks([str(p) for p in files], 500)], n_workers)
+        from .line_search import RANK_DEFAULTS
+
+        rank_cfg = {k: ls_cfg.get(k, v) for k, v in RANK_DEFAULTS.items()}
+        outs = map_workers(_line_search_chunk, [(c, estimator, edge_A, rank_cfg) for c in _chunks([str(p) for p in files], 500)],
+                           n_workers)
         cand = [row for o in outs for row in o]
-        names = ["ID", "file", "z", "anchor", "center_A", "fwhm_A", "snr", "line_flux", "n_lines", "partners", "score", "contam_frac",
-                 "scattered_light", "scat_frac"]
+        names = ["ID", "file", "rank", "z", "anchor", "center_A", "fwhm_A", "snr", "line_flux", "n_lines", "partners", "score",
+                 "score_eff", "contam_frac", "contam_edge", "scattered_light", "scat_frac"]
+        # rank: 1 = the best candidate of the source (line_search.rank_candidates), up to n_candidates distinct z;
         # scattered_light: the anchor line touches bright-star halo / ghost pixels (labelled, not removed: check by eye)
-        cand_t = Table(rows=cand or None, names=names, dtype=[int, str, float, str, float, float, float, float, int, str, float, float,
-                                                              bool, float])
+        cand_t = Table(rows=cand or None, names=names, dtype=[int, str, int, float, str, float, float, float, float, int, str, float,
+                                                              float, float, bool, bool, float])
         # Direct-image properties ride along so point sources (stars: absorption bands mimic
         # lines after continuum filtering) can be cut downstream.
         full = Table.read(direct_catalog, format="ascii.ecsv")
@@ -222,6 +227,9 @@ def run_grism_group(group_manifest, output_root, config: dict, step: str = "all"
         # source of false lines; on the self-consistent simulation these two cuts remove nearly all of them.
         cand_t["clean"] = (np.nan_to_num(np.asarray(cand_t["contam_frac"], float), nan=1.0) < float(ls_cfg.get("max_contam_frac", 0.3))) & \
                           (np.asarray(cand_t["fwhm_A"], float) < float(ls_cfg.get("max_fwhm_A", 100.0)))
+        # ... and the line must not sit on a sharp edge of (or under much more) contamination
+        if ls_cfg.get("contam_edge", True):
+            cand_t["clean"] &= ~np.asarray(cand_t["contam_edge"], bool)
         # ... and the exposures must agree on the lines (a split line fakes a doublet; a neighbour's
         # line shows up in one exposure only, or off the trace).
         roll_path = dirs["extract2d"] / "roll_check.ecsv"
@@ -241,9 +249,21 @@ def run_grism_group(group_manifest, output_root, config: dict, step: str = "all"
                                              float(ls_cfg.get("order0_radius_pix", 5.0)), n_workers)
             n_o0 = int(np.sum(cand_t["order0"]))
             cand_t["clean"] &= ~np.asarray(cand_t["order0"], bool)
+        # ... and a real line sits on its source's trace with the source's profile (line_ontrace; selections require it)
+        ot_cfg = ls_cfg.get("ontrace", {})
+        ot_cfg = {"enabled": bool(ot_cfg)} if not isinstance(ot_cfg, dict) else ot_cfg
+        if ot_cfg.get("enabled", True) and len(cand_t):
+            from .line_search import add_trace_alignment
+
+            add_trace_alignment(cand_t, dirs["extract2d"], ot_cfg, n_workers)
+        cand_t.sort(["ID", "rank"])
+        cand_t.meta["comment"] = ("up to n_candidates redshift candidates per source; rank 1 = best (score_eff = score x "
+                                  "(1 - contam_frac), contaminated / contam_edge lines ranked last): line_search.best_per_source")
         cand_t.write(line_path, format="ascii.ecsv", overwrite=True)
+        n_src = len(set(int(i) for i in cand_t["ID"]))
         rows.append(status_row("line-search", dirs["extract1d"], line_path, "completed",
-                               f"{len(cand)} candidates from {len(files)} spectra; {n_o0} on a bright source's order-0 image"))
+                               f"{len(cand)} candidates of {n_src} sources from {len(files)} spectra; {n_o0} on a bright "
+                               f"source's order-0 image; {int(np.sum(cand_t['contam_edge']))} on a contamination edge"))
 
     # -- kinematic stamps --------------------------------------------------------
     stamp_cfg = dict(gcfg_raw.get("stamps", {}))
@@ -263,17 +283,18 @@ def run_grism_group(group_manifest, output_root, config: dict, step: str = "all"
                 f["roll"] = roll_of.get(f["grism_file"], np.nan)
         kcfg = {**stamp_cfg, "trace_cfg": trace_cfg, "sens_cfg": sens_cfg, "continuum": dict(gcfg_raw.get("continuum", {})),
                 "zeropoint_ab": zeropoint, "sed_uncertainty": float(gcfg_raw.get("contamination", {}).get("sed_uncertainty", 0.2)),
-                "thumbnails": thumbnails_for(direct_catalog),
+                "thumbnails": thumbnails_for(direct_catalog), "roll_tol_deg": stamp_cfg.get("roll_tol_deg", gcfg.roll_group_tol_deg),
                 "astrometry_sigma_pix": gcfg.astrometry_sigma_pix, "z_source": "targets" if stamp_cfg.get("targets") else "line-search",
                 "_restricted": bool(config.get("_restricted", False))}
         results = make_stamp_products(targets, frames, full, dirs["stamps"], kcfg, target=group_id, overwrite=overwrite, n_workers=n_workers)
-        # the stamps also go into each source's combined 2-D product (STAMP_* extensions)
-        from .extract2d import source_output_path
-        from .stamps import embed_stamps
+        counts = {}
+        if stamp_cfg.get("embed_in_2d", False):     # off by default: a duplicate of stamps_*.fits that rewrites each 2-D file
+            from .extract2d import source_output_path
+            from .stamps import embed_stamps
 
-        n_embed = sum(bool(embed_stamps(source_output_path(dirs["extract2d"], group_id, r["source_id"]), r["output_file"]))
-                      for r in results if r["status"] in ("completed", "skipped_existing") and r["output_file"])
-        counts = {"embedded_in_2d": n_embed}
+            counts["embedded_in_2d"] = sum(bool(embed_stamps(source_output_path(dirs["extract2d"], group_id, r["source_id"]),
+                                                             r["output_file"]))
+                                           for r in results if r["status"] in ("completed", "skipped_existing") and r["output_file"])
         for r in results:
             counts[r["status"]] = counts.get(r["status"], 0) + 1
         rows.append(status_row("stamps", line_path if not stamp_cfg.get("targets") else stamp_cfg["targets"], dirs["stamps"],
@@ -536,16 +557,20 @@ def _order0_index_task(task):
 def _order0_hit_task(task):
     from scipy.spatial import cKDTree
 
-    from .line_search import order0_hit
+    from .line_search import order0_hits
 
     rows, index, radius = task
     trees = {name: (cKDTree(xy), ids) for name, (xy, ids) in index.items() if len(ids)}
-    out = []
-    for path, center_A, sid in rows:
+    out = [False] * len(rows)
+    by_file: dict = {}
+    for i, (path, center_A, sid) in enumerate(rows):          # a source's candidates: one pass over its 2-D product
+        by_file.setdefault((path, sid), []).append(i)
+    for (path, sid), idx in by_file.items():
         try:
-            out.append(order0_hit(path, center_A, trees, sid, radius))
+            for i, hit in zip(idx, order0_hits(path, [rows[i][1] for i in idx], trees, sid, radius)):
+                out[i] = hit
         except Exception:  # noqa: BLE001
-            out.append(False)
+            pass
     return out
 
 
@@ -583,26 +608,29 @@ def _line_search_chunk(task) -> list[tuple]:
     import re
     import warnings
 
-    from .line_search import scattered_light_at, search_lines_in_file
+    from .line_search import scattered_light_flags, search_candidates
 
-    paths, estimator, edge_A = task
+    paths, estimator, edge_A, rank_cfg = task
     rows = []
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         for path in paths:
             try:
-                best, _ = search_lines_in_file(path, estimator=estimator, edge_A=edge_A)
+                cands, _ = search_candidates(path, estimator=estimator, edge_A=edge_A, rank_cfg=rank_cfg)
             except Exception:  # noqa: BLE001
                 continue
-            if best:
-                sid = int(re.search(r"_ID(\d+)_", Path(path).name).group(1))
-                p2d = Path(path).parent.parent / "extract2d" / Path(path).name.replace("spec_1d_", "spec_2d_").replace(".dat", ".fits")
-                try:
-                    scat = scattered_light_at(p2d, best["center_A"]) if p2d.exists() else (False, 0.0)
-                except Exception:  # noqa: BLE001
-                    scat = (False, np.nan)
-                rows.append((sid, Path(path).name, best["z"], best["anchor"], best["center_A"], best["fwhm_A"], best["snr"],
-                             best["line_flux"], best["n_lines"], best["partners"], best["score"], best["contam_frac"], *scat))
+            if not cands:
+                continue
+            sid = int(re.search(r"_ID(\d+)_", Path(path).name).group(1))
+            p2d = Path(path).parent.parent / "extract2d" / Path(path).name.replace("spec_1d_", "spec_2d_").replace(".dat", ".fits")
+            try:
+                flags, frac = scattered_light_flags(p2d, [c["center_A"] for c in cands]) if p2d.exists() else ([False] * len(cands), 0.0)
+            except Exception:  # noqa: BLE001
+                flags, frac = [False] * len(cands), np.nan
+            for c, flag in zip(cands, flags):
+                rows.append((sid, Path(path).name, c["rank"], c["z"], c["anchor"], c["center_A"], c["fwhm_A"], c["snr"],
+                             c["line_flux"], c["n_lines"], c["partners"], c["score"], c["score_eff"], c["contam_frac"],
+                             bool(c["contam_edge"]), flag, frac))
     return rows
 
 
@@ -618,6 +646,9 @@ def _make_plots(dirs, root, line_path, gcfg, plot_cfg, table) -> int:
     cand = Table.read(line_path, format="ascii.ecsv") if line_path.exists() else None
     chosen = []
     if cand is not None and len(cand):
+        from .line_search import best_per_source
+
+        cand = best_per_source(cand)
         clean = np.asarray(cand["clean"], bool) if "clean" in cand.colnames else np.ones(len(cand), bool)
         cand = cand[np.lexsort((-np.asarray(cand["snr"]), ~clean))]  # clean candidates first, then by S/N
         chosen = [(int(r["ID"]), dict(zip(cand.colnames, r))) for r in cand[:max_plots]]

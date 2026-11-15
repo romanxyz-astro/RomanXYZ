@@ -33,7 +33,7 @@ grism:
     large_scale:
       enabled: true               # halos / reflection ghosts of very bright stars
   artifacts:
-    enabled: true                 # as imaging; checked on commissioning test data: emission-line knots untouched
+    enabled: true                 # as imaging; emission-line knots are not masked (check on your data)
     sharpness: 8.0
   stamps:
     enabled: false

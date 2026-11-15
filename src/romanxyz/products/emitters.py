@@ -28,7 +28,8 @@ import numpy as np
 from astropy.io import fits
 from astropy.table import Table
 
-from ..grism.line_search import _snr_at, read_1d_spectrum
+from ..grism.extract2d import frame_count, frame_hdu
+from ..grism.line_search import _snr_at, best_per_source, read_1d_spectrum
 from ..post.lines import REST_LINES
 
 #: lines measured for the line catalog (REST_LINES names; [OII] as the blend)
@@ -43,20 +44,23 @@ def spec2d_of(group: Path, file_1d: str) -> Path:
 
 def exposure_line_flux(h, center_A: float) -> list[tuple[float, float]]:
     """Line flux and error in a 5 x 5 px box of each exposure's contamination-subtracted, continuum-filtered
-    2-D cutout at ``center_A`` (exposures that cover it)."""
+    2-D cutout at ``center_A`` (exposures that cover it).  ``h``: the 2-D product, best opened with
+    ``memmap=True, lazy_load_hdus=True``."""
 
     out = []
-    for i in range(len(h)):
-        name = h[i].name
-        if not (name.startswith("LINE2D-") and name[7:].isdigit()):
-            continue
-        k = name[7:]
-        wave = np.asarray(h[f"WAVE-{k}"].data["wavelength"], float) * 1e4
+    for k in range(frame_count(h)):          # exposures by index (no scan of every header); WAVE-k first, small
+        wave_hdu = frame_hdu(h, "WAVE", k)
+        if wave_hdu is None:
+            break
+        wave = np.asarray(wave_hdu.data["wavelength"], float) * 1e4
         if not (wave.min() + 30 < center_A < wave.max() - 30):
             continue
+        line_hdu, wht_hdu = frame_hdu(h, "LINE2D", k), frame_hdu(h, "WHT2D", k)
+        if line_hdu is None or wht_hdu is None:
+            continue
         j = int(np.argmin(np.abs(wave - center_A)))
-        line = np.asarray(h[name].data, float)
-        w = np.asarray(h[f"WHT2D-{k}"].data, float)
+        line = np.asarray(line_hdu.data, float)
+        w = np.asarray(wht_hdu.data, float)
         mid = line.shape[0] // 2
         sl = (slice(mid - 2, mid + 3), slice(max(j - 2, 0), j + 3))
         var = np.where(w[sl] > 0, 1.0 / w[sl], np.nan)
@@ -170,7 +174,7 @@ def error_ratio(group: Path, r) -> float:
 def _check(task):
     path, center_A, min_snr, max_off, exp_snr, r50, fwhm, max_side = task
     try:
-        with fits.open(path, memmap=False) as h:
+        with fits.open(path, memmap=True, lazy_load_hdus=True) as h:
             if not line_shape(h, center_A, r50_pix=r50, fwhm_A=fwhm) or not side_chi2(h, center_A) <= max_side:
                 return False, np.nan, np.nan, 0, np.nan, float(h[0].header.get("SCATFRAC", 0.0))
             off, snr2d = line_on_trace(h, center_A)
@@ -268,10 +272,7 @@ def confident_emitters(group: Path, candidates: Table, min_snr: float = 5.0, max
     from ..parallel import map_workers
 
     template = order0_template(group, candidates)
-    t = candidates.copy()
-    t.sort("score", reverse=True)
-    _, first = np.unique(np.asarray(t["ID"]), return_index=True)
-    t = t[np.sort(first)]
+    t = best_per_source(candidates)                   # the rank-1 candidate of each source
     t = t[(t["snr"] >= min_snr) & (np.nan_to_num(np.asarray(t["contam_frac"], float), nan=1.0) <= max_contam)
           & (t["fwhm_A"] <= max_fwhm_A) & (t["fwhm_A"] >= min_fwhm_A)               # narrower than the LSF: a spike
           & (t["center_A"] >= lam_range_A[0]) & (t["center_A"] <= lam_range_A[1])]

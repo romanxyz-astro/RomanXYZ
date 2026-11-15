@@ -291,8 +291,7 @@ close to the [O III] 4960/5008 spacing, and the line search calls it a doublet. 
 line is centred on the target's trace in both exposures (−0.06 and +0.07 px across
 it), so it is not a neighbour's line.
 
-Re-run of `tracecal` only, with the edge rejection, robust start and gate
-(`scratch/session_2026-10-17/`):
+Re-run of `tracecal` only, with the edge rejection, robust start and gate:
 
 | check (no truth table needed) | raw | corrected |
 |---|---|---|

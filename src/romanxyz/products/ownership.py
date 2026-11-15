@@ -25,7 +25,7 @@ import numpy as np
 from astropy.io import fits
 from astropy.table import Table
 
-from ..grism.extract2d import frame_header, frame_indices
+from ..grism.extract2d import frame_count, frame_hdu, frame_header, frame_indices
 from ..post.lines import REST_LINES
 
 #: anchor -> partners checked at the redshift the line implies (REST_LINES names)
@@ -61,17 +61,20 @@ def candidate_owners(spec2d_path, center_A: float, index: dict, radius_pix: floa
 
     found = {}
     n_exp = 0
-    with fits.open(spec2d_path, memmap=True, lazy_load_hdus=True) as h:   # only the small DQ2D-k, WAVE-k planes and headers are read
-        for i in range(len(h)):
-            name = h[i].name
-            if not (name.startswith("WAVE-") and name[5:].isdigit()) or frame_header(h, name[5:]) is None:
+    with fits.open(spec2d_path, memmap=True, lazy_load_hdus=True) as h:   # only the headers and WAVE-k tables are read
+        for k in range(frame_count(h)):
+            wave = frame_hdu(h, "WAVE", k)
+            if wave is None:
+                break
+            fh = frame_header(h, k)
+            if fh is None:
                 continue
-            frame = frame_header(h, name[5:]).get("DATAPATH")
-            w = np.asarray(h[i].data["wavelength"], float) * 1e4
+            frame = fh.get("DATAPATH")
+            w = np.asarray(wave.data["wavelength"], float) * 1e4
             if frame not in index or not (w.min() < center_A < w.max()):
                 continue
             j = int(np.argmin(np.abs(w - center_A)))
-            lx, ly = float(h[i].data["xs"][j]), float(h[i].data["ys"][j])
+            lx, ly = float(wave.data["xs"][j]), float(wave.data["ys"][j])
             a = index[frame]
             on = (a[:, 1] <= ly) & (ly <= a[:, 2])
             x = a[on, 3] * ly**2 + a[on, 4] * ly + a[on, 5]

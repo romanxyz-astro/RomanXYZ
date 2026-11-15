@@ -241,7 +241,8 @@ def test_per_roll_coadds():
     assert {"LINE2D-0", "WHT2D-0", "DQ2D-0", "WAVE-0"} <= names and "CONTAM2D-0" not in names
     assert extract2d.frame_header(small, 0)["DATAPATH"] == "a" and extract2d.frame_indices(small) == [0, 1, 2]
     comb = extract2d._combine_2d_source("1", {"RA": 0.0, "DEC": 0.0, "flux_radius": 3.0}, frames, cfg)
-    assert comb[0].header["EXTENDED"] is True and extract2d.frame_header(comb, 2) is comb["SPEC2D-2"].header
+    assert comb[0].header["EXTENDED"] is True and extract2d.frame_header(comb, 2) is comb["WAVE-2"].header
+    assert comb["SPEC2D-2"].header["DATAPATH"] == comb["WAVE-2"].header["DATAPATH"] == "c"
     assert comb[0].header["N_ROLL"] == 2
     assert comb["SPEC2D-ROLL0"].header["FRAMES"] == "0,1" and comb["SPEC2D-ROLL1"].header["FRAMES"] == "2"
     w_all, w0, w1 = (np.median(comb[e].data[:, 10:-10]) for e in ("WHT2D", "WHT2D-ROLL0", "WHT2D-ROLL1"))
@@ -290,3 +291,143 @@ def test_contamination_error_map():
     expected = np.sqrt((0.1**2 + 0.2**2) * m1.astype(float) ** 2 + (0.2**2 + 0.2**2) * m2.astype(float) ** 2)
     assert np.allclose(err, expected, rtol=1e-4, atol=1e-6)
     assert np.sum((m1 > 0) & (m2 > 0)) > 50  # the test does exercise overlapping pixels
+
+
+def _old_layout(comb):
+    """A copy of a 2-D product in the v0.1 layout: per-exposure planes interleaved after the per-roll coadds, the
+    exposure metadata on SPEC2D-k only, no NFRAMEHD / HDUORDER."""
+
+    from astropy.io import fits
+
+    names = [h.name for h in comb]
+    per = [n for n in names if n.split("-")[-1].isdigit() and "ROLL" not in n]
+    rest = [n for n in names if n not in per]
+    order = rest + sorted(per, key=lambda n: (int(n.split("-")[-1]), extract2d.FRAME_EXTENSIONS.index(n.split("-")[0])
+                                             if n.split("-")[0] in extract2d.FRAME_EXTENSIONS else 5.5))
+    out = fits.HDUList([comb[n].copy() for n in order])
+    for key in ("NFRAMEHD", "HDUORDER"):
+        del out[0].header[key]
+    for h in out:
+        if h.name.startswith("WAVE-"):
+            for key in ("X0", "Y0", "SCA", "DATAPATH", "ROLL", "PA_DISP", "JAC11", "JAC12", "JAC21", "JAC22"):
+                h.header.remove(key, ignore_missing=True)
+    return out
+
+
+def test_rolls_by_dispersion_direction_and_meta_first_layout(tmp_path):
+    """One roll seen through different SCAs (per-SCA roll offsets, same PA_DISP) is one roll; WAVE-k (with the
+    exposure metadata) and DQ2D-k precede the per-exposure planes, so lazy readers stop before those; v0.1-layout
+    products read the same."""
+
+    import importlib.util
+    from pathlib import Path
+
+    from astropy.io import fits
+    from scipy.spatial import cKDTree
+
+    from romanxyz.grism.line_search import order0_hits, scattered_light_flags
+    from romanxyz.products.emitters import exposure_line_flux
+
+    rng = np.random.default_rng(12)
+    cfg = build_grism_config({"extraction": {"wavelength_min_um": 1.38, "wavelength_max_um": 1.62}})
+    meta = [{"roll": 10.0, "pa_disp": 30.2}, {"roll": 11.4, "pa_disp": 31.6}, {"roll": 9.3, "pa_disp": 30.9},
+            {"roll": 3.0, "pa_disp": 23.5}]
+    frames = {"fits": [_frame(rng) for _ in meta], "paths": ["a", "b", "c", "d"], "scas": [1, 2, 3, 1], "meta": meta}
+    comb = extract2d._combine_2d_source("1", {"RA": 0.0, "DEC": 0.0, "flux_radius": 3.0}, frames, cfg)
+    assert len(extract2d.roll_groups([m["roll"] for m in meta], 0.5)) == 4          # the v0.1 grouping: 4 fake rolls
+    assert comb[0].header["N_ROLL"] == 2 and list(comb["STATS"].data["roll_index"]) == [0, 0, 0, 1]
+    assert comb["SPEC2D-ROLL0"].header["FRAMES"] == "0,1,2" and comb["SPEC2D-ROLL1"].header["FRAMES"] == "3"
+    names = [h.name for h in comb]
+    planes = [i for i, n in enumerate(names) if n.split("-")[-1].isdigit() and not n.startswith(("WAVE-", "DQ2D-"))]
+    last_small = max(names.index(f"{p}-{k}") for p in ("WAVE", "DQ2D") for k in range(4))
+    assert last_small < min(planes) and last_small < names.index("SPEC2D-ROLL0") and names.index("STATS") < names.index("WAVE-0")
+    new, old = tmp_path / "new.fits", tmp_path / "old.fits"
+    comb.writeto(new)
+    _old_layout(comb).writeto(old)
+    with fits.open(new, memmap=True, lazy_load_hdus=True) as h:
+        assert extract2d.frame_count(h) == 4 and extract2d.frame_indices(h) == [0, 1, 2, 3]
+        assert [extract2d.frame_header(h, k)["DATAPATH"] for k in range(4)] == ["a", "b", "c", "d"]
+        assert extract2d.frame_header(h, 1)["PA_DISP"] == pytest.approx(31.6)
+        for k in range(4):
+            extract2d.frame_hdu(h, "DQ2D", k)
+        assert list.__len__(h) == last_small + 1             # nothing beyond the last DQ2D-k was read
+    with fits.open(old, memmap=True, lazy_load_hdus=True) as h:
+        assert extract2d.frame_count(h) == 4 and extract2d.frame_header(h, 2) is h["SPEC2D-2"].header
+    w = np.asarray(comb["WAVE-0"].data["wavelength"], float) * 1e4
+    lam = float(w[len(w) // 2])
+    j = len(w) // 2
+    trees = {"b": (cKDTree([[float(comb["WAVE-1"].data["xs"][j]), float(comb["WAVE-1"].data["ys"][j])]]), np.array([7]))}
+    spec = importlib.util.spec_from_file_location("select_emitters", Path(__file__).parents[1] / "scripts/select_emitters.py")
+    sel = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(sel)
+    res = {}
+    for name, path in (("new", new), ("old", old)):
+        with fits.open(path, memmap=True, lazy_load_hdus=True) as h:
+            ex = exposure_line_flux(h, lam)
+        res[name] = (scattered_light_flags(path, [lam, 5000.0]), order0_hits(path, [lam, 5000.0], trees, 1), ex,
+                     sel.exposure_snr(path, lam))
+    assert res["new"][1] == [True, False] and len(res["new"][2]) == 4 and len(res["new"][3]) == 4
+    assert res["new"][0] == res["old"][0] and res["new"][1] == res["old"][1]
+    assert np.allclose(res["new"][2], res["old"][2]) and np.allclose(res["new"][3], res["old"][3])
+
+
+def test_roll_groups_on_the_circle():
+    """Single linkage on the circle: order-independent, across 0/360, NaNs together."""
+
+    assert extract2d.roll_groups([359.5, 0.5, 1.4, 7.0]) == [[0, 1, 2], [3]]
+    assert extract2d.roll_groups([7.0, 1.4, 359.5, 0.5]) == [[0], [1, 2, 3]]
+    assert extract2d.roll_groups([10.0, 13.0, np.nan, 10.5], 2.0) == [[0, 3], [1], [2]]
+    assert extract2d.dispersion_angles([{"roll": 1.0, "pa_disp": 5.0}, {"roll": 2.0}]) == [1.0, 2.0]   # no PA_DISP: rolls
+
+
+def test_frame_cache_is_bounded(monkeypatch):
+    """The per-worker frame LRU keeps at most frame_cache_max frames open (closing the evicted ones), while the
+    header + WCS of a re-opened frame come from the separate metadata cache."""
+
+    from collections import OrderedDict
+
+    from astropy.io import fits
+
+    closed, opened = [], []
+
+    class F:
+        def __init__(self, p):
+            self.p = p
+
+        def close(self):
+            closed.append(self.p)
+
+    def fake_open(path, contam):
+        opened.append(path)
+        return {"header": fits.Header(), "image": None}, [F(path)]
+
+    monkeypatch.setattr(extract2d, "_open_frame_planes", fake_open)
+    monkeypatch.setattr(extract2d, "_STATE", {"frame_cache": OrderedDict(), "frame_meta": OrderedDict(), "frame_cache_max": 3})
+    for p in ["a", "b", "c", "c", "d", "e", "a"]:
+        extract2d._load_frame(p)
+    assert list(extract2d._STATE["frame_cache"]) == ["d", "e", "a"] and closed == ["a", "b", "c"]
+    assert opened == ["a", "b", "c", "d", "e", "a"] and set(extract2d._STATE["frame_meta"]) == {"a", "b", "c", "d", "e"}
+    assert "_wcs" in extract2d._STATE["frame_cache"]["a"][0]
+
+
+def test_plane_cache_keeps_contamination_spectra(tmp_path):
+    """The plane cache stores the contamination-spectra table as arrays; read back memory-mapped, they give the same
+    entries as the ECSV."""
+
+    from astropy.io import fits
+    from astropy.table import Table
+
+    prep = tmp_path / "x_prep.fits"
+    fits.HDUList([fits.PrimaryHDU(), fits.ImageHDU(np.ones((8, 8), np.float32), name="SCI"),
+                  fits.ImageHDU(np.ones((8, 8), np.float32), name="ERR"),
+                  fits.ImageHDU(np.zeros((8, 8), np.uint32), name="DQ")]).writeto(prep)
+    Table({"ID": [5, 2, 9], "morph": [True, False, True], "refined": [True, False, False], "eps2": [0.1, 0.2, 0.3],
+           "c0": [1.0, 0.0, 0.0], "c1": [0.5, 0.0, 0.0]}).write(tmp_path / "x_contam_spectra.ecsv", format="ascii.ecsv")
+    assert extract2d._build_plane_cache({"path": str(prep), "cache_dir": str(tmp_path / "cache"), "line": False}) == "built"
+    a = extract2d._ContamSpectra(tmp_path / "x_contam_spectra.ecsv")
+    b = extract2d._ContamSpectra.from_cache(tmp_path / "cache" / "x_prep")
+    for sid in (5, 2, 9, 4):
+        ra, rb = a.get(sid), b.get(sid)
+        assert (ra is None and rb is None) or (ra[0] == rb[0] and ra[2] == rb[2] and np.array_equal(ra[1], rb[1])
+                                               if ra[1] is not None else rb[1] is None)
+    assert b.get(5)[1].tolist() == [1.0, 0.5] and isinstance(b.ids, np.memmap)

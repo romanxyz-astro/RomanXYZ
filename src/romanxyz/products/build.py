@@ -148,8 +148,9 @@ def make_products(group_dir, config: dict, manifest=None, n_workers: int = 1, lo
     spec["roll_check"] = [v[2] for v in info]
     best = {}
     if cand is not None:
-        c2 = cand.copy(); c2.sort("score", reverse=True)
-        for r in c2:
+        from ..grism.line_search import best_per_source
+
+        for r in best_per_source(cand):
             best.setdefault(int(r["ID"]), r)
     conf_ids = set(int(i) for i in conf["ID"]) if len(conf) else set()
     for col, default in (("z", np.nan), ("anchor", ""), ("center_A", np.nan), ("fwhm_A", np.nan), ("snr", np.nan),
@@ -285,7 +286,7 @@ The configuration used is in `config_used.yaml`.
 | folder | what |
 |---|---|
 | `imaging/` | `<band>_mosaic.asdf`: north-up mosaic per band at the native pixel scale, every exposure of the group (arrays `data` e-/s, `weight` inverse variance, `nexp`; `wcs` FITS keywords; `meta`), with `<band>_mosaic.png` and `rgb_mosaic.png` previews; `overview.png`: binned direct + grism frames, confident emitters circled; `direct_catalog.ecsv` (several bands: detected in one, `mag_<band>` of all) |
-| `catalogs/` | `spec_catalog.ecsv`: the {n_spec} direct-image sources with S/N >= {cfg['min_snr']:g} and a spectrum (best line, z, flags, file names); `line_candidates.ecsv`: every line-search candidate; `confident_emitters.ecsv` ({n_conf}); `emission_lines.ecsv`: all common lines measured at each confident emitter's z; `broad_line_candidates.ecsv` |
+| `catalogs/` | `spec_catalog.ecsv`: the {n_spec} direct-image sources with S/N >= {cfg['min_snr']:g} and a spectrum (best line, z, flags, file names); `line_candidates.ecsv`: the line search's candidates, up to 3 redshifts per source (`rank` 1 = best, by `score_eff` = score x (1 - contam_frac); `contam_edge`: on an edge of the contamination model); `confident_emitters.ecsv` ({n_conf}); `emission_lines.ecsv`: all common lines measured at each confident emitter's z; `broad_line_candidates.ecsv` |
 | `spectra/2d/` | combined 2-D products (one FITS per source; see below) |
 | `spectra/1d/` | 1-D spectra (`wavelength_um`, boxcar `flux`/`fluxerr`/`line_flux`/`contam`/`flux_cov`, the same with `_opt` for the optimal extraction, `contam_err`) |
 | `stamps/`, `linemaps/` | emission-line stamps (native pixels, per exposure) and line maps of the confident emitters |
@@ -301,14 +302,18 @@ contamination model and its error, `DECONTAM2D` = SPEC2D - CONTAM2D, `WHT2D` inv
 `COV2D` coverage, `COVX2D` / `COVL2D` covariances of neighbouring rows / wavelength bins, per exposure `DQ2D`
 (Roman DQ bits; bit 14 = 16384 = RomanXYZ SCATTERED_LIGHT: a bright star's halo or ghost) and `WAVE-i`
 (wavelength, detector x/y, offsets, dlam, wavelength errors, trace Jacobian t_xx..t_yy). `STATS`: per exposure
-SCA, position, wavelength range, errors, roll, line check, `scat_frac`. Header: `SCATFRAC`, `ROLLCHK`, `N_coadd`.
+SCA, position, wavelength range, errors, roll, `pa_disp`, `roll_index`, line check, `scat_frac`. Header: `SCATFRAC`, `ROLLCHK`,
+`N_coadd`, `N_ROLL`. Rolls are grouped by the sky dispersion direction at the source (`PA_DISP` within `ROLLTOL` deg).
+The exposure's SCA / position / roll / `PA_DISP` / Jacobian are on the `WAVE-i` header. HDU order (`HDUORDER =
+META_FIRST`): coadd, `STATS`, direct-image cut-outs, all `WAVE-i`, all `DQ2D-i`, per-roll coadds, then the per-exposure
+planes; loop over exposures with `i < NFRAMEHD` (lazy FITS reads then never touch the large planes).
 Direct image (from the band mosaics): `DIRECT_<band>` north-up cut-out with WCS; `ALIGN_<band>` (per exposure) and
 `ALIGNROLL_<band>` (per roll coadd) cubes resampled on the strip geometry -- rows = the 2-D rows (cross-dispersion),
-columns along increasing wavelength (`ROWPA<i>`, `COLPA<i>`). Line stamps (line emitters): `STAMP_*` (layout as
-`stamps/`: `STAMP_SCI`, `STAMP_VAR`, ..., `STAMP_PSF`, `STAMP_INDEX` with Z and LINES, `STAMP_TRACE`, `STAMP_QL_*`).
+columns along increasing wavelength (`ROWPA<i>`, `COLPA<i>`). Line stamps are in `stamps/` (copied into the 2-D
+product as `STAMP_*` only with `grism.stamps.embed_in_2d`).
 Extended sources (header `EXTENDED = T`: direct-image half-light radius >= `EXTMINR` px) carry all of the above;
 compact sources keep the coadd and, per exposure, only `LINE2D-i`, `WHT2D-i`, `DQ2D-i`, `WAVE-i` (the exposure's
-SCA / position / roll / Jacobian on the `LINE2D-i` header), no per-roll coadds, no `ALIGNROLL_*`, no line stamps.
+SCA / position / roll / Jacobian on the `WAVE-i` and `LINE2D-i` headers), no per-roll coadds, no `ALIGNROLL_*`.
 Fluxes: f_lambda in {config.get('grism', {}).get('extraction', {}).get('flux_scale', '1e-17')} erg/s/cm^2/A; line
 fluxes in `emission_lines.ecsv` in 1e-17 erg/s/cm^2.
 

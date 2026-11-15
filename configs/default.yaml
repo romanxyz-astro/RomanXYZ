@@ -30,11 +30,29 @@ imaging:
     enabled: true
     pixel_scale_arcsec: null    # null: the native scale (median of the inputs' WCS)
     preview_bin: 8
+    combine: mean               # mean (inverse variance) | clip: 3-sigma-clipped weighted mean where >= clip_min_n overlap (v0.3)
+    clip_min_n: 5
+    clip_sigma: 3.0             # reject |s - median| > clip_sigma / sqrt(w) + clip_frac |median|
+    clip_frac: 0.1
+    clip_tile: 1024
+    cache_dir: null             # clip: per-exposure resampled planes (~140 MB each, removed per band); put it on an SSD
   background:
     box_size: [128, 128]
     filter_size: [5, 5]
     one_over_f_channels: 0      # 1/f: per-channel row stripes (32 for real H4RG data; 0 for simulations without it)
     one_over_f_columns: false   # 1/f: also remove column stripes (direct images only)
+    method: mesh                # mesh (Background2D second pass) | poly: order-poly_order Legendre surface per SCA (v0.3)
+    poly_order: 2
+    poly_block: 64              # poly: fitted to clipped block medians of this size
+    source_mask:                # v0.3: sources grown by grow_r0 + grow_k * r_eq, excluded from the mesh/surface and the 1/f fit
+      enabled: false
+      threshold: 1.5            # own SEP segmentation (sigma, minarea px)
+      minarea: 5
+      grow_k: 2.5
+      grow_r0: 3.0
+      rmax: 300.0
+      deep_mosaic: null         # a previous pass's detection-band mosaic (<band>_mosaic.asdf): its grown segmentation is
+      deep_mask: null           #   projected into every exposure; built once into deep_mask (default imaging/masks/deep_mask.npy)
   artifacts:                    # hot pixels / cosmic-ray spikes (imaging/artifacts.py); on for real data
     enabled: false
     sigma: 5.0                  # island threshold
@@ -47,6 +65,26 @@ imaging:
     hot_max_area: 5             #   islands of < 6 px (SAPPHIRES hot_maxpixel)
     jump_mask: false            # SAPPHIRES left/up jump mask (compact islands only); its NIRCam thresholds rarely fire on Roman data
     spikes: true                # our sharpness test for single-frame spikes (cosmic rays, unflagged hot pixels)
+    detector_stack:             # v0.3: detector-fixed dots / strings / streaks from per-SCA detector stacks (artifacts.py),
+      enabled: false            #   masked (NaN) in every direct exposure; catalogue column artifact_flag (1 dot 2 string 4 streak)
+      fixed_frac: 0.6           # detector-fixed: inside a segment in >= this fraction of the pointings (>= min_pointings)
+      min_pointings: 3
+      dot_nsig: 8.0             # smoothed stack (>= dot_min_pix px) or single pixel (pix_nsig), in stack sigma
+      dot_min_pix: 5
+      pix_nsig: 8.0
+      string_min_length: 50.0   # px; and elongation >= string_min_elong
+      string_min_elong: 4.0
+      string_grow: 3
+      cluster_density: 0.15     # dense dot groups (15x15 px density) of >= cluster_min_pix px: whole envelope masked
+      cluster_min_pix: 2000
+      region_nsig: 4.0          # regions: [{sca, box: [x0, x1, y0, y1], kind: streak|string, fill: false, grow, nsig}]
+      region_min_pix: 40
+      region_grow: 4
+      regions: []
+      flag_radius_scale: 2.0    # artifact_flag: within clip(scale x flux_radius, min, max) px of the source
+      flag_min_radius: 3.0
+      flag_max_radius: 50.0
+      max_workers: 9            # ~3 GB per SCA
   astrometry:
     enabled: true
     # Path to an ECSV/FITS with ra/dec (Gaia for real data), or "truth" for sims.
@@ -143,6 +181,11 @@ grism:
     compact_frame_planes: [LINE2D, WHT2D, DQ2D]   # per-exposure planes kept for compact sources (+ WAVE-i)
     plane_cache: true           # extract2d: write each frame's planes transposed first (fast strip reads; ~0.3 GB/frame)
     keep_plane_cache: false     # remove that cache after the extraction
+    frame_cache_frames: 24      # grism frames each extract2d worker keeps open (LRU); bounds its memory (~3 GB/worker at 256)
+    roll_group_tol_deg: 2.0     # one roll = exposures whose sky dispersion direction at the source (PA_DISP) agrees within
+                                #   this (deg); the telescope roll carries a per-SCA offset (of order a degree) and drifts
+                                #   across a mosaic (meridian convergence). Used by the -ROLL<r> coadds, ALIGNROLL_*, STATS roll_index,
+                                #   the roll check and the stamps' roll_index / QL_* coadds
     astrometry_sigma_pix: 0.0   # direct-to-grism astrometric error added to centroid errors (wave_err_pos)
   extract1d:
     aperture_pix: 2             # boxcar half-width
@@ -170,6 +213,11 @@ grism:
                                 #   its length (of the SCA's 90th percentile): stars too faint to see give noise
     min_keep_fraction: 0.4      # gate: ... or when fewer than this fraction of the measured calibrators survive clipping
     min_apply_pix: 5.0          # apply only offsets larger than this (robust rms); exact models give 2-3 px (estimator bias)
+    min_apply_dx_pix: 2.0       # ... and across the dispersion: below both the SCA is "small" (field not applied; the
+                                #   per-exposure constants then carry the SCA's mean offset, c0 included)
+    dy_bias_pix: -1.4           # dy estimator bias on exact models, removed from a small SCA's constants
+    frame_tau_prior_pix: [0.4, 1.0]   # expected exposure-to-exposure spread (dx, dy) of the constants, used for the
+                                #   shrinkage when an SCA has < 3 well-sampled exposures (else measured; floor 0.05 px)
     frame_max_dx_pix: 2.0       # per-exposure constants: an exposure whose median offset from the SCA field exceeds these
     frame_max_dy_pix: 6.0       #   (or < half its stars within 1.5x) locked on a wrong start: measured again from the field
   line_search: true
@@ -184,6 +232,8 @@ grism:
     psf_oversample: 5           # odd
     psf_size_pix: 21            # odd; native pixels
     quicklook: true             # per-roll line-centred coadds (QL_*)
+    embed_in_2d: false          # also copy each stamps_*.fits into the source's 2-D product (STAMP_*): a duplicate that
+                                #   rewrites every 2-D file; off = the standalone stamps files only
   linemaps:                     # emission-line maps on the sky from the stamps (step linemaps; needs stamps)
     enabled: false
     pixscale: 0.055             # arcsec per map pixel
@@ -195,14 +245,30 @@ grism:
     max: 60
   line_search_quality:
     estimator: optimal          # 1-D spectrum searched: optimal | boxcar
-    max_contam_frac: 0.3        # candidates above are flagged clean=False
+    max_contam_frac: 0.3        # candidates above are flagged clean=False (and ranked last, demote_contaminated)
+    n_candidates: 3             # redshift candidates kept per source in line_candidates.ecsv (rank 1 = best)
+    contam_penalty: true        # rank by score_eff = score x (1 - contam_frac): contaminated features rarely win
+    demote_contaminated: true   # lines with contam_frac > max_contam_frac or on a contamination edge rank after the rest
+    contam_edge: true           # flag (contam_edge) and clean=False: the line sits on a sharp edge of the contamination
+                                #   model (a neighbour's trace starting / ending) or under contamination > 3x its peak
     max_fwhm_A: 100.0
     edge_A: 500.0               # peaks this close to either end of the usable range are not lines (band-edge residuals)
     require_roll_consistency: true   # clean=False when the exposures disagree on the line (roll_check shift/missing/offtrace)
     reject_order0: true         # clean=False when the line sits on another source's zeroth-order image (column order0):
     order0_mag_limit: 22.0      #   sources brighter than this; their order-0 images are compact and mimic lines
     order0_radius_pix: 5.0
+    ontrace:                    # line-trace alignment (line_search.line_trace_alignment): a real line sits on the source's
+                                #   trace with its cross-dispersion profile; adds line_dy_pix, line_width_ratio, line_snr2d,
+                                #   src_sigma_pix, line_ontrace; select_emitters / quick-look lists require line_ontrace
+                                #   (--no-ontrace there to switch off); thresholds chosen by cross-validation on spectroscopic truth
+      enabled: true
+      max_dy_pix: 1.2           # line centroid within max(max_dy_pix, dy_size_frac x source sigma) of the source's
+      dy_size_frac: 0.5
+      width_ratio: [0.3, 3.0]   # line spatial sigma / source sigma (direct image ALIGN_<band>)
+      min_snr: 3.0              # line S/N in the 5 central rows of the 2-D coadd
+      band: F146
   roll_check:                   # extract2d: do a source's exposures agree on its strongest line (grism/rollcheck.py)?
+                                #   "missing" / "shift" are judged per roll (extraction.roll_group_tol_deg), "offtrace" per exposure
     enabled: true
     rows: 3                     # line profile = central 2 rows + 1 of the aperture
     snr_min: 8.0                # strongest line needed to test, and to expect it in the other exposures
@@ -235,10 +301,36 @@ post:                           # romanxyz run-post-group (and reduce, when enab
     detect_snr: 4.0
     photz_weight: 0.5           # w of the photo-z term; 0 = lines only
     lyman_break: true           # one-sided Lyman-break term from the photometry table
+    morph_width: none           # matched-filter kernel = LSF (+) the source's extent along the dispersion: none | align (F146
+                                #   direct-image profile along the dispersion, ALIGN_<morph_band> in the 2-D product) | r50 (2 r50)
+    morph_band: F146
+    morph_psf_px: 2.5           # point-source FWHM (px) in that profile, removed in quadrature (typical of stars in ALIGN_F146)
+    morph_max_A: 60.0           # cap on the morphological FWHM (A): big galaxies' lines stay at sigma ~ 2.7 px
+    peak_flags: true            # contamination / on-trace of each seed peak -> redshifts_lineid.ecsv "peaks" (zbest require_peaks_snr)
+    peak_flags_snr: 8.0         # on-trace (2-D) measured for peaks at matched-filter S/N >= this
   photz:
     enabled: false              # EAZY; needs `pixi run -e post` and `pixi run -e post fetch-eazy`
     photz_catalog: null         # table with ID, f_<band>, e_<band> (uJy) in Roman bands F062-F213
     photz_pz: null              # or an external p(z): npz with ids, zgrid, pz
+  zbest:                        # one adopted redshift per source (post/zbest.py -> <post>/redshifts_best.ecsv); the
+                                #   quick-look lists and select_emitters take z from it (line-search z kept as z_ls)
+    enabled: true
+    photz_pz: null              # npz p(z) file(s), first that has the source wins
+    photz_weight: 1.0           # w_pz on ln p_phot(z) (lineid.PhotPrior floor 5%); weights from 2-fold CV on spectroscopic truth
+    magsize_prior: null         # npz from zbest.MagSizePrior.save; null = built from the photo-z files (zprior_magsize.npz)
+    magsize_weight: 1.0         # w_ms on ln p(z | magnitude, r50): a bright, large galaxy is unlikely at z ~ 1
+    ls_bonus: 2.0               # ln bonus for the mode at the line-search rank-1 z (it knows the contamination)
+    line_bonus: 0.0             # ln bonus for modes that put a strong line on the line-search rank-1 line (inf: only those)
+    require_snr: 10.0           # z_best must explain a clean (contam <= max_contam, on-trace) line-search line at S/N >= this,
+                                #   else z_best = z_ls (the line ID leaves e.g. Halpha without Hbeta to a nuisance line); 0: off
+    require_peaks_snr: 0.0      # every clean, on-trace line-ID peak at matched-filter S/N >= this must be explained: the best
+                                #   mode explaining them all is adopted (p_best unchanged); 0: off (e.g. 10)
+    require_peaks_dln: .inf     # ... if within this (ln posterior) of the best mode (e.g. 20)
+    conflict_tol: 0.02          # z_conflict: |z_best - z_ls| > conflict_tol (1 + z_ls)
+    calib: null                 # json isotonic P(correct | p_best) -> p_cal (z_grade uses it when given)
+    grade_p: [0.8, 0.5]         # z_grade A / B thresholds on p_cal (else p_best), with contam_frac <= max_contam
+    max_contam: 0.3
+    catalog: null               # direct catalog (mag_ab, flux_radius); null = <group>/imaging/catalogs/direct_catalog.ecsv
   model:
     enabled: false              # learned spectral model; weights are restricted (never shipped or downloaded)
     kind: rf_placeholder

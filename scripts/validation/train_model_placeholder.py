@@ -6,7 +6,7 @@ every galaxy of a reduced simulation.  The weights are restricted: they are
 written only under the restricted root (``$ROMANXYZ_RESTRICTED_ROOT``) and the
 script refuses any other destination.
 
-    ROMANXYZ_RESTRICTED_ROOT=/home/yongdaz/roman_restricted \\
+    ROMANXYZ_RESTRICTED_ROOT=<restricted root> \\
     pixi run -e post python scripts/validation/train_model_placeholder.py ../work_rdsim/group_001_RDSIM \\
         ../test_data/rdsim/direct_catalog_truth.ecsv $ROMANXYZ_RESTRICTED_ROOT/models/rf_placeholder_v1.joblib
 """

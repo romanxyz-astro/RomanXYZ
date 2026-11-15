@@ -11,7 +11,24 @@ from astropy.table import Table
 from .io import parse_filename, truth_catalog_path
 
 MANIFEST_COLUMNS = ["filepath", "filename", "kind", "sca", "field", "roll", "dither", "optical_element", "flavour",
-                    "exptime", "truth_file", "pair_key", "ra_center", "dec_center"]
+                    "exptime", "truth_file", "pair_key", "ra_center", "dec_center", "guide_mode", "guide_flag"]
+
+#: ``guide_flag`` bits: 1 = a WIM guide-mode label on a spectroscopic (grism / prism) exposure (an early mislabel:
+#: the keyword defaulted to WIM and said WSM only when guiding in WSM; such frames are kept and flagged),
+#: 2 = unguided (dropped from manifests by default, ``scan_rate_files(drop_unguided=True)``).
+GUIDE_WIM_ON_SPECTRAL, GUIDE_UNGUIDED = 1, 2
+
+
+def guide_flag(kind: str, guide_mode: str) -> int:
+    """``guide_flag`` bits from the exposure kind and ``meta.guide_star.guide_mode``."""
+
+    g = str(guide_mode or "").strip().upper()
+    flag = 0
+    if g and ("UNGUIDED" in g or g in ("NONE", "OFF", "N/A")):
+        flag |= GUIDE_UNGUIDED
+    elif str(kind) in ("grism", "prism") and g.startswith("WIM"):
+        flag |= GUIDE_WIM_ON_SPECTRAL
+    return flag
 
 DEFAULT_PATTERNS = ("*_slitless_final.fits", "*_direct_final.fits", "*_cal.asdf", "*_l2.asdf", "*_grism_rate.fits")
 
@@ -31,7 +48,7 @@ def read_rate_metadata(path: str | Path) -> dict:
     path = Path(path)
     row = {name: "" for name in MANIFEST_COLUMNS}
     row.update({"filepath": str(path), "filename": path.name, "roll": np.nan, "exptime": np.nan,
-                "ra_center": np.nan, "dec_center": np.nan, "sca": -1})
+                "ra_center": np.nan, "dec_center": np.nan, "sca": -1, "guide_mode": "", "guide_flag": 0})
     row.update({k: v for k, v in parse_filename(path).items() if k in row})
     if path.suffix == ".asdf":
         row.update(_asdf_metadata(path))
@@ -52,6 +69,7 @@ def read_rate_metadata(path: str | Path) -> dict:
     elif path.suffix != ".asdf":
         row["ra_center"], row["dec_center"] = _header_center(path)
     row["pair_key"] = f"{row['field']}_roll{row['roll']:g}_{row['dither']}_SCA{int(row['sca']):02d}"
+    row["guide_flag"] = guide_flag(row.get("kind", ""), row.get("guide_mode", ""))
     return row
 
 
@@ -93,8 +111,10 @@ def _asdf_metadata(path: Path) -> dict:
         return asdf_labels(model, path)
 
 
-def scan_rate_files(roots, patterns: Iterable[str] = DEFAULT_PATTERNS) -> Table:
+def scan_rate_files(roots, patterns: Iterable[str] = DEFAULT_PATTERNS, drop_unguided: bool = True) -> Table:
     rows = [read_rate_metadata(path) for path in find_rate_files(roots, patterns)]
+    if drop_unguided:                       # only guided (tracked) exposures; WIM labels on spectral frames are kept, flagged
+        rows = [r for r in rows if not (int(r.get("guide_flag", 0)) & GUIDE_UNGUIDED)]
     if not rows:
         return Table(names=MANIFEST_COLUMNS, dtype=[str] * len(MANIFEST_COLUMNS))
     return Table(rows=rows, names=MANIFEST_COLUMNS)

@@ -313,10 +313,21 @@ def _detect_with_photutils(sci: np.ndarray, cfg: dict) -> dict:
         contrast=float(cfg["deblend_cont"]),
     )
     cat = SourceCatalog(data_sub, segment, convolved_data=convolved, mask=bad, error=bkg.background_rms)
+    xc = np.asarray(_attr_compat(cat, "x_centroid", "xcentroid"), dtype=float)
+    yc = np.asarray(_attr_compat(cat, "y_centroid", "ycentroid"), dtype=float)
+    if str(cfg.get("centroid", "barycenter")) == "win":
+        # v0.4: windowed centroid (SExtractor XWIN): a bright star's segment stretched along its spikes can put the
+        # barycentre several px off the core; fall back to the barycentre where the windowed centroid fails
+        try:
+            cw = np.asarray(cat.centroid_win, dtype=float).reshape(-1, 2)
+            ok = np.isfinite(cw).all(axis=1) & (np.hypot(cw[:, 0] - xc, cw[:, 1] - yc) < 20)
+            xc, yc = np.where(ok, cw[:, 0], xc), np.where(ok, cw[:, 1], yc)
+        except Exception:  # noqa: BLE001
+            pass
 
     return {
-        "x": np.asarray(_attr_compat(cat, "x_centroid", "xcentroid"), dtype=float),
-        "y": np.asarray(_attr_compat(cat, "y_centroid", "ycentroid"), dtype=float),
+        "x": xc,
+        "y": yc,
         "flux": np.asarray(cat.segment_flux, dtype=float),
         "area": np.asarray(cat.area.value, dtype=float),
         "a": np.asarray(_unitless(_attr_compat(cat, "semimajor_axis", "semimajor_sigma")), dtype=float),
