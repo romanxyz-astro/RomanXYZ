@@ -571,7 +571,7 @@ def main():
         t = Table(rows=rows or None, names=["ID", "z", "z_conf", "anchor", "anchor_snr", "why", "mag_ab", "snr_direct", "flux_radius",
                                            "spec1d", "spec2d"],
                   dtype=[int, float, int, str, float, str, float, float, float, str, str])
-        t["category"] = "high-z (NEXUS z, forced extraction)"
+        t["category"] = "high-z (spectroscopic z, forced extraction)"
         t["family"] = t["anchor"]
         t.sort("anchor_snr", reverse=True)
         t.write(a.out / "highz_forced.ecsv", format="ascii.ecsv", overwrite=True)

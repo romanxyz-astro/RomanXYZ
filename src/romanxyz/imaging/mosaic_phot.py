@@ -151,7 +151,7 @@ def refine_catalog(catalog_path, mosaics_dir, prepared_dir, config: dict | None 
             zps.setdefault(str(h.get("RG_ELEM")), []).append(float(h["RG_ZP"]))
     zps = {b: float(np.median(v)) for b, v in zps.items()}
     apc = forced_photometry(cat, {b: p for b, p in mosaics.items() if b in zps}, zps, cfg)
-    cat.meta["catalog_mosaic"] = (f"COM v0.4 mosaic refinement: {moved} bright/saturated sources re-centred on the "
+    cat.meta["catalog_mosaic"] = (f"mosaic refinement: {moved} bright/saturated sources re-centred on the "
                                   f"{cfg['detection_band']} mosaic (pos_shift_px); forced r={cfg['r_ap']:g} px photometry "
                                   f"*_ap (uJy, AB) with aperture corrections {', '.join(f'{b} {v:.3f}' for b, v in apc.items())}")
     cat.write(catalog_path, format="ascii.ecsv", overwrite=True)
