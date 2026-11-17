@@ -102,8 +102,10 @@ def main():
                 p = paths(G, sid)
             if new:
                 m = {b: (23.9 - 2.5 * np.log10(r[f"f_{b}"]) if r[f"f_{b}"] > 0 else np.nan) for b in ("f158", "f184")}
+                own = [b.upper() for b in ("f158", "f184") if f"snr_{b}" in D.colnames and np.nan_to_num(float(r[f"snr_{b}"])) >= 5]
                 why = (f"forced F158 {m['f158']:.2f}, F184 {m['f184']:.2f}; F106 S/N {r['f106_forced_snr']:.1f}, F106-F158 > "
-                       f"{r['f106_f158_min']:.1f} (F146 detection only)" + ("; compact" if r["compact"] else "")
+                       f"{r['f106_f158_min']:.1f}; detected in F146" + (" + " + "/".join(own) if own else "")
+                       + ("; compact" if r["compact"] else "")
                        + (f"; Lya? z={r['lya_z']:.2f} S/N {r['lya_snr']:.0f}" if "lya_found" in D.colnames and r["lya_found"] else ""))
                 snr_det = float(r["f_f146"] / r["e_f146"]) if r["e_f146"] > 0 else np.nan
             else:

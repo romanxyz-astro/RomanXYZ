@@ -196,12 +196,21 @@ def main():
                     veto[j].append("inconsistent " + "/".join(inc))
                 if ph & SC.KRON_BIT["F146"]:      # the F146 detection is a single-exposure flux > 3x the mosaic's
                     veto[j].append("F146 detection contaminated")
+        # detected in F158 or F184 on its own (the band's own catalogue detection, S/N >= 5), not only in F146 with
+        # forced F158 / F184 fluxes at the F146 position
+        own = np.zeros(len(d), bool)
+        for b in ("f158", "f184"):
+            if f"snr_{b}" in d.colnames:
+                own |= np.nan_to_num(np.asarray(d[f"snr_{b}"], float)) >= 5
+        d["own_f158_f184"] = own
+        for j in np.flatnonzero(~own):
+            veto[j].append("only detected in F146")
         notuse = SC.add_star_columns(d, sc)
         for j in np.flatnonzero(notuse):
             veto[j].append(str(d["star_class"][j]))
         d["veto"] = ["; ".join(v) for v in veto]
         bad = np.array([bool(v) for v in veto], bool)
-        print(f"  vetoed {int(bad.sum())} (blue detection {sum('blue' in v for v in d['veto'])}, spike "
+        print(f"  vetoed {int(bad.sum())} (only detected in F146 {int((~own).sum())}, blue detection {sum('blue' in v for v in d['veto'])}, spike "
               f"{sum('spike' in v for v in d['veto'])}, inconsistent {sum('inconsistent' in v for v in d['veto'])}, F146 detection "
               f"contaminated {sum('F146 detection' in v for v in d['veto'])}, star/artifact "
               f"{int(notuse.sum())}){' (kept, flagged)' if a.keep_vetoed else ' -> dropouts_vetoed.ecsv'}")
@@ -210,7 +219,8 @@ def main():
             d = d[~bad]
         d.meta["selection"] = (f"quicklook_highz_structure --dropout-selection f106: catalogue F146 S/N >= 10 (detection), forced "
                                f"F146 S/N >= 5, F158 S/N >= 5, F184 S/N >= 3, F106 S/N < 2, F106(2sig) - F158 > {a.break_min:g}, "
-                               "F158 - F184 < 0.5 (forced mosaic photometry, F146 in no colour); vetoes: blue_det, spike on "
+                               "F158 - F184 < 0.5 (forced mosaic photometry, F146 in no colour); vetoes: not detected on its own in F158 or F184 "
+                               "(catalogue S/N >= 5), blue_det, spike on "
                                "F106/F158/F184, inconsistent F158/F184, contaminated F146 detection, star/artifact")
     d["compact"] = np.asarray(d["flux_radius"], float) < 1.6
     d.sort("mag_ab")

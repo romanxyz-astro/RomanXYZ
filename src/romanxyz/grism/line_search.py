@@ -447,11 +447,15 @@ def _align_image(h, band: str = "F146"):
     hdu = None
     for name in (f"ALIGN_{band}", "ALIGN_F146", "ALIGN_F158", "ALIGN_F106", "ALIGN_F184"):
         try:
-            hdu = h[name]
-            break
+            cand = h[name]
         except KeyError:
             continue
-    if hdu is None or hdu.data is None or np.asarray(hdu.data).ndim != 3 or not np.asarray(hdu.data).shape[0]:
+        d = None if cand.data is None else np.asarray(cand.data, float)
+        # skip a band whose mosaic does not cover the source (an all-zero / non-finite cut-out)
+        if d is not None and d.ndim == 3 and d.shape[0] and np.nanmax(np.abs(np.nan_to_num(d))) > 0:
+            hdu = cand
+            break
+    if hdu is None:
         return None
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", RuntimeWarning)

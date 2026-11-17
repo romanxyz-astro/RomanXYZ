@@ -574,6 +574,24 @@ def main():
         t["category"] = "high-z (spectroscopic z, forced extraction)"
         t["family"] = t["anchor"]
         t.sort("anchor_snr", reverse=True)
+        if len(t):                       # one row per source: a catalogue can list the same galaxy twice (keep the strongest line)
+            _, first = np.unique(np.asarray(t["ID"]), return_index=True)
+            t = t[np.sort(first)]
+        # would the blind run have found it?  in the main extraction (line search), and its adopted z_best vs the spec-z
+        lcp, zbp = a.group / "grism/line_search/line_candidates.ecsv", a.group / "post/redshifts_best.ecsv"
+        blind = set(int(i) for i in Table.read(lcp, format="ascii.ecsv")["ID"]) if lcp.exists() else set()
+        zb = ({int(r["ID"]): (float(r["z_best"]), str(r["z_grade"])) for r in Table.read(zbp, format="ascii.ecsv")}
+              if zbp.exists() else {})
+        zbl = [zb.get(int(i), (np.nan, "")) for i in t["ID"]]
+        t["blind_extracted"] = np.array([int(i) in blind for i in t["ID"]], bool)
+        t["z_blind"] = np.array([z for z, _ in zbl], float)
+        t["z_blind_grade"] = np.array([g for _, g in zbl], str) if len(t) else np.array([], str)
+        t["blind_ok"] = np.abs(t["z_blind"] - np.asarray(t["z"], float)) / (1 + np.asarray(t["z"], float)) < 0.02
+        t["why"] = [w + (f"; blind run: z_best {zz:.3f} grade {g} ({'agrees' if ok else 'differs'})" if ex and np.isfinite(zz) else
+                         "; blind run: extracted, no redshift" if ex else "; blind run: below the extraction cut (direct S/N < 30 or not repeated)")
+                    for w, ex, zz, g, ok in zip(t["why"], t["blind_extracted"], t["z_blind"], t["z_blind_grade"], t["blind_ok"])]
+        print(f"  blind run: {int(t['blind_extracted'].sum())} extracted; z_best agrees for {int(t['blind_ok'].sum())} "
+              f"(grade A/B {int(np.sum(t['blind_ok'] & np.isin(t['z_blind_grade'], ['A', 'B'])))})")
         t.write(a.out / "highz_forced.ecsv", format="ascii.ecsv", overwrite=True)
         zz = np.asarray(t["z"], float)
         print(f"highz_forced: {len(t)} (z>4: {int(np.sum(zz > 4))}; any line S/N>=3: {int(np.sum(np.asarray(t['anchor_snr']) >= 3))}; "

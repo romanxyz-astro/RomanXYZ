@@ -136,15 +136,32 @@ def run_imaging_group(group_manifest, output_root, config: dict, step: str = "al
     if step in ("catalog", "all"):
         for out in map_workers(_catalog_worker, tasks, n_workers):
             rows.append(status_row("catalog", out["input"], out["output"], out["status"], out["notes"]))
+        from .confirm import covered, detection_frames, repeat_detections
+
+        fb = [str(b).upper() for b in (cfg.get("fallback_bands") or [])]
+        det_cfg_band = cfg.get("detection_band")
+        det_cov = None
+        if fb:
+            bands_here = {str(r["optical_element"]).upper() for r in direct if "optical_element" in direct.colnames}
+            det_name = detection_band(sorted(bands_here), det_cfg_band) if len(bands_here) > 1 else None
+            if det_name:
+                det_frames = detection_frames(direct, dirs["prepared"], dirs["catalogs"], det_name)
+                det_cov = lambda ra, dec: covered(ra, dec, det_frames, edge_pix=float(cfg.get("fallback_edge_pix", 8.0)))  # noqa: E731
         merged = merge_catalogs([t["catalog"] for t in tasks], [t["exp_key"] for t in tasks],
-                                match_arcsec=float(cfg.get("merge_radius_arcsec", 0.25)), det_band=cfg.get("detection_band"))
+                                match_arcsec=float(cfg.get("merge_radius_arcsec", 0.25)), det_band=det_cfg_band,
+                                fallback_bands=fb, det_coverage=det_cov)
         rc = dict(cfg.get("repeat_confirmation", {}))
         if rc.get("enabled", True) and len(merged):
-            from .confirm import detection_frames, repeat_detections
-
-            repeat_detections(merged, detection_frames(direct, dirs["prepared"], dirs["catalogs"], merged.meta.get("detection_band")),
-                              match_arcsec=float(cfg.get("merge_radius_arcsec", 0.25)), edge_pix=float(rc.get("edge_pix", 8.0)),
-                              min_cover=int(rc.get("min_cover", 3)), min_fraction=float(rc.get("min_fraction", 0.25)))
+            kw = dict(match_arcsec=float(cfg.get("merge_radius_arcsec", 0.25)), edge_pix=float(rc.get("edge_pix", 8.0)),
+                      min_cover=int(rc.get("min_cover", 3)), min_fraction=float(rc.get("min_fraction", 0.25)))
+            repeat_detections(merged, detection_frames(direct, dirs["prepared"], dirs["catalogs"], merged.meta.get("detection_band")), **kw)
+            fbk = np.asarray(merged["det_band"]).astype(str) != str(merged.meta.get("detection_band")) if "det_band" in merged.colnames else None
+            if fbk is not None and fbk.any():
+                # fallback sources: confirmed across the exposures of all fallback bands together (few per band)
+                sub_t = merged[fbk]
+                repeat_detections(sub_t, detection_frames(direct, dirs["prepared"], dirs["catalogs"], fb), **kw)
+                for c in ("n_cover", "n_det", "repeat_confirmed"):
+                    merged[c][fbk] = sub_t[c]
         ds = dict(cfg.get("artifacts", {}).get("detector_stack", {}))
         if ds.get("enabled", False) and len(merged):
             add_artifact_flags(merged, direct, dirs, ds)
@@ -508,10 +525,16 @@ def detection_band(bands, configured=None, grism_um: float = 1.45) -> str:
     return min(bands, key=lambda b: abs(BAND_PIVOT_UM.get(str(b).upper(), 99.0) - grism_um)) if bands else ""
 
 
-def merge_catalogs(paths: list[str], pair_keys: list[str], match_arcsec: float = 0.25, det_band=None) -> Table:
+def merge_catalogs(paths: list[str], pair_keys: list[str], match_arcsec: float = 0.25, det_band=None,
+                   fallback_bands=None, det_coverage=None, fallback_match_arcsec: float = 1.0) -> Table:
     """One group catalog.  Single band: the per-exposure catalogs concatenated, the highest-S/N detection of each
     source kept.  Several bands: that for the detection band (:func:`detection_band`), plus ``mag_<band>``,
-    ``snr_<band>``, ``flux_<band>`` (Kron) of every band from the positional match of its own merged catalog."""
+    ``snr_<band>``, ``flux_<band>`` (Kron) of every band from the positional match of its own merged catalog.
+
+    ``fallback_bands`` (ordered, e.g. the bands nearest the detection band first) with ``det_coverage(ra, dec) -> n``:
+    where no detection-band frame covers the sky, that band's sources are added (not within ``fallback_match_arcsec``
+    of a source already in), numbered after the detection-band sources so those keep their IDs; ``det_band`` names
+    the band each source was detected in."""
 
     tables = []
     for path, key in zip(paths, pair_keys):
@@ -526,10 +549,31 @@ def merge_catalogs(paths: list[str], pair_keys: list[str], match_arcsec: float =
     det = detection_band(bands, det_band)
     by_band = {b: _merge_one([t for t in tables if "band" in t.colnames and str(t["band"][0]) == b], match_arcsec) for b in bands}
     merged = by_band[det]
-    merged.meta["detection_band"] = det
-    merged.meta["bands"] = bands
+    merged["det_band"] = det
     from astropy.coordinates import SkyCoord
     import astropy.units as u
+
+    n_det_band, added = len(merged), {}
+    for b in [str(x).upper() for x in (fallback_bands or [])]:
+        t = by_band.get(b)
+        if b == det or t is None or not len(t) or det_coverage is None:
+            continue
+        out = np.asarray(det_coverage(t["RA"], t["DEC"])) == 0
+        if len(merged):
+            _, sep, _ = SkyCoord(t["RA"], t["DEC"], unit="deg").match_to_catalog_sky(SkyCoord(merged["RA"], merged["DEC"], unit="deg"))
+            out &= sep > fallback_match_arcsec * u.arcsec
+        add = t[out]
+        if not len(add):
+            continue
+        add["det_band"] = b
+        add["ID"] = np.arange(len(merged) + 1, len(merged) + len(add) + 1)
+        merged = vstack([merged, add], metadata_conflicts="silent")
+        added[b] = len(add)
+    merged.meta["detection_band"] = det
+    merged.meta["bands"] = bands
+    if added:
+        merged.meta["fallback_bands"] = {"detection_band_sources": n_det_band, "added": added,
+                                         "rule": f"outside every {det} frame, > {fallback_match_arcsec:g}\" from a source already in"}
 
     c0 = SkyCoord(merged["RA"], merged["DEC"], unit="deg")
     for b, t in by_band.items():

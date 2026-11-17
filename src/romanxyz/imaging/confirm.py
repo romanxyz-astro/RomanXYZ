@@ -68,13 +68,36 @@ def repeat_detections(merged: Table, frames: list[tuple[str, str]], match_arcsec
     return merged
 
 
-def detection_frames(direct_rows, prepared_dir: Path, catalog_dir: Path, band: str | None) -> list[tuple[str, str]]:
-    """``(prepared, catalog)`` of the direct frames of ``band`` (all frames if ``band`` is empty)."""
+def covered(ra, dec, frames: list[tuple[str, str]], edge_pix: float = 8.0) -> np.ndarray:
+    """Number of frames (``(prepared_fits, _)``) whose footprint, ``edge_pix`` inside the detector, covers each position."""
 
+    import warnings
+
+    from astropy.io import fits
+    from astropy.wcs import WCS
+
+    ra, dec = np.asarray(ra, float), np.asarray(dec, float)
+    n = np.zeros(len(ra), int)
+    for prep, _ in frames:
+        if not Path(prep).exists():
+            continue
+        hdr = fits.getheader(prep, "SCI")
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            x, y = WCS(hdr).celestial.world_to_pixel_values(ra, dec)
+        nx, ny = int(hdr["NAXIS1"]), int(hdr["NAXIS2"])
+        n += np.isfinite(x) & np.isfinite(y) & (x >= edge_pix) & (x < nx - edge_pix) & (y >= edge_pix) & (y < ny - edge_pix)
+    return n
+
+
+def detection_frames(direct_rows, prepared_dir: Path, catalog_dir: Path, band) -> list[tuple[str, str]]:
+    """``(prepared, catalog)`` of the direct frames of ``band`` (a name or a list of names; all frames if empty)."""
+
+    bands = {str(b).upper() for b in ([band] if isinstance(band, str) else (band or []))}
     out = []
     for r in direct_rows:
         elem = str(r["optical_element"]).upper() if "optical_element" in r.colnames else ""
-        if band and elem and elem != str(band).upper():
+        if bands and elem and elem not in bands:
             continue
         stem = Path(str(r["filepath"])).stem
         out.append((str(prepared_dir / f"{stem}_bkgsub.fits"), str(catalog_dir / f"{stem}_cat.ecsv")))
