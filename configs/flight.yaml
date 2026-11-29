@@ -41,3 +41,5 @@ grism:
     enabled: false
 post:
   enabled: true                   # line-template redshifts (lineid)
+  tfit:
+    enabled: true                 # full-spectrum template redshifts (grism only); needs the `post` env + fetch-eazy

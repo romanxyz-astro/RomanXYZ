@@ -221,6 +221,10 @@ grism:
     frame_max_dx_pix: 2.0       # per-exposure constants: an exposure whose median offset from the SCA field exceeds these
     frame_max_dy_pix: 6.0       #   (or < half its stars within 1.5x) locked on a wrong start: measured again from the field
   line_search: true
+  prune:                        # strip the per-exposure planes of 2-D products without a line candidate (step prune)
+    enabled: false              # also run within --step all (after line-search); the coadds, per-roll coadds, STATS,
+                                #   direct cut-outs and WAVE-0 stay; extract1d / line-search cannot rerun on pruned files
+    min_line_snr: 5.0           # sources with a line candidate at S/N >= this keep their exposures (exposure tests, stamps)
   stamps:                    # kinematic stamps at the emission lines (step stamps; docs/stamps.md)
     enabled: false              # also run within --step all
     targets: null               # table with ID, z; null = best clean line-search candidate per ID
@@ -312,6 +316,19 @@ post:                           # romanxyz run-post-group (and reduce, when enab
     enabled: false              # EAZY; needs `pixi run -e post` and `pixi run -e post fetch-eazy`
     photz_catalog: null         # table with ID, f_<band>, e_<band> (uJy) in Roman bands F062-F213
     photz_pz: null              # or an external p(z): npz with ids, zgrid, pz
+  tfit:                         # full-spectrum template redshifts, grism only (post/tfit.py -> <post>/redshifts_tfit.ecsv)
+    enabled: false              # needs `pixi run -e post` and `pixi run -e post fetch-eazy` (eazy-py templates)
+    estimator: optimal          # optimal | boxcar: flux - contam of that extraction
+    templates: blue_sfhz_13     # eazy-py templates/sfhz/<name>.param (z ~ 0 column)
+    z_min: 0.03
+    z_max: 3.6
+    dlnz: 0.001                 # ln(1 + z) step (G150 LSF sigma ~ 7e-4 in ln lambda)
+    poly_order: 10              # additive Legendre nuisance (flux calibration, continuum shape); -1 = none
+    sys_frac: 0.03              # fractional flux error added in quadrature
+    min_pix: 150                # fewer usable pixels: no fit
+    n_candidates: 5             # local chi2 minima kept (candidates column)
+    min_sep_dlnz: 0.01          # ... at least this far apart in ln(1 + z)
+    save_chi2: true             # <post>/tfit_chi2.npz: chi2 on the ln(1 + z) grid per source
   zbest:                        # one adopted redshift per source (post/zbest.py -> <post>/redshifts_best.ecsv); the
                                 #   quick-look lists and select_emitters take z from it (line-search z kept as z_ls)
     enabled: true

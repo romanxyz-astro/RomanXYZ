@@ -289,7 +289,9 @@ def extract_2d_sources(source_lists: dict[str, Path], catalog, output_dir, confi
             todo.append(source_id)
     # Batch sources that fall on the same frames (neighbours on the sky), so each worker's open-frame cache and the
     # shared page cache stay warm.
-    todo.sort(key=lambda sid: (tuple(sorted(f["grism_file"] for f in frames[sid])), int(sid)))
+    batch_key = {sid: (tuple(sorted(f["grism_file"] for f in frames[sid])), int(sid)) for sid in todo}
+    todo.sort(key=batch_key.__getitem__)
+    del batch_key
     # each task carries only its own sources' frames and catalog rows (a global map of 1e5 sources x 80 frames,
     # inherited by every worker, costs GBs per worker once reference counting touches it)
     tasks = [{"source_ids": ids, "frames": {sid: frames[sid] for sid in ids}, "rows": {sid: rows_by_id[sid] for sid in ids},
@@ -1357,3 +1359,32 @@ def _copy_source_row_to_header(header, source_row, source_id):
             header["HIERARCH " + name] = value
         except Exception:  # noqa: BLE001 - header-unfriendly values are skipped
             continue
+
+
+_EXPOSURE_HDU = __import__("re").compile(r"^(WAVE|DQ2D|WHT2D|LINE2D|SPEC2D|CONTAM2D|CONTAMERR2D|DECONTAM2D|COV2D|COVX2D|COVL2D)-\d+$")
+
+
+def prune_exposure_planes(path) -> int:
+    """Strip the per-exposure planes from a 2-D product, in place: every ``<PLANE>-<i>`` extension and the per-exposure
+    ``ALIGN_<band>`` cubes go; the coadd, ``STATS``, the direct cut-outs, the per-roll coadds (``-ROLL<r>``,
+    ``ALIGNROLL_<band>``) and ``WAVE-0`` (the strip orientation of the first exposure) stay.  The primary header gets
+    ``PRUNED = T`` and ``NFRAMEHD = 0``, so exposure loops skip the file.  Returns the number of extensions removed
+    (0 if the file was already pruned).  Used by the ``prune`` step for sources without a line candidate."""
+    from astropy.io import fits
+
+    path = Path(path)
+    with fits.open(path) as h:
+        if h[0].header.get("PRUNED", False):
+            return 0
+        keep, drop = [], 0
+        for x in h:
+            if (_EXPOSURE_HDU.match(x.name) and x.name != "WAVE-0") or x.name.startswith("ALIGN_"):
+                drop += 1
+                continue
+            keep.append(x.copy())
+        keep[0].header["PRUNED"] = (True, "per-exposure planes removed (no line candidate)")
+        keep[0].header["NFRAMEHD"] = 0
+        tmp = path.with_suffix(".pruning.fits")
+        fits.HDUList(keep).writeto(tmp, overwrite=True)
+    os.replace(tmp, path)
+    return drop

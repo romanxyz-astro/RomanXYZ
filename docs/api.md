@@ -107,7 +107,7 @@ kron_flux, kron_fluxerr, snr, mag_ab, a, b, theta, flux_radius, segment_flux, ar
 
 **`run_grism_group(group_manifest, output_root, config, step="all", run=True, overwrite=False, n_workers=1, direct_catalog=None) -> dict`**:
 runs the grism chain for one group. `step` is one of `prepare, source-lists, tracecal,
-contamination, extract2d, extract1d, line-search, stamps, plots, all`. Returns
+contamination, extract2d, extract1d, line-search, prune, stamps, linemaps, plots, all`. Returns
 `{"group_id", "dirs", "status": [status rows]}`.
 
 **`grism_dirs(output_dir) -> dict[str, Path]`**: the output directory layout.
@@ -243,6 +243,11 @@ wavelength in a rectified cutout.
 
 **`source_frame_map(source_lists) -> dict`**, **`source_output_path(output_dir, target, source_id) -> Path`**.
 
+**`prune_exposure_planes(path) -> int`**: strips the per-exposure planes (`<PLANE>-<i>`, `ALIGN_<band>`) from one
+2-D product in place and keeps the coadds, the per-roll coadds (`-ROLL<r>`, `ALIGNROLL_<band>`), `STATS`, the direct
+cut-outs and `WAVE-0`. Sets `PRUNED = T` and `NFRAMEHD = 0` in the primary header and returns the number of
+extensions removed (0 if already pruned). The `prune` step calls it for sources without a line candidate.
+
 ```python
 from astropy.io import fits
 h = fits.open("spec_2d_group_001_RDSIM_GRISM_ID7841_comb.fits")
@@ -250,6 +255,24 @@ for i in range(h[0].header["N_COADD"]):
     s, w = h[f"SPEC2D-{i}"].data, h[f"WAVE-{i}"].data
     print(h[f"SPEC2D-{i}"].header["DATAPATH"], w["wavelength"][[0, -1]], w["wave_err_sys"].mean())
 ```
+
+## `romanxyz.grism.inject`
+
+Synthetic sources for completeness tests, dispersed as `contamination.source_model` disperses catalogued sources
+but with an arbitrary spectrum. No pipeline step; completeness drivers call these functions.
+
+**`galaxy_image(re_pix, q=1.0, pa_deg=0.0, n_sersic=1.0, psf=None, size=None, offset=(0, 0), oversample=5) -> ndarray`**:
+unit-flux Sérsic image on a sky-aligned grid, convolved with `psf`; `re_pix <= 0` gives a point source.
+**`sky_thumbnail(img, pixel_arcsec, center=None) -> dict`**: the image as a `contamination.morphology_kernel` input.
+**`resample_to_grid(img, jac_from, jac_to, out_shape=None)`**: resamples a centred image between pixel grids.
+**`row_flux(wave_um, continuum=None, lines=(), sigma_kms=60.0)`**: flux on each trace sample from a continuum
+f_λ function and `(wave_A, flux)` lines (unresolved lines keep their flux). **`powerlaw_continuum(wave_A, mags)`**:
+f_λ through AB magnitudes at pivot wavelengths.
+**`dispersed_model(trace_model, sensitivity, sca, x0, y0, kernel, continuum=None, lines=(), sigma_kms=60.0, shift=(0, 0))`**:
+`(r0, c0, local)`, the source's dispersed image (e⁻ s⁻¹) on a local box, or None off the model; `shift` moves it by
+sub-pixel amounts. **`poisson_signal(local_rate, exptime, rng)`**: a Poisson realisation of the source's own signal.
+**`OverlayPlane(base, add, mode="sum", scale=1.0)`**: reads `base + add` lazily for the index operations the extraction
+uses; `mode="var"` gives `sqrt(base² + scale·max(add, 0))`, an error plane plus the injection's Poisson variance.
 
 ## `romanxyz.grism.stamps`
 
@@ -294,7 +317,7 @@ for st in p.select(line="Halpha"):
 ## `romanxyz.post`
 
 **`workflow.run_post_group(group_manifest, output_root, config, step="all", overwrite=False, n_workers=1) -> dict`**:
-`step` is one of `photz, lineid, model, all`. `COMMON_COLUMNS` lists the leading
+`step` is one of `photz, lineid, tfit, zbest, model, all`. `COMMON_COLUMNS` lists the leading
 columns of every redshift table.
 
 **`lineid.identify_spectrum(wave_um, flam, elam, phot=None, detect_snr=4.0, spatial_fwhm_px=None) -> LineIdResult`**:
@@ -303,6 +326,11 @@ prior_terms, meas_snr, flags, modes`.
 **`lineid.PhotPrior(zgrid=None, pz=None, bands={}, weight=0.0, use_break=False)`** holds
 the photo-z and band fluxes. **`lineid.score_redshifts(...)`** scores every redshift mode
 from matched-filter arrays.
+
+**`tfit.fit_spectrum(wave_um, flux, fluxerr, contam=None, contam_err=None, lnz=None, templates="blue_sfhz_13", poly_order=10, sys_frac=0.03, ...) -> TfitResult`**:
+`z, chi2_min, chi2_poly, npix, candidates [(z, chi2)], chi2` (on the grid), `dchi2`, `chi2_red`.
+**`tfit.fit_file(path, cfg=None)`**, **`tfit.run_tfit(spectra, post_dir, cfg=None, n_workers=1) -> dict`**,
+**`tfit.chi2_minima(lnz, chi2, n=5, min_sep=0.01)`**, **`tfit.lnz_grid(z_min, z_max, dlnz)`**, **`tfit.load_templates(name)`**; `TFIT_DEFAULTS`.
 
 **`photz.run_photz(photometry, out_dir, n_proc=1) -> dict`**, **`photz.fit_single_templates(flux, err, setup)`**,
 **`photz.template_setup(bands, n_proc=1)`**, **`photz.load_pz(path) -> {ID: (zgrid, pz)}`**; `FILTER_NUMBER` (Roman bands → eazy filter numbers).

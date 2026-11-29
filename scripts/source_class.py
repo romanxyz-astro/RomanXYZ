@@ -51,8 +51,19 @@ def load_star_class(group: Path, path="auto") -> dict | None:
 
 
 def load_spike_flags(group: Path, path="auto") -> Table | None:
+    """The spike / photometric flags; a table written with its bit layout in the metadata (``spike_bit_map``,
+    ``kron_bit_map``, ``sed_bit_map``: band sets other than F106/F146/F158/F184) updates SPIKE_BIT / KRON_BIT /
+    SED_BIT in place, so callers that use them read that layout."""
     p = _resolve(group, path, "spike_flags.ecsv")
-    return None if p is None else Table.read(p, format="ascii.ecsv")
+    if p is None:
+        return None
+    t = Table.read(p, format="ascii.ecsv")
+    for key, bits in (("spike_bit_map", SPIKE_BIT), ("kron_bit_map", KRON_BIT), ("sed_bit_map", SED_BIT)):
+        m = t.meta.get(key)
+        if isinstance(m, dict) and m:
+            bits.clear()
+            bits.update({str(k): int(v) for k, v in m.items()})
+    return t
 
 
 def add_star_columns(t: Table, sc: dict | None) -> np.ndarray:

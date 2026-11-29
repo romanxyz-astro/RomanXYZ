@@ -5,11 +5,13 @@ Steps (``--step`` selects one; ``all`` runs those enabled under ``post:``)::
     photz    EAZY photometric redshifts from a Roman photometry table (post/photz.py)
     lineid   line-template redshifts with posteriors, optionally with the photo-z prior (post/lineid.py);
              also every kept mode with its log terms apart (redshifts_lineid_modes.ecsv)
+    tfit     full-spectrum template redshifts from the grism spectrum alone, chi2(z) of stellar + nebular templates
+             with a Legendre nuisance (post/tfit.py; redshifts_tfit.ecsv, tfit_chi2.npz)
     zbest    one adopted redshift per source (post/zbest.py): the line-ID modes re-weighted by the photo-z p(z) and
              the magnitude-size prior, the line search where the line ID has nothing (redshifts_best.ecsv)
     model    a learned spectral model on the 1-D and 2-D spectra (post/model.py; restricted weights)
 
-``lineid`` and ``model`` write tables with the same leading columns
+``lineid``, ``tfit`` and ``model`` write tables with the same leading columns
 (:data:`COMMON_COLUMNS`) to ``post/redshifts_<method>.ecsv``; ``post.dir`` moves ``post/``.
 """
 
@@ -23,7 +25,7 @@ from astropy.table import Table
 
 from ..parallel import map_workers
 
-VALID_STEPS = ["photz", "lineid", "zbest", "model", "all"]
+VALID_STEPS = ["photz", "lineid", "tfit", "zbest", "model", "all"]
 #: Columns of ``redshifts_lineid_modes.ecsv`` (SAPPHIRES ``*_modes.ecsv`` plus the anchor's n_lines).
 MODE_COLUMNS = ("ID", "rank", "z", "anchor", "ln_data", "ln_prior", "ln_photz", "ln_break", "n_lines", "explains")
 #: Line-ID options (``post.lineid``) besides photz_weight / lyman_break / estimator / detect_snr.  ``morph_width``: the
@@ -101,6 +103,12 @@ def run_post_group(group_manifest, output_root, config: dict, step: str = "all",
                            "photz_pz": pz or "", "photz_weight": float(li_cfg.get("photz_weight", 0.5))})
         modes.write(dirs["post"] / "redshifts_lineid_modes.ecsv", format="ascii.ecsv", overwrite=True)
         out["lineid_modes"] = str(dirs["post"] / "redshifts_lineid_modes.ecsv")
+
+    tf_cfg = dict(pcfg.get("tfit", {}))
+    if step == "tfit" or (step == "all" and tf_cfg.get("enabled", False)):
+        from .tfit import run_tfit
+
+        out.update({k: str(v) for k, v in run_tfit(spectra, dirs["post"], tf_cfg, n_workers=n_workers).items()})
 
     zb_cfg = dict(pcfg.get("zbest", {}))
     if step == "zbest" or (step == "all" and zb_cfg.get("enabled", True)):

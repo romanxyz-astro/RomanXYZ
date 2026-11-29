@@ -95,28 +95,29 @@ def main():
         DG = a.dropout_group
         rows = []
         new = "f106_f158_min" in D.colnames
+        red = "f184" if ("f_f184" in D.colnames or "mag_f184" in D.colnames) else "f213"   # F213 where the group has no F184
         for r in D:
             sid = int(r["ID"])
             p = paths(DG, sid) if DG else ("", "")
             if not p[0]:
                 p = paths(G, sid)
             if new:
-                m = {b: (23.9 - 2.5 * np.log10(r[f"f_{b}"]) if r[f"f_{b}"] > 0 else np.nan) for b in ("f158", "f184")}
-                own = [b.upper() for b in ("f158", "f184") if f"snr_{b}" in D.colnames and np.nan_to_num(float(r[f"snr_{b}"])) >= 5]
-                why = (f"forced F158 {m['f158']:.2f}, F184 {m['f184']:.2f}; F106 S/N {r['f106_forced_snr']:.1f}, F106-F158 > "
+                m = {b: (23.9 - 2.5 * np.log10(r[f"f_{b}"]) if r[f"f_{b}"] > 0 else np.nan) for b in ("f158", red)}
+                own = [b.upper() for b in ("f158", red) if f"snr_{b}" in D.colnames and np.nan_to_num(float(r[f"snr_{b}"])) >= 5]
+                why = (f"forced F158 {m['f158']:.2f}, {red.upper()} {m[red]:.2f}; F106 S/N {r['f106_forced_snr']:.1f}, F106-F158 > "
                        f"{r['f106_f158_min']:.1f}; detected in F146" + (" + " + "/".join(own) if own else "")
                        + ("; compact" if r["compact"] else "")
                        + (f"; Lya? z={r['lya_z']:.2f} S/N {r['lya_snr']:.0f}" if "lya_found" in D.colnames and r["lya_found"] else ""))
                 snr_det = float(r["f_f146"] / r["e_f146"]) if r["e_f146"] > 0 else np.nan
             else:
-                why = (f"F146 {r['mag_f146']:.2f}, F158 {r['mag_f158']:.2f}, F184 {r['mag_f184']:.2f}; F106 forced S/N "
+                why = (f"F146 {r['mag_f146']:.2f}, F158 {r['mag_f158']:.2f}, {red.upper()} {r['mag_' + red]:.2f}; F106 forced S/N "
                        f"{r['f106_forced_snr']:.1f}, F106-F146 > {r['f106_f146_min']:.1f}" + ("; compact" if r["compact"] else ""))
                 snr_det = float(r["snr_f146"])
             rows.append((sid, float(r["lya_z"]) if new and "lya_found" in D.colnames and r["lya_found"] else np.nan,
                          "Lya" if new and "lya_found" in D.colnames and r["lya_found"] else "", snr_det, "F106 dropout", why,
                          np.nan, float(r["mag_ab"]), float(r["flux_radius"]), *p))
         carry = ["star_class", "star_prob", "spike_flag", "phot_flag", "blue_det", "veto", "f106_f158_min", "f158_f184",
-                 "lya_z", "lya_snr", "lya_found", "in_lae", "f_f106", "e_f106", "f_f158", "e_f158", "f_f184", "e_f184"]
+                 "lya_z", "lya_snr", "lya_found", "in_lae", "f_f106", "e_f106", "f_f158", "e_f158", f"f_{red}", f"e_{red}"]
         write("dropouts", rows, extra={("lya_z_grism" if k == "lya_z" else k): D[k] for k in carry if k in D.colnames})
 
     cbe_in = next((Q / f for f in ("cbe_raw.ecsv", "lrd_raw_veto.ecsv", "lrd_raw.ecsv") if (Q / f).exists()), None)

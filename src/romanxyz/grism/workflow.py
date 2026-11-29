@@ -31,7 +31,8 @@ from ..parallel import map_workers
 from ..status import error_note, status_row, write_status
 from .config import build_grism_config
 
-VALID_STEPS = ["prepare", "source-lists", "tracecal", "contamination", "extract2d", "extract1d", "line-search", "stamps", "linemaps", "plots", "all"]
+VALID_STEPS = ["prepare", "source-lists", "tracecal", "contamination", "extract2d", "extract1d", "line-search", "prune", "stamps", "linemaps",
+               "plots", "all"]
 
 
 def grism_dirs(output_dir: Path) -> dict[str, Path]:
@@ -265,6 +266,26 @@ def run_grism_group(group_manifest, output_root, config: dict, step: str = "all"
                                f"{len(cand)} candidates of {n_src} sources from {len(files)} spectra; {n_o0} on a bright "
                                f"source's order-0 image; {int(np.sum(cand_t['contam_edge']))} on a contamination edge"))
 
+    # -- prune the per-exposure planes of sources without a line candidate --------------------------------------------
+    # (opt-in: grism.prune.enabled; or --step prune).  The per-exposure planes are most of a 2-D product; sources with
+    # a line candidate at S/N >= min_line_snr keep them (exposure tests, kinematics, line stamps), the others keep the
+    # coadds.  Run after every step that reads the exposures of all sources (extract1d, line search).
+    prune_cfg = dict(gcfg_raw.get("prune", {}))
+    if step == "prune" or (step == "all" and prune_cfg.get("enabled", False)):
+        if not line_path.exists():
+            rows.append(status_row("prune", dirs["extract2d"], dirs["extract2d"], "error", "no line_candidates.ecsv"))
+        else:
+            lc = Table.read(line_path, format="ascii.ecsv")
+            smin = float(prune_cfg.get("min_line_snr", 5.0))
+            keep_ids = set(int(i) for i in np.asarray(lc["ID"])[np.asarray(lc["snr"], float) >= smin])
+            files = [p for p in sorted(dirs["extract2d"].glob(f"spec_2d_{group_id}_*_ID*_comb.fits"))
+                     if int(p.stem.split("_ID")[-1].split("_")[0]) not in keep_ids]
+            outs = map_workers(_prune_chunk, _chunks([str(p) for p in files], 200), n_workers)
+            n_pruned = sum(o_[0] for o_ in outs)
+            rows.append(status_row("prune", dirs["extract2d"], dirs["extract2d"], "completed",
+                                   f"{n_pruned} of {len(files)} files without a line candidate at S/N >= {smin:g} pruned; "
+                                   f"{len(keep_ids)} sources keep their exposures"))
+
     # -- kinematic stamps --------------------------------------------------------
     stamp_cfg = dict(gcfg_raw.get("stamps", {}))
     if step == "stamps" or (step == "all" and stamp_cfg.get("enabled", False)):
@@ -329,6 +350,21 @@ def run_grism_group(group_manifest, output_root, config: dict, step: str = "all"
 # ---------------------------------------------------------------------------
 # helpers & workers
 # ---------------------------------------------------------------------------
+
+
+def _prune_chunk(paths) -> tuple[int, int]:
+    from .extract2d import prune_exposure_planes
+
+    n = m = 0
+    for p in paths:
+        try:
+            k = prune_exposure_planes(p)
+        except Exception as exc:  # noqa: BLE001
+            print(f"prune {p}: {exc}")
+            continue
+        n += k > 0
+        m += k
+    return n, m
 
 
 def _chunks(items, size):

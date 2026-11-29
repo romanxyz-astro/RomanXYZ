@@ -16,7 +16,9 @@ the exposures, not a zeroth order) and keeps, in order:
    single-Gaussian FWHM < 600 km/s) none passes.  This replaces the old 2000 km/s floor (``--balmer floor``
    ``--min-fwhm-ha``): a narrow Halpha + [NII] blend fitted by one Gaussian reaches ~500-1700 km/s at z < 1 for
    [NII]/Halpha = 0.3-1, but < 200 km/s at z > 1.4, where G150 separates [NII]6585 from Halpha.  Hbeta anchors keep
-   the broad-line list's >= 1000 km/s;
+   the broad-line list's >= 1000 km/s.  Below the redshift where Halpha enters the band (z < 0.59), HeI 10833 or
+   Pabeta anchors need intrinsic FWHM >= ``--min-fwhm-broad`` (no decomposition: neither has a narrow blend at R~460;
+   ``--no-nir-broad`` to skip);
 2. compact: flux_radius <= ``--psf-factor`` (1.5) x the PSF r50 (median r50 of bright, star-like sources), or a
    point-like core (peak_frac >= ``--point-peak`` (0.75) x the median peak_frac of the star-like sources: an AGN on
    a resolved host);
@@ -40,7 +42,8 @@ decrement (broad Halpha/Hbeta, Hbeta in band at z >= 1.06; an undetected Hbeta i
 
 Bright / known-quasar labels (rows kept): ``bright`` F146 < ``--bright-mag`` (17), ``desi_qso`` (<= 1" from a DESI DR1
 quasar, external/qso/qso_field_crossmatch.ecsv), ``qso_like`` = either; with ``--veto`` ``class`` = "type-1 QSO-like"
-for those, else "LRD candidate" / "LBD candidate" / "CBE candidate" after the tier.  Writes every CBE to ``--out``
+for those, else "LRD candidate" / "LBD candidate" / "CBE candidate" after the tier.  ``desi_zmismatch``: matched to a
+DESI quasar at another redshift (|dz|/(1+z) > 0.02), so the line identification is wrong (e.g. MgII taken for HeI).  Writes every CBE to ``--out``
 and the LRD-like rows to ``--tier1-out``; prints the count after each step and, for each cut, the number that would
 pass without it (the cut's leverage).
 """
@@ -59,10 +62,14 @@ from romanxyz.products.emitters import equivalent_width
 from romanxyz.products.science import intrinsic_fwhm_kms
 
 HA, HB = 6564.61, 4862.69
+NIR_BROAD = ("HeI10833", "Pabeta")   # broad-line anchors used where Halpha is out of the band
+LAM_MIN_A = 10440.0                     # bluest line centre of the line search (A): Halpha enters at z = 0.59
 N2R, N2B, S2A, S2B = 6585.27, 6549.86, 6718.29, 6732.67
 C_KMS = 299792.458
 #: Roman WFI filter edges (um) and pivots, for the Halpha correction of the band magnitudes
-BANDS = {"f106": (0.927, 1.192, 1.060), "f158": (1.380, 1.774, 1.577), "f184": (1.683, 2.000, 1.842)}
+BANDS_ALL = {"f106": (0.927, 1.192, 1.060), "f158": (1.380, 1.774, 1.577), "f184": (1.683, 2.000, 1.842), "f213": (1.950, 2.300, 2.125)}
+BANDS = {k: BANDS_ALL[k] for k in ("f106", "f158", "f184")}
+RED = "f184"     # the red band of the colours / slope: F184, or F213 where the group has no F184 (set in main())
 
 
 def line_flux(w, f, e, lam, half):
@@ -175,7 +182,7 @@ def stellar_locus(cat, stars):
     """Running median (and robust scatter) of F158-F184 against F106-F158 for the star-like sources."""
 
     x = np.asarray(cat["mag_f106"], float) - np.asarray(cat["mag_f158"], float)
-    y = np.asarray(cat["mag_f158"], float) - np.asarray(cat["mag_f184"], float)
+    y = np.asarray(cat["mag_f158"], float) - np.asarray(cat[f"mag_{RED}"], float)
     ok = stars & np.isfinite(x) & np.isfinite(y)
     x, y = x[ok], y[ok]
     edges = np.arange(np.percentile(x, 1), np.percentile(x, 99) + 0.1, 0.1)
@@ -203,6 +210,7 @@ def main():
     ap.add_argument("--min-fwhm-broad", type=float, default=1200.0)
     ap.add_argument("--min-snr-broad", type=float, default=4.0)
     ap.add_argument("--min-fwhm-ha", type=float, default=2000.0, help="--balmer floor only")
+    ap.add_argument("--no-nir-broad", action="store_true", help="drop the HeI 10833 / Pabeta route at z < 0.59")
     ap.add_argument("--psf-factor", type=float, default=1.5)
     ap.add_argument("--point-peak", type=float, default=0.75, help="x the stars' median peak_frac (0 to disable)")
     ap.add_argument("--min-axis-ratio", type=float, default=0.6)
@@ -216,6 +224,9 @@ def main():
     G = a.group
     out = a.out or G / "quicklook/cbe_raw.ecsv"
     cat = Table.read(G / "imaging/catalogs/direct_catalog.ecsv", format="ascii.ecsv")
+    global BANDS, RED
+    RED = "f184" if "mag_f184" in cat.colnames else "f213"
+    BANDS = {k: BANDS_ALL[k] for k in ("f106", "f158", RED) if f"mag_{k}" in cat.colnames}
     crow = {int(r["ID"]): r for r in cat}
     m = np.asarray(cat["mag_ab"], float); r50 = np.asarray(cat["flux_radius"], float); pk = np.asarray(cat["peak_frac"], float)
     stars = (m > 18) & (m < 21) & (pk > np.nanpercentile(pk[(m > 18) & (m < 21)], 90))
@@ -246,6 +257,8 @@ def main():
         bn = broad_narrow_fit(w, tot - np.nan_to_num(con), le, z, float(c["flux_radius"])) if anc == "Halpha" else None
         if anc == "Hbeta":
             balmer = True
+        elif anc in NIR_BROAD and not a.no_nir_broad and HA * (1 + z) < LAM_MIN_A:
+            balmer = fwk >= a.min_fwhm_broad       # HeI 10833 / Pabeta at z < 0.59 (Halpha out of the band)
         elif anc != "Halpha":
             balmer = False
         elif a.balmer == "floor":
@@ -263,7 +276,7 @@ def main():
         ew = float(r["ew_obs_A"]) if "ew_obs_A" in bl.colnames else float(equivalent_width(G, b))
         ew_ok = bool(np.isfinite(ew) and ew >= a.min_ew)
         real, es, _ = line_not_break(w, tot, con, le, cen, fwA)
-        x = float(c["mag_f106"]) - float(c["mag_f158"]); y = float(c["mag_f158"]) - float(c["mag_f184"])
+        x = float(c["mag_f106"]) - float(c["mag_f158"]); y = float(c["mag_f158"]) - float(c[f"mag_{RED}"])
         dstar = np.nan
         if np.isfinite(x) and np.isfinite(y) and lx.size and lx.min() - 0.05 <= x <= lx.max() + 0.05:
             k = int(np.argmin(np.abs(lx - x)))
@@ -336,6 +349,7 @@ def main():
     t["bright"] = np.asarray(t["mag_ab"], float) < a.bright_mag
     t["desi_qso"] = np.array([int(i) in qz for i in t["ID"]], bool)
     t["desi_z"] = np.array([qz.get(int(i), np.nan) for i in t["ID"]], float)
+    t["desi_zmismatch"] = t["desi_qso"] & (np.abs(t["desi_z"] - np.asarray(t["z"], float)) / (1 + np.asarray(t["z"], float)) > 0.02)
     t["qso_like"] = t["bright"] | t["desi_qso"]
     lab = {"LRD-like": "LRD candidate", "LBD-like": "LBD candidate", "CBE": "CBE candidate"}
     t["class"] = np.where(t["qso_like"] & a.veto, "type-1 QSO-like", [lab[s] for s in t["tier"]])

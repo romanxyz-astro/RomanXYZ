@@ -42,8 +42,8 @@ rate images (grism + direct) ──► scan ─► group ─┬─► imaging: p
                                                 │                                             │ direct_catalog.ecsv
                                                 └─► grism:   prepare ─► source-lists ◄────────┘
                                                              ─► tracecal ─► contamination ─► extract2d
-                                                             ─► extract1d ─► line-search ─► [stamps] ─► plots
-                                                post (optional): [photz] ─► lineid ─► [model]
+                                                             ─► extract1d ─► line-search ─► [prune] ─► [stamps] ─► plots
+                                                post (optional): [photz] ─► lineid ─► [tfit] ─► zbest ─► [model]
 ```
 
 `romanxyz.reduce.run_reduce` drives the whole chain. `scan` reads headers only
@@ -463,6 +463,13 @@ Output: `line_candidates.ecsv` with `ID, file, z, anchor, center_A, fwhm_A, snr,
 line_flux, n_lines, partners, score, contam_frac, mag_ab, flux_radius, snr_direct,
 clean, roll_check, roll_shift_pix`. Line flux is in 10⁻¹⁷ erg s⁻¹ cm⁻².
 
+**`prune`** (optional; `grism.prune.enabled`, or `--step prune`). The per-exposure planes are most of a 2-D
+product. After the line search, sources without a line candidate at S/N ≥ `grism.prune.min_line_snr` (5) lose them
+(`extract2d.prune_exposure_planes`): the coadds, per-roll coadds, `STATS`, direct cut-outs and `WAVE-0` stay, and the
+file is marked `PRUNED = T`, `NFRAMEHD = 0`, so exposure loops skip it. Sources with a candidate keep their exposures
+for the exposure tests, the kinematic stamps and the line maps. Steps that read every exposure of every source
+(extract1d, line-search) cannot be rerun on pruned files.
+
 ### 3.10 `stamps` (`grism/stamps.py`)
 
 Native-pixel stamps for kinematic fits, centred on each emission line of each
@@ -587,6 +594,27 @@ constrained line-template fit.
 - In G150, Hβ accompanies Hα for z > 1. A lone line at z > 1 is therefore more
   likely [OII] than dust-free Hα, unless the photometry says otherwise.
 
+**`tfit`** (`post/tfit.py`; optional `post` environment): full-spectrum template
+redshifts from the grism spectrum alone, as in grizli, with no photometry and no
+prior. The line ID sees only the continuum-filtered lines; bright galaxies with weak
+lines, and passive galaxies, carry their redshift in the continuum (the 4000 Å and
+Balmer breaks, CaII H+K, Mgb, NaD, TiO, the 1.6 µm bump).
+- *Data*: `flux_opt − contam_opt` in the usable range, with σ² = `fluxerr_opt`² +
+  `contam_err_opt`² + (`sys_frac` · flux)².
+- *Model*: a non-negative combination of eazy-py's `blue_sfhz_13` templates (their
+  z ≈ 0 column; stellar continuum with nebular lines), smoothed to the G150
+  line-spread function, plus additive Legendre polynomials of order `poly_order`
+  (10, both signs) that absorb flux-calibration and continuum-shape errors.
+- *Grid*: ln(1 + z) from `z_min` to `z_max` in steps of `dlnz` (10⁻³, finer than the
+  LSF); one NNLS solve per step gives χ²(z).
+- *Output*: `z` = the global χ² minimum, refined by a parabola; up to `n_candidates`
+  local minima ≥ `min_sep_dlnz` apart (`candidates`: z and Δχ²); `dchi2` (runner-up
+  minus best); `tfit_gain` = χ²(polynomial only) − χ²_min, how much the template
+  structure adds. `p_best`/`p_second` are nominal exp(−χ²/2) weights over the
+  candidates and are not calibrated (the pixel noise is correlated).
+  `tfit_chi2.npz` keeps χ²(z) per source for downstream use.
+- Cost: ~1 s per source (1260 grid steps) on one core; `--n-workers` parallelises.
+
 **`model`** (`post/model.py`): the interface for a learned spectral model (a
 foundation model later). Every model receives the same inputs from `features()`:
 - the 1-D line S/N in 0.01 µm bins;
@@ -699,7 +727,8 @@ the header keys `LINE, LAMOBS, NEXPTOT, LAPER, LFLUX, LFLUXERR`.
 | `grism/tracecal/trace_offsets.ecsv` | per-SCA trace offsets (§3.5) |
 | `grism/extract2d/roll_check.ecsv` | `ID, n_frames, roll_check, roll_shift_pix, roll_wave_um` per source (§3.7) |
 | `grism/line_search/line_candidates.ecsv` | §3.9 |
-| `post/redshifts_lineid.ecsv`, `post/redshifts_<model>.ecsv` | §3.13: common columns, then method-specific ones (`anchor_second, gain, logpost, prior_terms, line_snr`; `z_lo, z_hi`) |
+| `post/redshifts_lineid.ecsv`, `post/redshifts_tfit.ecsv`, `post/redshifts_<model>.ecsv` | §3.13: common columns, then method-specific ones (`anchor_second, gain, logpost, prior_terms, line_snr`; `chi2_min, chi2_poly, chi2_red, tfit_gain, dchi2, npix, candidates`; `z_lo, z_hi`) |
+| `post/tfit_chi2.npz` | §3.13: `ids`, `lnz` grid, `chi2` (sources × grid), `chi2_poly`, `npix` |
 | `post/photz/photz.fits`, `photz_pz.npz` | §3.12 |
 
 ## 5. Noise model
@@ -837,6 +866,8 @@ file are resolved against that file's directory.
 | `post.lineid.estimator`, `detect_snr` | `optimal`, 4 | spectrum searched; peak threshold (σ) |
 | `post.lineid.photz_weight`, `lyman_break` | 0.5, `true` | photo-z weight w; Lyman-break term |
 | `post.photz.enabled`, `photz_catalog`, `photz_pz` | `false`, `null`, `null` | EAZY on a photometry table, or an external p(z) |
+| `post.tfit.enabled`, `z_min`, `z_max`, `dlnz` | `false`, 0.03, 3.6, 0.001 | full-spectrum template fit and its ln(1 + z) grid |
+| `post.tfit.poly_order`, `sys_frac`, `templates` | 10, 0.03, `blue_sfhz_13` | Legendre nuisance order; fractional error floor; eazy-py template set |
 | `post.model.enabled`, `kind`, `weights` | `false`, `rf_placeholder`, `null` | learned model; weights under `restricted_root` |
 
 **Restricted calibration assets** (`romanxyz/restricted.py`). Trace or optical models

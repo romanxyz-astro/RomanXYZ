@@ -50,3 +50,7 @@ examples/*/output/
 *.ckpt
 *.safetensors
 *.onnx
+
+# ad-hoc tables written into the repository root (shortlists, measurements of restricted data): keep them outside
+/*.ecsv
+/*.csv

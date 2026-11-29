@@ -102,10 +102,12 @@ def main():
     import source_class as SC
     from romanxyz.grism.line_search import ontrace_mask
     G = a.group
+    # the second red band of the F106-dropout selection: F184 where observed, else F213
+    R2 = "F184" if (G / "imaging/mosaics/F184_mosaic.asdf").exists() or not (G / "imaging/mosaics/F213_mosaic.asdf").exists() else "F213"
     a.out.mkdir(parents=True, exist_ok=True)
     c = Table.read(G / "imaging/catalogs/direct_catalog.ecsv", format="ascii.ecsv")
     zp = {}
-    for b in ("f106", "f146", "f158", "f184"):
+    for b in [x for x in ("f106", "f146", "f158", "f184", "f213") if f"mag_{x}" in c.colnames]:
         m, f = np.asarray(c[f"mag_{b}"], float), np.asarray(c[f"flux_{b}"], float)
         ok = np.isfinite(m) & (f > 0)
         zp[b] = float(np.median(m[ok] + 2.5 * np.log10(f[ok])))
@@ -151,24 +153,24 @@ def main():
         pre = (np.asarray(c["snr_f146"], float) >= 10) & ~(np.nan_to_num(np.asarray(c["snr_f106"], float)) >= 5)
         cand = c[pre]
         ids = np.asarray(cand["ID"], int)
-        F = {b: fphot(ids, b) for b in ("F106", "F146", "F158", "F184")}
+        F = {b: fphot(ids, b) for b in ("F106", "F146", "F158", R2)}
         snr = {b: F[b][0] / F[b][1] for b in F}
         e106 = F["F106"][1]
         lim2 = np.where(np.isfinite(e106) & (e106 > 0), 23.9 - 2.5 * np.log10(2 * e106), np.nan)
         m158 = 23.9 - 2.5 * np.log10(np.where(F["F158"][0] > 0, F["F158"][0], np.nan))
-        m184 = 23.9 - 2.5 * np.log10(np.where(F["F184"][0] > 0, F["F184"][0], np.nan))
+        m184 = 23.9 - 2.5 * np.log10(np.where(F[R2][0] > 0, F[R2][0], np.nan))
         steps = [("F146 forced S/N >= 5 (real in the mosaic)", np.nan_to_num(snr["F146"]) >= 5),
-                 ("F158 S/N >= 5, F184 S/N >= 3", (np.nan_to_num(snr["F158"]) >= 5) & (np.nan_to_num(snr["F184"]) >= 3)),
+                 (f"F158 S/N >= 5, {R2} S/N >= 3", (np.nan_to_num(snr["F158"]) >= 5) & (np.nan_to_num(snr[R2]) >= 3)),
                  ("F106 covered, S/N < 2", np.isfinite(snr["F106"]) & (snr["F106"] < 2)),
                  (f"F106(2 sigma) - F158 > {a.break_min:g}", np.nan_to_num(lim2 - m158, nan=-9) > a.break_min),
-                 ("F158 - F184 < 0.5", np.nan_to_num(m158 - m184, nan=9) < 0.5)]
+                 (f"F158 - {R2} < 0.5", np.nan_to_num(m158 - m184, nan=9) < 0.5)]
         keep = np.ones(len(cand), bool)
         print(f"dropouts (f106 selection): {len(cand)} with catalogue F146 S/N >= 10 and no catalogue F106 detection")
         for lab, m in steps:
             keep &= m
             print(f"  + {lab}: {int(keep.sum())}")
         d = cand[keep]
-        for b in ("F106", "F146", "F158", "F184"):
+        for b in ("F106", "F146", "F158", R2):
             d[f"f_{b.lower()}"], d[f"e_{b.lower()}"] = F[b][0][keep], F[b][1][keep]
         d["f106_forced_snr"], d["f106_lim2"] = snr["F106"][keep], lim2[keep]
         d["f106_f158_min"] = (lim2 - m158)[keep]
@@ -187,11 +189,11 @@ def main():
             d["spike_flag"], d["phot_flag"] = fl["spike_flag"], fl["phot_flag"]
             for j in range(len(d)):
                 sp = int(fl["spike_flag"][j])
-                bad = [b for b in ("F106", "F158", "F184") if sp & SC.SPIKE_BIT[b]]
+                bad = [b for b in ("F106", "F158", R2) if sp & SC.SPIKE_BIT[b]]
                 if bad:
                     veto[j].append("spike on " + "/".join(bad))
                 ph = int(fl["phot_flag"][j])
-                inc = [b for b in ("F158", "F184") if ph & SC.SED_BIT[b]]
+                inc = [b for b in ("F158", R2) if ph & SC.SED_BIT[b]]
                 if inc:
                     veto[j].append("inconsistent " + "/".join(inc))
                 if ph & SC.KRON_BIT["F146"]:      # the F146 detection is a single-exposure flux > 3x the mosaic's
@@ -199,7 +201,7 @@ def main():
         # detected in F158 or F184 on its own (the band's own catalogue detection, S/N >= 5), not only in F146 with
         # forced F158 / F184 fluxes at the F146 position
         own = np.zeros(len(d), bool)
-        for b in ("f158", "f184"):
+        for b in ("f158", R2.lower()):
             if f"snr_{b}" in d.colnames:
                 own |= np.nan_to_num(np.asarray(d[f"snr_{b}"], float)) >= 5
         d["own_f158_f184"] = own
@@ -218,10 +220,10 @@ def main():
         if not a.keep_vetoed:
             d = d[~bad]
         d.meta["selection"] = (f"quicklook_highz_structure --dropout-selection f106: catalogue F146 S/N >= 10 (detection), forced "
-                               f"F146 S/N >= 5, F158 S/N >= 5, F184 S/N >= 3, F106 S/N < 2, F106(2sig) - F158 > {a.break_min:g}, "
-                               "F158 - F184 < 0.5 (forced mosaic photometry, F146 in no colour); vetoes: not detected on its own in F158 or F184 "
+                               f"F146 S/N >= 5, F158 S/N >= 5, {R2} S/N >= 3, F106 S/N < 2, F106(2sig) - F158 > {a.break_min:g}, "
+                               f"F158 - {R2} < 0.5 (forced mosaic photometry, F146 in no colour); vetoes: not detected on its own in F158 or {R2} "
                                "(catalogue S/N >= 5), blue_det, spike on "
-                               "F106/F158/F184, inconsistent F158/F184, contaminated F146 detection, star/artifact")
+                               f"F106/F158/{R2}, inconsistent F158/{R2}, contaminated F146 detection, star/artifact")
     d["compact"] = np.asarray(d["flux_radius"], float) < 1.6
     d.sort("mag_ab")
     print(f"dropouts: {len(d)} (compact {int(np.sum(d['compact']))})")
@@ -262,8 +264,8 @@ def main():
     drop_ids = set(int(i) for i in d["ID"])
     lae["in_dropouts"] = np.array([int(i) in drop_ids for i in lid], bool)
     if len(lae):
-        F = {b: fphot(lid, b) for b in ("F106", "F158", "F184")}
-        red = np.nanmean(np.stack([F["F158"][0], F["F184"][0]]), axis=0)
+        F = {b: fphot(lid, b) for b in ("F106", "F158", R2)}
+        red = np.nanmean(np.stack([F["F158"][0], F[R2][0]]), axis=0)
         lam_lya = 0.121567 * (1 + np.asarray(lae["z_lya"], float))
         frac106 = np.clip((1.192 - lam_lya) / (1.192 - 0.927), 0, 1)          # F106 band redward of Lya (top hat)
         lae["f106_snr"] = F["F106"][0] / F["F106"][1]
@@ -283,8 +285,8 @@ def main():
         if fl is not None:
             lae["spike_flag"], lae["phot_flag"] = fl["spike_flag"], fl["phot_flag"]
             for j in range(len(lae)):
-                bad = [b for b in ("F106", "F158", "F184") if int(fl["spike_flag"][j]) & SC.SPIKE_BIT[b]]
-                bad += [b + "(inconsistent)" for b in ("F158", "F184") if int(fl["phot_flag"][j]) & SC.SED_BIT[b]]
+                bad = [b for b in ("F106", "F158", R2) if int(fl["spike_flag"][j]) & SC.SPIKE_BIT[b]]
+                bad += [b + "(inconsistent)" for b in ("F158", R2) if int(fl["phot_flag"][j]) & SC.SED_BIT[b]]
                 if bad:
                     veto[j].append("spike/inconsistent " + "/".join(bad))
         notuse = SC.add_star_columns(lae, sc)

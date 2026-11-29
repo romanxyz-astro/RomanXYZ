@@ -175,7 +175,8 @@ def main():
     m = np.asarray(cat["mag_ab"], float); r50 = np.asarray(cat["flux_radius"], float); pk = np.asarray(cat["peak_frac"], float)
     sat = np.asarray(cat["saturated"], bool)
     c1 = np.asarray(cat["mag_f106"], float) - np.asarray(cat["mag_f158"], float)
-    c2 = np.asarray(cat["mag_f158"], float) - np.asarray(cat["mag_f184"], float)
+    red = "f184" if "mag_f184" in cat.colnames else "f213"          # F213 where the group has no F184
+    c2 = np.asarray(cat["mag_f158"], float) - np.asarray(cat[f"mag_{red}"], float)
     stars = (m > 18) & (m < 21) & (pk > np.nanpercentile(pk[(m > 18) & (m < 21)], 90))
     psf_r50, pk_max = float(np.nanmedian(r50[stars])), float(np.nanpercentile(pk[stars], 99))
     ra, de = np.asarray(cat["RA"], float), np.asarray(cat["DEC"], float)

@@ -14,6 +14,9 @@ contamination-subtracted 2-D cutout at the line wavelength, and
   interleaved halves of the exposures (a one-exposure artefact cannot pass both), and the exposures consistent,
   reduced chi^2 < 3.
 
+The consistency tests (3 sigma, chi^2) add a systematic floor of ``EXP_SYS_FRAC`` (15 %) of the mean flux to each
+exposure's error (:func:`exposure_test`); the S/N tests use the statistical errors.
+
 The line must sit on the source's trace (``line_ontrace`` from the line search,
 :func:`romanxyz.grism.line_search.line_trace_alignment`: cross-dispersion centroid within ``max_dy_pix`` of the
 source's and a spatial width like the source's; for older line-candidate tables run ``scripts/line_trace_check.py``
@@ -197,8 +200,17 @@ def exposure_snr(path: Path, center_A: float):
     return out
 
 
-def exposure_test(ex, exp_snr: float, max_each: int = 4):
-    """``(passes, n_exp, statistic)``: every exposure (few exposures) or two interleaved halves (many)."""
+EXP_SYS_FRAC = 0.15   # systematic floor of the per-exposure flux, as a fraction of the mean (consistency tests only)
+
+
+def exposure_test(ex, exp_snr: float, max_each: int = 4, sys_frac: float = EXP_SYS_FRAC):
+    """``(passes, n_exp, statistic)``: every exposure (few exposures) or two interleaved halves (many).
+
+    The S/N tests use the statistical errors; the consistency tests (3 sigma from the mean, reduced chi^2) add
+    ``sys_frac`` x |mean| in quadrature.  Without it bright lines fail on exposure-to-exposure scatter that the
+    weight maps do not carry (correlated resampled pixels, roll-dependent extraction): on flight data the excess
+    scatter of S/N 10-80 lines is 12-15 % of the flux, and with no floor the pass rate fell from 0.5 at S/N 10-15 to
+    0.14 at S/N 80-150 (0.53-0.65 with the floor)."""
 
     if not ex:
         return False, 0, np.nan
@@ -210,11 +222,14 @@ def exposure_test(ex, exp_snr: float, max_each: int = 4):
         return False, 0, np.nan
     w = 1.0 / e ** 2
     mean = np.sum(f * w) / np.sum(w)
+    es = np.sqrt(e ** 2 + (sys_frac * abs(mean)) ** 2)          # consistency errors (systematic floor)
+    ws = 1.0 / es ** 2
     if f.size <= max_each:
         snr = f / e
-        return bool(np.all(snr >= exp_snr) and np.max(np.abs(f - mean) / e) < 3.0), int(f.size), float(np.min(snr))
+        return bool(np.all(snr >= exp_snr) and np.max(np.abs(f - mean) / es) < 3.0), int(f.size), float(np.min(snr))
     halves = [np.sum(f[h] * w[h]) / np.sqrt(np.sum(w[h])) for h in (slice(0, None, 2), slice(1, None, 2))]
-    chi2r = float(np.sum((f - mean) ** 2 * w) / max(f.size - 1, 1))
+    mean_s = np.sum(f * ws) / np.sum(ws)
+    chi2r = float(np.sum((f - mean_s) ** 2 * ws) / max(f.size - 1, 1))
     return bool(min(halves) >= exp_snr and chi2r < 3.0), int(f.size), float(min(halves))
 
 
