@@ -216,7 +216,7 @@ grism:
     recenter_max_pix: 3.0
     min_valid_pixels: 150
     optimal: true               # Horne optimal extraction alongside the boxcar
-    profile: direct             # optimal weights: direct (direct-image profile, ALIGN_<band>; 2-D data without one) | auto (2-D data where bright) | data
+    profile: data               # optimal weights: direct (direct-image profile, ALIGN_<band>; 2-D data without one) | auto (2-D data where bright) | data
   tracecal:
     min_snr: 50.0
     max_sources: 60

@@ -9,4 +9,4 @@ from .parallel import limit_thread_oversubscription
 # downstream; every heavy stage fans out with ProcessPoolExecutor.
 limit_thread_oversubscription()
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"

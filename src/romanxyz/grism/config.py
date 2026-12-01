@@ -21,7 +21,7 @@ class GrismConfig:
     extract1d_min_valid_pixels: int = 150
     # Optimal-extraction profile: direct (the direct image's; the 2-D data without one) | auto (2-D data where
     # bright, else the direct image) | data.
-    extract1d_profile: str = "direct"
+    extract1d_profile: str = "data"
     min_frames: int = 1
     # Keep each exposure's 2-D cutout next to the coadd (needed for kinematic fits).
     save_frames: bool = True
