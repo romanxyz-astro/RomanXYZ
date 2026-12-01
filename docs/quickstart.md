@@ -205,7 +205,7 @@ work_rdsim/
         ├── prepared/      *_prep.fits (sky-subtracted), *_contam.fits (contamination model)
         ├── source_lists/  *_sources.ecsv: ID, x0, y0, coverage per exposure
         ├── tracecal/      trace_offsets.ecsv
-        ├── extract2d/     spec_2d_<group>_GRISM_ID<id>_comb.fits
+        ├── extract2d/     spec_2d_<group>_GRISM_ID<id>_comb.fits (+ _exp.fits: per-exposure planes)
         ├── extract1d/     spec_1d_<group>_GRISM_ID<id>_comb.dat
         ├── line_search/   line_candidates.ecsv
         ├── stamps/        stamps_<group>_ID<id>.fits (kinematic stamps, when grism.stamps is enabled)
@@ -223,7 +223,9 @@ spec = read_1d_spectrum("spec_1d_group_001_RDSIM_GRISM_ID7841_comb.dat")
 spec["wavelength_um"], spec["flux_opt"], spec["fluxerr_opt"]     # optimal extraction
 spec["flux"], spec["fluxerr"]                                    # +-2 px boxcar
 
-with fits.open("spec_2d_group_001_RDSIM_GRISM_ID7841_comb.fits") as h:
+from romanxyz.grism.spec2d import open_2d                         # 2-D files of either format (fits.open: format 1)
+
+with open_2d("spec_2d_group_001_RDSIM_GRISM_ID7841_comb.fits") as h:
     coadd = h["SPEC2D"].data            # (21 rows, n_wave) on the common grid
     err = h["WHT2D"].data ** -0.5
     n = h[0].header["N_COADD"]
@@ -244,13 +246,13 @@ product description is in [implementation.md §4](implementation.md#4-data-produ
 ### Product folder
 
 Every `romanxyz reduce` ends by writing `<output_root>/products_v<major.minor>/<group>/`. It contains:
-- mosaics (ASDF + PNG) and catalogs (spec catalog of direct S/N ≥ 10 sources, confident emitters, line
-  measurements, broad-line candidates);
+- mosaics (ASDF + PNG) and catalogs (spec catalog of direct S/N ≥ 10 sources, the robust emitters, line
+  measurements, broad-line candidates, [OIII] + Hα pairs);
 - every 2-D/1-D science product (hard links), stamps and line maps;
-- VI pages, quick-look science figures, and the trace/wavelength quality reference.
+- VI pages and the trace self-calibration tables.
 
-Rebuild it with `pixi run romanxyz make-products --config <config.yaml>`. Its `README.md` lists every file;
-the `products:` section of `configs/default.yaml` sets the selections.
+Rebuild it with `pixi run romanxyz make-products --config <config.yaml>`. Its `README.md` lists every file. The
+robust emitters come from `run-post-group --step emitters` (`post.emitters` in `configs/default.yaml`).
 
 ## 6. Validate
 

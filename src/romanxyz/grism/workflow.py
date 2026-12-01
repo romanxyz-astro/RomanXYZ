@@ -161,6 +161,7 @@ def run_grism_group(group_manifest, output_root, config: dict, step: str = "all"
                   "thumbnails": thumbs_path if contam_cfg.get("morphology", True) else None,
                   "morph_min_snr": float(contam_cfg.get("morphology_min_snr", 20.0)),
                   "refine": dict(contam_cfg.get("refine", {})),
+                  "sed": dict(contam_cfg.get("sed", {})),
                   "bkg_cfg": dict(gcfg_raw.get("background", {})) if contam_cfg.get("match_background", True) else None}
                  for k in prepared]
         for out in map_workers(_contam_worker, tasks, n_workers):
@@ -189,11 +190,11 @@ def run_grism_group(group_manifest, output_root, config: dict, step: str = "all"
 
     # -- 1-D extraction ------------------------------------------------------
     if _enabled("extract1d", step):
-        files = sorted(dirs["extract2d"].glob("spec_2d_*.fits"))
+        files = sorted(dirs["extract2d"].glob("spec_2d_*_comb.fits"))
         tasks = [{"spec2d": str(p), "output": str(dirs["extract1d"] / p.name.replace("spec_2d", "spec_1d").replace(".fits", ".dat")),
                   "aperture": gcfg.extract1d_aperture_pix, "recenter": gcfg.extract1d_recenter,
                   "recenter_max": gcfg.extract1d_recenter_max_pix, "min_valid": gcfg.extract1d_min_valid_pixels,
-                  "optimal": gcfg.optimal, "overwrite": overwrite} for p in files]
+                  "optimal": gcfg.optimal, "profile": gcfg.extract1d_profile, "overwrite": overwrite} for p in files]
         outs = map_workers(_extract1d_chunk, _chunks(tasks, 200), n_workers)
         done = sum(o["n_written"] for o in outs)
         rows.append(status_row("extract1d", dirs["extract2d"], dirs["extract1d"], "completed", f"{done}/{len(tasks)} spectra written"))
@@ -212,11 +213,13 @@ def run_grism_group(group_manifest, output_root, config: dict, step: str = "all"
                            n_workers)
         cand = [row for o in outs for row in o]
         names = ["ID", "file", "rank", "z", "anchor", "center_A", "fwhm_A", "snr", "line_flux", "n_lines", "partners", "score",
-                 "score_eff", "contam_frac", "contam_edge", "scattered_light", "scat_frac"]
+                 "score_eff", "contam_frac", "contam_edge", "scattered_light", "scat_frac", "line_flux_tot"]
         # rank: 1 = the best candidate of the source (line_search.rank_candidates), up to n_candidates distinct z;
         # scattered_light: the anchor line touches bright-star halo / ghost pixels (labelled, not removed: check by eye)
         cand_t = Table(rows=cand or None, names=names, dtype=[int, str, int, float, str, float, float, float, float, int, str, float,
-                                                              float, float, bool, bool, float])
+                                                              float, float, bool, bool, float, float])
+        # line_flux_tot: line_flux x APCORR_OPT / PSF EE at the line (light outside the optimal profile's rows, from the
+        # direct image, and PSF wings beyond APCORR_R)
         # Direct-image properties ride along so point sources (stars: absorption bands mimic
         # lines after continuum filtering) can be cut downstream.
         full = Table.read(direct_catalog, format="ascii.ecsv")
@@ -492,7 +495,7 @@ def _contam_worker(task: dict) -> dict:
                                   Sensitivity(task["sens_cfg"]),
                                   shape=shape, zeropoint_ab=task["zeropoint"], mag_limit=task["mag_limit"], extra_orders=extra,
                                   sed_uncertainty=task["sed_uncertainty"], thumbnails=load_thumbnails(task.get("thumbnails")),
-                                  morph_min_snr=task.get("morph_min_snr", 20.0), refine=task.get("refine"), sci=sci, err=err,
+                                  morph_min_snr=task.get("morph_min_snr", 20.0), refine=task.get("refine"), sed=task.get("sed"), sci=sci, err=err,
                                   background=background_of_model(sci, task["bkg_cfg"]) if task.get("bkg_cfg") is not None else None)
         model, error, spectra = res["model"], res["error"], res["spectra"]
         spectra.write(spectra_path(task["prepared"]), format="ascii.ecsv", overwrite=True)
@@ -502,6 +505,7 @@ def _contam_worker(task: dict) -> dict:
         hdu.header["SEDUNC"] = (task["sed_uncertainty"], "fractional flat-f_nu SED uncertainty")
         hdu.header["NMORPH"] = (int(np.sum(spectra["morph"])), "sources dispersed with their direct-image cutout")
         hdu.header["NREFINE"] = (int(np.sum(spectra["refined"])), "sources with a fitted spectrum")
+        hdu.header["NSED"] = (int(np.sum(spectra["sed"])), "sources with a photometric (multi-band) spectrum")
         hdu.header["BKGMATCH"] = (task.get("bkg_cfg") is not None, "model minus what the background step removes")
         hdu.header["COMMENT"] = "contamination model of all catalogued sources (spectra in *_contam_spectra.ecsv)"
         err = fits.ImageHDU(error, header=header, name="ERR")
@@ -541,7 +545,7 @@ def _extract1d_chunk(tasks: list[dict]) -> dict:
             try:
                 if extract_1d_spectrum(task["spec2d"], task["output"], aperture=task["aperture"], recenter=task["recenter"],
                                        recenter_max=task["recenter_max"], min_valid_pixels=task["min_valid"],
-                                       optimal=task.get("optimal", True)):
+                                       optimal=task.get("optimal", True), profile=task.get("profile", "direct")):
                     n += 1
             except Exception:  # noqa: BLE001 - a bad 2-D product only loses that source
                 continue
@@ -666,7 +670,7 @@ def _line_search_chunk(task) -> list[tuple]:
             for c, flag in zip(cands, flags):
                 rows.append((sid, Path(path).name, c["rank"], c["z"], c["anchor"], c["center_A"], c["fwhm_A"], c["snr"],
                              c["line_flux"], c["n_lines"], c["partners"], c["score"], c["score_eff"], c["contam_frac"],
-                             bool(c["contam_edge"]), flag, frac))
+                             bool(c["contam_edge"]), flag, frac, float(c.get("line_flux_tot", np.nan))))
     return rows
 
 

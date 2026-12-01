@@ -195,7 +195,7 @@ def contamination_edge(wave, line_flux, contam, center, edge_ratio: float = 0.5,
     """Does the line at ``center`` sit on a sharp edge of the contamination model (a neighbour's trace starting or
     ending: a jump between neighbouring bins within +-6 bins larger than ``edge_ratio`` x the line's peak) or under
     contamination more than ``cover_ratio`` x its peak (median within +-3 bins)?  ``line_flux`` is the
-    continuum-filtered spectrum, ``contam`` the model, both on ``wave`` (as scripts/quicklook_candidates.py)."""
+    continuum-filtered spectrum, ``contam`` the model, both on ``wave`` (as the quick-look lists in RomanXYZ_cal)."""
 
     wave, line_flux = np.asarray(wave, float), np.asarray(line_flux, float)
     cm = np.nan_to_num(np.asarray(contam, float))
@@ -242,6 +242,30 @@ def rank_candidates(cands: list[dict], cfg: dict | None = None) -> list[dict]:
     return out
 
 
+def aperture_correction(path, lam_um=None):
+    """Optimal-to-total flux factor of a 1-D product: ``APCORR_OPT / EE(lam_um, APCORR_R)`` (header comments written
+    by extract1d; EE = :func:`romanxyz.grism.extract1d.psf_encircled_energy`), or ``APCORR_OPT`` alone when
+    ``lam_um`` is None or the product has no ``APCORR_R`` (older products).  NaN if absent."""
+
+    from .extract1d import psf_encircled_energy
+
+    apc, r = np.nan, np.nan
+    try:
+        with open(path) as f:
+            for line in f:
+                if not line.startswith("#"):
+                    break
+                if "APCORR_OPT =" in line:
+                    apc = float(line.split("=", 1)[1].split()[0])
+                elif "APCORR_R =" in line:
+                    r = float(line.split("=", 1)[1].split()[0])
+    except (OSError, ValueError, IndexError):
+        return np.nan
+    if lam_um is None or not np.isfinite(r):
+        return apc
+    return apc / psf_encircled_energy(lam_um, r)
+
+
 def search_candidates(path, min_snr: float = 5.0, estimator: str = "optimal", edge_A: float = 500.0,
                       rank_cfg: dict | None = None):
     """Ranked redshift candidates of one 1-D spectrum (:func:`rank_candidates`) and the detected lines.
@@ -272,6 +296,17 @@ def search_candidates(path, min_snr: float = 5.0, estimator: str = "optimal", ed
             at[h["center_A"]] = (contamination_fraction(wave, total, contam, h["center_A"]),
                                  contamination_edge(wave_all, flux_all, contam_all, h["center_A"]))
         h["contam_frac"], h["contam_edge"] = at[h["center_A"]]
+    apc = aperture_correction(path) if estimator == "optimal" else np.nan
+    if np.isfinite(apc):
+        ee_at = {}
+        for h in hyp:                # total line flux: the optimal flux is the flux inside the profile's rows
+            c = h["center_A"]
+            if c not in ee_at:
+                ee_at[c] = aperture_correction(path, c / 1e4)
+            h["line_flux_tot"] = h["line_flux"] * ee_at[c]
+    else:
+        for h in hyp:
+            h["line_flux_tot"] = np.nan
     return rank_candidates(hyp, rank_cfg), lines
 
 
@@ -309,35 +344,29 @@ def scattered_light_at(spec2d_path, center_A: float, half_rows: int = 3, half_pi
 
 
 def scattered_light_flags(spec2d_path, centers_A, half_rows: int = 3, half_pix: int = 3) -> tuple[list[bool], float]:
-    """:func:`scattered_light_at` for several lines with one pass over the file's WAVE-k / DQ2D-k extensions
-    (``k < N``, :func:`romanxyz.grism.extract2d.frame_count`; the large per-exposure planes are not read)."""
-
-    from astropy.io import fits
+    """:func:`scattered_light_at` for several lines with one pass over the exposures' traces and DQ cores
+    (:func:`romanxyz.grism.spec2d.exposure_trace`: v1 WAVE-k / DQ2D-k, v2 the coadd file's EXPTRACE)."""
 
     from .background import SCATTERED_LIGHT
-    from .extract2d import frame_count, frame_hdu
+    from .extract2d import frame_count
+    from .spec2d import exposure_trace, open_2d
 
     centers = [float(c) for c in centers_A]
     flags = [False] * len(centers)
-    with fits.open(spec2d_path, memmap=True, lazy_load_hdus=True) as h:
+    with open_2d(spec2d_path) as h:
         frac = float(h[0].header.get("SCATFRAC", 0.0))
         for k in range(frame_count(h)):
-            w_hdu = frame_hdu(h, "WAVE", k)
-            if w_hdu is None:
+            t = exposure_trace(h, k, half_rows)
+            if t is None:
                 break
-            wave = np.asarray(w_hdu.data["wavelength"], float) * 1e4
+            wave = np.asarray(t["wavelength"], float) * 1e4
             todo = [i for i, c in enumerate(centers) if not flags[i] and wave.min() <= c <= wave.max()]
-            if not todo:
+            if not todo or t["dq_core"] is None:
                 continue
-            dq_hdu = frame_hdu(h, "DQ2D", k)
-            if dq_hdu is None:
-                continue
-            dq = np.asarray(dq_hdu.data).astype(np.int64)
-            mid = dq.shape[0] // 2
+            core = np.asarray(t["dq_core"]).astype(np.int64)
             for i in todo:
                 j = int(np.argmin(np.abs(wave - centers[i])))
-                box = dq[mid - half_rows:mid + half_rows + 1, max(j - half_pix, 0):j + half_pix + 1]
-                flags[i] = bool(np.any(box & SCATTERED_LIGHT))
+                flags[i] = bool(np.any(core[max(j - half_pix, 0):j + half_pix + 1] & SCATTERED_LIGHT))
     return flags, frac
 
 
@@ -379,31 +408,30 @@ def order0_hit(spec2d_path, center_A: float, trees: dict, own_id: int, radius_pi
 
 
 def order0_hits(spec2d_path, centers_A, trees: dict, own_id: int, radius_pix: float = 5.0) -> list[bool]:
-    """:func:`order0_hit` for several lines with one pass over the exposures' WAVE-k (+ metadata) extensions."""
+    """:func:`order0_hit` for several lines with one pass over the exposures' traces and metadata."""
 
-    from astropy.io import fits
-
-    from .extract2d import frame_count, frame_hdu, frame_header
+    from .extract2d import frame_count, frame_header
+    from .spec2d import exposure_trace, open_2d
 
     centers = [float(c) for c in centers_A]
     hits = [False] * len(centers)
-    with fits.open(spec2d_path, memmap=True, lazy_load_hdus=True) as h:
+    with open_2d(spec2d_path) as h:
         for k in range(frame_count(h)):
-            w_hdu = frame_hdu(h, "WAVE", k)
-            if w_hdu is None:
+            t = exposure_trace(h, k)
+            if t is None:
                 break
             fh = frame_header(h, k)
             frame = fh.get("DATAPATH") if fh is not None else None
             if frame not in trees:
                 continue
-            w = np.asarray(w_hdu.data["wavelength"], float) * 1e4
+            w = np.asarray(t["wavelength"], float) * 1e4
             tree, ids = trees[frame]
             for i, c in enumerate(centers):
                 if hits[i] or not (w.min() <= c <= w.max()):
                     continue
                 j = int(np.argmin(np.abs(w - c)))
-                hits[i] = any(ids[m] != own_id for m in tree.query_ball_point([float(w_hdu.data["xs"][j]),
-                                                                                float(w_hdu.data["ys"][j])], radius_pix))
+                hits[i] = any(ids[m] != own_id for m in tree.query_ball_point([float(t["xs"][j]), float(t["ys"][j])],
+                                                                                radius_pix))
             if all(hits):
                 break
     return hits
@@ -444,12 +472,14 @@ def _align_image(h, band: str = "F146"):
     """Exposure-mean direct image laid on the 2-D geometry (``ALIGN_<band>``, any ALIGN_* band if missing; rows
     across the dispersion, columns along increasing wavelength); None without one."""
 
+    from .spec2d import front_names
+
     hdu = None
+    present = set(front_names(h))                 # (a missing name would make a lazy open read every header)
     for name in (f"ALIGN_{band}", "ALIGN_F146", "ALIGN_F158", "ALIGN_F106", "ALIGN_F184"):
-        try:
-            cand = h[name]
-        except KeyError:
+        if name not in present:
             continue
+        cand = h[name]
         d = None if cand.data is None else np.asarray(cand.data, float)
         # skip a band whose mosaic does not cover the source (an all-zero / non-finite cut-out)
         if d is not None and d.ndim == 3 and d.shape[0] and np.nanmax(np.abs(np.nan_to_num(d))) > 0:
@@ -605,10 +635,10 @@ def add_trace_alignment(cand_t, extract2d_dir, cfg: dict | None = None, n_worker
 
 def ontrace_mask(t, require: bool = True):
     """``line_ontrace`` of a table (all True when ``require`` is off); a table without the column is an error
-    (run ``scripts/line_trace_check.py`` on the group, or the line search with ``line_search_quality.ontrace``)."""
+    (rerun the line search with ``line_search_quality.ontrace``)."""
 
     if not require:
         return np.ones(len(t), bool)
     if "line_ontrace" not in t.colnames:
-        raise KeyError("no line_ontrace column: run scripts/line_trace_check.py <group> first (or pass --no-ontrace)")
+        raise KeyError("no line_ontrace column: rerun the line search with line_search_quality.ontrace (or pass --no-ontrace)")
     return np.asarray(t["line_ontrace"], bool)

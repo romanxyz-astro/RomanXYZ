@@ -37,6 +37,8 @@ from astropy.table import Table
 
 from romanxyz.config import load_config
 from romanxyz.grism.extract1d import read_1d_spectrum
+from romanxyz.grism.extract2d import frame_count, frame_header
+from romanxyz.grism.spec2d import open_2d
 from romanxyz.grism.workflow import run_grism_group
 from romanxyz.imaging.workflow import run_imaging_group
 from romanxyz.reduce import scan
@@ -154,6 +156,11 @@ def summarize(root):
           f"{int((~res['correct']).sum())} candidates are wrong or unmatched")
 
     ok = res[res["correct"] & (res["kind"] == "disk")]
+    def extended(i):         # the figure shows per-roll coadds, which compact sources (EXTENDED = F) do not keep
+        f = glob.glob(str(root / f"grism/extract2d/spec_2d_*_ID{int(i)}_comb.fits"))
+        return bool(f) and bool(fits.getheader(f[0]).get("EXTENDED", True))
+
+    ok = ok[[extended(i) for i in ok["ID"]]] if len(ok) else ok
     sid = int(ok["ID"][np.argmax(ok["snr"])]) if len(ok) else int(res["ID"][np.argmax(res["snr"])])
     f2 = glob.glob(str(root / f"grism/extract2d/spec_2d_*_ID{sid}_comb.fits"))[0]
     f1 = glob.glob(str(root / f"grism/extract1d/spec_1d_*_ID{sid}_comb.dat"))[0]
@@ -186,9 +193,9 @@ def make_figure(root, sid, t, f2, f1, res):
     fig = plt.figure(figsize=(16, 14))
     gs = fig.add_gridspec(3, 4, height_ratios=[1.35, 0.9, 0.9], hspace=0.42, wspace=0.32)
     lam0 = float(t["line_um"])
-    with fits.open(f2) as h:
-        frames = [(h[f"SPEC2D-{i}"].header["DATAPATH"], h[f"SPEC2D-{i}"].header["X0"], h[f"SPEC2D-{i}"].header["Y0"],
-                   h[f"SPEC2D-{i}"].header["ROLL"]) for i in range(h[0].header["N_COADD"])]
+    with open_2d(f2) as h:
+        hdrs = [frame_header(h, i) for i in range(frame_count(h))]
+        frames = [(fh["DATAPATH"], fh["X0"], fh["Y0"], fh["ROLL"]) for fh in hdrs]
         for k, (name, x0, y0, roll) in enumerate(frames[:2]):
             # same detector region in the direct image and in the grism exposure of this roll:
             # the order-1 trace runs from ~900 px below to ~200 px above the source position along y

@@ -54,3 +54,4 @@ examples/*/output/
 # ad-hoc tables written into the repository root (shortlists, measurements of restricted data): keep them outside
 /*.ecsv
 /*.csv
+/bkg_diff.npy

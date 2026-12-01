@@ -47,10 +47,10 @@ def main(argv=None):
     p = sub.add_parser("make-products", help="product folder of reduced groups: <output_root>/products_<version>/<group>/")
     _common(p)
     p.add_argument("--groups", nargs="*", help="group ids (default: every reduced group under output_root)")
-    p = sub.add_parser("run-post-group", help="post-processing: photo-z, line-template and full-spectrum template redshifts, learned model")
+    p = sub.add_parser("run-post-group", help="post-processing: photo-z, line-template and full-spectrum template redshifts, robust emitters")
     _common(p)
     p.add_argument("--manifest", required=True)
-    p.add_argument("--step", default="all", choices=["photz", "lineid", "tfit", "zbest", "model", "all"])
+    p.add_argument("--step", default="all", choices=["photz", "lineid", "tfit", "zbest", "emitters", "all"])
     args = parser.parse_args(argv)
     config = _config(args)
 

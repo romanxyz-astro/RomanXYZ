@@ -33,12 +33,19 @@ class Sensitivity:
     def path(self, sca: int) -> str:
         if self.backend == "axe":
             return str(self.file)
-        directory = Path(self.directory) if self.directory else _disperser_sensitivity_dir()
-        return str(directory / _sensitivity_map(str(directory))[f"SCA{int(sca)}"][self.order])
+        return _map_path(self.directory, int(sca), self.order)
 
     def __call__(self, sca: int, wave_um) -> np.ndarray:
         wl, sens = _read_table(self.path(sca))
         return np.interp(np.asarray(wave_um, float), wl, sens, left=0.0, right=0.0)
+
+
+@lru_cache(maxsize=256)
+def _map_path(directory, sca: int, order: str) -> str:
+    """The curve file of one SCA and order (called for every source of a contamination model: cached)."""
+
+    directory = Path(directory) if directory else _disperser_sensitivity_dir()
+    return str(directory / _sensitivity_map(str(directory))[f"SCA{int(sca)}"][order])
 
 
 @lru_cache(maxsize=8)

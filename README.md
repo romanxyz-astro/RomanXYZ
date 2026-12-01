@@ -73,16 +73,18 @@ RomanXYZ/
 │   ├── io.py                  rate-image readers (FITS, romancal / I-Sim L2 ASDF), WCS from truth tables
 │   ├── stamp_reader.py           standalone reader of the kinematic stamp products (numpy + astropy)
 │   ├── restricted.py          guard for restricted (commissioning-based) calibration assets
-│   ├── metadata.py, grouping.py, status.py, parallel.py
+│   ├── metadata.py, grouping.py, status.py, parallel.py, destripe.py
 │   ├── simulation.py          truth matching; roman_disperser → rate-image adapter
-│   ├── imaging/               background, astrometry, SEP catalog
-│   ├── post/                  line-template redshifts (lineid), EAZY photo-z, learned-model interface
+│   ├── imaging/               background, astrometry, SEP catalog, mosaics, cut-outs
+│   ├── post/                  line-template redshifts (lineid), EAZY photo-z, template fits, z_best
+│   ├── products/              product folder: emitters, VI pages, overview mosaic
 │   └── grism/                 trace, tracecal, sensitivity, background, continuum,
-│                              contamination, source_lists, extract2d, extract1d,
-│                              line_search, klstamps, plots, workflow
+│                              contamination, source_lists, extract2d, spec2d (2-D product files),
+│                              extract1d, line_search, stamps, linemaps, plots, workflow
 ├── examples/         quickstart/: one-SCA end-to-end example (outputs git-ignored)
 ├── scripts/
 │   ├── prepare_rdsim.py       roman_disperser pointings → rate images + truth catalog
+│   ├── convert_2d_v2.py       2-D products to file format v2
 │   └── validation/            injection simulation and scoring scripts
 ├── docs/
 ├── tests/

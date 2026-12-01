@@ -53,6 +53,7 @@ DEFAULT_DETECTION = {
     # Segmentation-masked cutouts of every source (for the morphology contamination model).
     "save_thumbnails": True,
     "pixstack": 10_000_000,
+    "mask_neighbours": True,           # leave other detections' pixels out of the Kron / circular apertures (test bed: blends fixed)
     "sub_object_limit": 4096,
     # AB zero point for e-/s (F158 in the Wang et al. sims, measured against MOT magnitudes).
     "zeropoint_ab": None,
@@ -185,7 +186,8 @@ def _detect_with_sep(sci: np.ndarray, cfg: dict) -> dict:
     npix = np.asarray(objects["npix"], dtype=float)
 
     kron_radius, kron_flux, kron_fluxerr, snr, flux_radius = _sep_photometry(
-        sep, data_sub, rms, bad, objects, x, y, a, b, theta
+        sep, data_sub, rms, bad, objects, x, y, a, b, theta,
+        segmap=np.ascontiguousarray(segmap, dtype=np.int32) if cfg.get("mask_neighbours", False) else None,
     )
 
     return {
@@ -219,12 +221,15 @@ MIN_KRON_RADIUS = 1.75
 CIRCULAR_FLOOR_RADIUS = 3.5
 
 
-def _sep_photometry(sep, data_sub, rms, bad, objects, x, y, a, b, theta):
+def _sep_photometry(sep, data_sub, rms, bad, objects, x, y, a, b, theta, segmap=None):
     """Kron flux, its uncertainty, SNR, Kron radius and half-light radius.
 
     The SNR is what the bright-source cut is applied to, so the flux has to be
     a real aperture measurement with a propagated error, not the raw segment
     sum (which has no uncertainty attached).
+
+    With ``segmap`` (source_detection ``mask_neighbours``) the pixels of other detections are left out of every
+    aperture (SExtractor's neighbour masking): a faint galaxy beside a bright star otherwise gets the star's light.
     """
 
     n = len(x)
@@ -232,9 +237,15 @@ def _sep_photometry(sep, data_sub, rms, bad, objects, x, y, a, b, theta):
     kron_radius, flux, fluxerr, flux_radius = nan(), nan(), nan(), nan()
     if n == 0:
         return kron_radius, flux, fluxerr, nan(), flux_radius
+    ids = np.arange(1, n + 1, dtype=np.int32)          # sep.extract labels objects 1..n in its segmentation map
+
+    def seg(sel=None):
+        if segmap is None:
+            return {}
+        return {"segmap": segmap, "seg_id": ids if sel is None else ids[sel]}
 
     try:
-        kron_radius, _ = sep.kron_radius(data_sub, x, y, a, b, theta, 6.0, mask=bad)
+        kron_radius, _ = sep.kron_radius(data_sub, x, y, a, b, theta, 6.0, mask=bad, **seg())
         kron_radius = np.asarray(kron_radius, dtype=float)
     except Exception:
         kron_radius = nan()
@@ -245,7 +256,7 @@ def _sep_photometry(sep, data_sub, rms, bad, objects, x, y, a, b, theta):
         try:
             f, fe, _ = sep.sum_ellipse(
                 data_sub, x[elliptical], y[elliptical], a[elliptical], b[elliptical], theta[elliptical],
-                radii[elliptical], err=rms, mask=bad, subpix=1,
+                radii[elliptical], err=rms, mask=bad, subpix=1, **seg(elliptical),
             )
             flux[elliptical], fluxerr[elliptical] = f, fe
         except Exception:
@@ -256,7 +267,7 @@ def _sep_photometry(sep, data_sub, rms, bad, objects, x, y, a, b, theta):
     if np.any(circular):
         try:
             f, fe, _ = sep.sum_circle(
-                data_sub, x[circular], y[circular], CIRCULAR_FLOOR_RADIUS, err=rms, mask=bad, subpix=1,
+                data_sub, x[circular], y[circular], CIRCULAR_FLOOR_RADIUS, err=rms, mask=bad, subpix=1, **seg(circular),
             )
             flux[circular], fluxerr[circular] = f, fe
         except Exception:
@@ -266,7 +277,7 @@ def _sep_photometry(sep, data_sub, rms, bad, objects, x, y, a, b, theta):
         snr = np.where(np.isfinite(fluxerr) & (fluxerr > 0), flux / fluxerr, np.nan)
 
     try:
-        flux_radius, _ = sep.flux_radius(data_sub, x, y, 6.0 * a, 0.5, normflux=objects["flux"], subpix=5)
+        flux_radius, _ = sep.flux_radius(data_sub, x, y, 6.0 * a, 0.5, normflux=objects["flux"], subpix=5, **seg())
         flux_radius = np.asarray(flux_radius, dtype=float)
     except Exception:
         flux_radius = nan()

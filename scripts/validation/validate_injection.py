@@ -14,11 +14,11 @@ import json
 from pathlib import Path
 
 import numpy as np
-from astropy.io import fits
 from astropy.table import Table
 from scipy.optimize import curve_fit
 
 from romanxyz.grism.extract1d import read_1d_spectrum
+from romanxyz.grism.spec2d import open_2d
 
 
 def gauss(x, a, c, s, b):
@@ -95,7 +95,7 @@ def main():
         fn, fc = spec2d_file(noisy, t["ID"]), spec2d_file(clean, t["ID"])
         if fn is None or fc is None:
             continue
-        with fits.open(fn) as hn, fits.open(fc) as hc:
+        with open_2d(fn) as hn, open_2d(fc) as hc:
             n_frames = int(hn[0].header["N_COADD"])
             for i in range(n_frames):
                 w, f, e = frame_1d(hn, i)
@@ -160,7 +160,7 @@ def main():
         fn, fc = spec2d_file(noisy, t["ID"]), spec2d_file(clean, t["ID"])
         if fn is None or fc is None:
             continue
-        with fits.open(fn) as hn, fits.open(fc) as hc:
+        with open_2d(fn) as hn, open_2d(fc) as hc:
             for i in range(int(hn[0].header["N_COADD"])):
                 d = hn[f"SPEC2D-{i}"].data.astype(float) - hc[f"SPEC2D-{i}"].data.astype(float)
                 wht = hn[f"WHT2D-{i}"].data.astype(float)
@@ -222,7 +222,7 @@ def main():
             fa, fb = spec2d_file(clean, t["ID"]), spec2d_file(Path(args.shifted), t["ID"])
             if fa is None or fb is None:
                 continue
-            with fits.open(fa) as ha, fits.open(fb) as hb:
+            with open_2d(fa) as ha, open_2d(fb) as hb:
                 for i in range(int(ha[0].header["N_COADD"])):
                     wa, sa, _ = frame_1d(ha, i)
                     wb, sb, _ = frame_1d(hb, i)

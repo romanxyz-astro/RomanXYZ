@@ -1,4 +1,4 @@
-"""Post-processing: workflow tables, the photo-z fit on a toy template grid, and the restricted-weights guard."""
+"""Post-processing: workflow tables, the photo-z fit on a toy template grid."""
 
 from __future__ import annotations
 
@@ -7,10 +7,8 @@ import pytest
 from astropy.table import Table
 
 from romanxyz.grism.extract1d import COLUMNS
-from romanxyz.post import model as pm
 from romanxyz.post import photz, workflow
 from romanxyz.post.lines import REST_LINES, instrumental_sigma_A
-from romanxyz.restricted import RestrictedDataError
 
 
 def _write_spectrum(path, z, amp=12.0, seed=0):
@@ -58,31 +56,3 @@ def test_single_template_photz_on_toy_grid():
     pz = r["pz"][0].astype(float)
     assert pz[np.searchsorted(zg, 1.6)] == pytest.approx(1.0, abs=1e-2)
     assert 1.17 <= r["z_phot"][0] <= 1.66 and pz[np.searchsorted(zg, 0.8)] < 1e-3
-
-
-def test_model_weights_must_be_restricted(tmp_path, monkeypatch):
-    monkeypatch.delenv("ROMANXYZ_RESTRICTED_ROOT", raising=False)
-    with pytest.raises(RestrictedDataError):
-        pm.load_model({"weights": str(tmp_path / "w.joblib")}, {})
-    root = tmp_path / "restricted"
-    root.mkdir(mode=0o700)
-    with pytest.raises(RestrictedDataError):
-        pm.load_model({"weights": str(tmp_path / "elsewhere.joblib")}, {"restricted_root": str(root)})
-    with pytest.raises(FileNotFoundError):
-        pm.load_model({"weights": str(root / "missing.joblib")}, {"restricted_root": str(root)})
-
-
-def test_placeholder_model_round_trip(tmp_path):
-    pytest.importorskip("sklearn")
-    from sklearn.ensemble import RandomForestRegressor
-
-    rng = np.random.default_rng(0)
-    n = pm.features(Table({"wavelength_um": [1.0], "line_flux_opt": [0.0], "fluxerr_opt": [1.0]})).size
-    X = rng.normal(size=(60, n))
-    y = 1.0 + (X[:, 0] > 0)
-    rf = RandomForestRegressor(n_estimators=20, random_state=0).fit(X, y)
-    root = tmp_path / "restricted"
-    path = pm.RandomForestModel(rf).save(root / "models" / "rf.joblib")
-    model = pm.load_model({"weights": str(path)}, {"restricted_root": str(root)})
-    out = model.predict(np.r_[5.0, np.zeros(n - 1)])
-    assert out["z"] == pytest.approx(2.0, abs=0.1) and 0.0 <= out["p_best"] <= 1.0 and out["z_lo"] <= out["z"] <= out["z_hi"]

@@ -319,8 +319,6 @@ def test_rolls_by_dispersion_direction_and_meta_first_layout(tmp_path):
     exposure metadata) and DQ2D-k precede the per-exposure planes, so lazy readers stop before those; v0.1-layout
     products read the same."""
 
-    import importlib.util
-    from pathlib import Path
 
     from astropy.io import fits
     from scipy.spatial import cKDTree
@@ -357,9 +355,8 @@ def test_rolls_by_dispersion_direction_and_meta_first_layout(tmp_path):
     lam = float(w[len(w) // 2])
     j = len(w) // 2
     trees = {"b": (cKDTree([[float(comb["WAVE-1"].data["xs"][j]), float(comb["WAVE-1"].data["ys"][j])]]), np.array([7]))}
-    spec = importlib.util.spec_from_file_location("select_emitters", Path(__file__).parents[1] / "scripts/select_emitters.py")
-    sel = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(sel)
+    from romanxyz.post import emitters as sel
+
     res = {}
     for name, path in (("new", new), ("old", old)):
         with fits.open(path, memmap=True, lazy_load_hdus=True) as h:

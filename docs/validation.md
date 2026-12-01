@@ -194,10 +194,6 @@ What the table shows:
 - The anchor priors and the photo-z weight are SAPPHIRES's (NIRCam) values and have
   not been tuned on Roman simulations yet.
 
-The placeholder learned model (`post.model`, a random forest on 344 training
-galaxies) is correct for 24 % of galaxies, train and test together. It exists to
-exercise the interface and the restricted-weights handling, not for science.
-
 ### Flux calibration
 
 The continuum f_λ (1.2–1.8 µm) of galaxies with S/N > 30 and contamination < 5 %
@@ -304,7 +300,7 @@ Remaining > 10 px shifts (11 %) are sources whose strongest line is not the same
 feature in both exposures: a line in one exposure only, or a peak at the band edge.
 
 **Re-reduction in place (2026-10-17, `apply_self_calibration: true`, roll check and
-band-edge cut).** Same frames, 20 workers, 47 min, `scripts/status_summary.py`:
+band-edge cut).** Same frames, 20 workers, 47 min, RomanXYZ_cal `scripts/diagnostics/status_summary.py`:
 
 - **`tracecal`:** all 18 SCAs `linear`, `dx` ≤ 0.74 px; same stars in both rolls 19.6 → 5.2 px.
 - **Roll check (117,243 sources):** `ok` 8,942, `shift` 3,018, `missing` 23,553,

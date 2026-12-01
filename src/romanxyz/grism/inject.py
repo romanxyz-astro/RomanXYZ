@@ -92,24 +92,6 @@ def sky_thumbnail(img, pixel_arcsec: float, center=None) -> dict:
     return {"img": img, "bx": 0.0, "by": 0.0, "xc": float(xc), "yc": float(yc), "jac": np.array([s, 0.0, 0.0, s])}
 
 
-def resample_to_grid(img, jac_from, jac_to, out_shape=None) -> np.ndarray:
-    """Resample a centred image from one pixel grid (Jacobian ``jac_from`` = d(E, N)/d(x, y)) onto another centred
-    grid (``jac_to``), conserving flux (bilinear, as :func:`contamination.morphology_kernel`)."""
-
-    from scipy.ndimage import map_coordinates
-
-    img = np.asarray(img, float)
-    ny, nx = img.shape
-    out_shape = out_shape or img.shape
-    A = np.linalg.solve(np.asarray(jac_from, float).reshape(2, 2), np.asarray(jac_to, float).reshape(2, 2))
-    my, mx = out_shape
-    jj, ii = np.mgrid[:my, :mx]
-    d = A @ np.vstack([(ii - (mx - 1) / 2.0).ravel(), (jj - (my - 1) / 2.0).ravel()])
-    out = map_coordinates(img, [d[1] + (ny - 1) / 2.0, d[0] + (nx - 1) / 2.0], order=1, mode="constant").reshape(out_shape)
-    tot = img.sum()
-    return out * (tot / out.sum()) if out.sum() > 0 else out
-
-
 # ------------------------------------------------------------------------------------------------ spectra
 def row_flux(wave_um, continuum=None, lines=(), sigma_kms: float = 60.0) -> np.ndarray:
     """Flux (erg/s/cm^2) falling on each trace sample: the continuum ``continuum(wave_A)`` (f_lambda, erg/s/cm^2/A)

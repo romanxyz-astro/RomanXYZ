@@ -78,7 +78,7 @@ simulation truth tables and file-name metadata.
 - `assign_groups(manifest, radius_arcmin=30) -> Table`, `summarize_groups(manifest)`,
   `write_group_products(manifest, output_root) -> dict`.
 - `status_row(step, input_file, output_file, status, notes) -> dict`,
-  `write_status(rows, path)`, `read_status(path)`, `step_succeeded(path, step) -> bool`.
+  `write_status(rows, path)`, `read_status(path)`.
 - `map_workers(func, tasks, n_workers=1) -> list` (order-preserving process pool),
   `default_workers()`, `limit_thread_oversubscription(threads=1)`.
 
@@ -142,7 +142,7 @@ returns the sensitivity file the conf refers to.
 the wavelength errors. Also `get(sca, x, y) -> (dx, dy)`, the `dy_sigma` dict, and `default_sigma`.
 `build_trace_model` takes `offsets_file` and `offsets_apply`.
 
-**`read_axe_conf(path) -> dict`**, **`sca_from_name(text) -> int | None`**.
+**`read_axe_conf(path) -> dict`**.
 
 ```python
 from romanxyz.grism.trace import build_trace_model
@@ -209,6 +209,24 @@ the full model (§3.6 of implementation.md); `build_contamination_model` wraps i
 **`line_map(stamps, pixscale=0.055, size_arcsec=4.0) -> (map, err, nexp)`** for a list of `GrismStamp`;
 **`write_line_maps(stamp_file, output_path, ...)`** and **`make_line_maps(stamps_dir, output_dir, target, cfg)`**.
 
+## `romanxyz.grism.spec2d`
+
+2-D product file formats (implementation.md §4.1): 1 = one file, 2 = coadd file + per-exposure sidecar.
+
+**`open_2d(path, **fits_open_kwargs)`**: opens a product of either format (memory-mapped, lazy). Exposure extensions
+`h["<PLANE>-<k>"]` of a format-2 file are built from the sidecar; they have `.data`, `.header` and `.columns` for
+`WAVE-k`, and `.copy()` returns the astropy HDU.
+
+**`exposure_trace(h, k, half_rows=3) -> dict | None`**: `wavelength, xs, ys, dq_core` (the OR of `DQ2D-k` over the
+central ±`half_rows` rows, None without DQ). Format 2 reads only the coadd file.
+
+**`exposure_header(h, k, plane="WAVE")`**: the header of `<plane>-<k>` without reading its data.
+
+**`write_2d_product(hdul, path, version=2, compression="GZIP_2")`**: writes a product built in the one-file layout
+(as `extract2d` builds it). The sidecar is written before the coadd file.
+
+**`convert_to_v2(path) -> bool`**, **`to_v1(path) -> HDUList`**, **`sidecar_path(path)`**, **`prune_v2(path)`**.
+
 ## `romanxyz.grism.extract2d`
 
 **`extract_2d_sources(source_lists, catalog, output_dir, config, trace_config, sens_config, target="group", overwrite=False, n_workers=1, logs_dir=None, continuum_cfg=None, zeropoint_ab=26.435, frame_info=None, sed_uncertainty=0.2) -> list[dict]`**:
@@ -246,11 +264,16 @@ wavelength in a rectified cutout.
 **`prune_exposure_planes(path) -> int`**: strips the per-exposure planes (`<PLANE>-<i>`, `ALIGN_<band>`) from one
 2-D product in place and keeps the coadds, the per-roll coadds (`-ROLL<r>`, `ALIGNROLL_<band>`), `STATS`, the direct
 cut-outs and `WAVE-0`. Sets `PRUNED = T` and `NFRAMEHD = 0` in the primary header and returns the number of
-extensions removed (0 if already pruned). The `prune` step calls it for sources without a line candidate.
+extensions removed (0 if already pruned). In format 2 it deletes the sidecar. The `prune` step calls it for sources
+without a line candidate.
+
+**`frame_count(h)`**, **`frame_hdu(h, name, k)`**, **`frame_header(h, k)`**, **`frame_indices(h)`**: the number of
+exposures, extension `<name>-<k>` (None if absent), and exposure k's metadata header (`X0, Y0, SCA, DATAPATH, ROLL,
+PA_DISP, JAC*`). They work on either file format.
 
 ```python
-from astropy.io import fits
-h = fits.open("spec_2d_group_001_RDSIM_GRISM_ID7841_comb.fits")
+from romanxyz.grism.spec2d import open_2d          # either format; fits.open works for format 1
+h = open_2d("spec_2d_group_001_RDSIM_GRISM_ID7841_comb.fits")
 for i in range(h[0].header["N_COADD"]):
     s, w = h[f"SPEC2D-{i}"].data, h[f"WAVE-{i}"].data
     print(h[f"SPEC2D-{i}"].header["DATAPATH"], w["wavelength"][[0, -1]], w["wave_err_sys"].mean())
@@ -264,7 +287,6 @@ but with an arbitrary spectrum. No pipeline step; completeness drivers call thes
 **`galaxy_image(re_pix, q=1.0, pa_deg=0.0, n_sersic=1.0, psf=None, size=None, offset=(0, 0), oversample=5) -> ndarray`**:
 unit-flux Sérsic image on a sky-aligned grid, convolved with `psf`; `re_pix <= 0` gives a point source.
 **`sky_thumbnail(img, pixel_arcsec, center=None) -> dict`**: the image as a `contamination.morphology_kernel` input.
-**`resample_to_grid(img, jac_from, jac_to, out_shape=None)`**: resamples a centred image between pixel grids.
 **`row_flux(wave_um, continuum=None, lines=(), sigma_kms=60.0)`**: flux on each trace sample from a continuum
 f_λ function and `(wave_A, flux)` lines (unresolved lines keep their flux). **`powerlaw_continuum(wave_A, mags)`**:
 f_λ through AB magnitudes at pivot wavelengths.
@@ -317,7 +339,7 @@ for st in p.select(line="Halpha"):
 ## `romanxyz.post`
 
 **`workflow.run_post_group(group_manifest, output_root, config, step="all", overwrite=False, n_workers=1) -> dict`**:
-`step` is one of `photz, lineid, tfit, zbest, model, all`. `COMMON_COLUMNS` lists the leading
+`step` is one of `photz, lineid, tfit, zbest, emitters, all`. `COMMON_COLUMNS` lists the leading
 columns of every redshift table.
 
 **`lineid.identify_spectrum(wave_um, flam, elam, phot=None, detect_snr=4.0, spatial_fwhm_px=None) -> LineIdResult`**:
@@ -335,9 +357,11 @@ from matched-filter arrays.
 **`photz.run_photz(photometry, out_dir, n_proc=1) -> dict`**, **`photz.fit_single_templates(flux, err, setup)`**,
 **`photz.template_setup(bands, n_proc=1)`**, **`photz.load_pz(path) -> {ID: (zgrid, pz)}`**; `FILTER_NUMBER` (Roman bands → eazy filter numbers).
 
-**`model.features(spec1d, spec2d_path=None) -> ndarray`**,
-**`model.load_model(model_cfg, config) -> model`** (raises `RestrictedDataError`
-for weights outside the restricted root), **`model.RandomForestModel(forest, meta).predict(x) -> dict`**, `.save(path)`.
+**`emitters.select_robust(group, cfg=None, out=None, zbest=None, strict_roll=None, n_workers=8, template_fn=None) -> Table`**:
+the robust emitters (implementation.md §3.13; `cfg` keys as `EMITTER_DEFAULTS` / `post.emitters`), written to
+`<group>/emitters_robust.ecsv`. **`emitters.star_flags_table(group, out=None, star_class="auto")`**,
+**`emitters.exposure_snr(path, center_A)`**, **`emitters.exposure_test(ex, exp_snr, max_each=4)`**,
+**`emitters.star_veto(group, t, ...)`**, **`emitters.add_tilt_flags(group, t, n_workers=8)`** (`tilted_line`).
 
 **`lines.REST_LINES`**, **`lines.ROMAN_BANDS`**, **`lines.instrumental_sigma_A(wave_A, d_wave_A=None, spatial_fwhm_px=None)`**.
 
@@ -359,9 +383,21 @@ assets are in use. Also: **`restricted_root(config=None)`**,
 
 ## `romanxyz.grism.extract1d`
 
-**`extract_1d_spectrum(spec2d_path, output_path=None, aperture=2, recenter=True, recenter_max=3.0, min_valid_pixels=150, optimal=True) -> Path | None`**:
+**`extract_1d_spectrum(spec2d_path, output_path=None, aperture=2, recenter=True, recenter_max=3.0, min_valid_pixels=150, optimal=True, profile="direct") -> Path | None`**:
 writes the boxcar and optimal spectra of a coadd product. It returns `None` when fewer
-than `min_valid_pixels` bins have data. The columns are `extract1d.COLUMNS`.
+than `min_valid_pixels` bins have data. The columns are `extract1d.COLUMNS`. `profile`
+picks the optimal weights: `direct` (direct-image profiles, interpolated between band
+pivots), `auto` or `data`. The header carries `APCORR_OPT` and `APCORR_R`.
+
+**`direct_profiles_by_wavelength(cubes, wave_um, n_rows, center=None, max_shift=3.0, min_snr=20.0) -> ndarray | None`**:
+the optimal profile from several bands' `ALIGN` cut-outs, interpolated between their pivot
+wavelengths; `None` with fewer than two usable bands.
+
+**`psf_encircled_energy(lam_um, r_pix) -> float | ndarray`**: the grism PSF's encircled
+energy within `r_pix` px at `lam_um`.
+
+**`aperture_fraction(direct, rowpas, lo, hi, r50=2.0, r_factor=4.0, r_min=10.0, r_max=20.0) -> float`**:
+the direct image's light fraction between rows `lo` and `hi`, within `total_radius(r50, ...)` px.
 
 **`read_1d_spectrum(path) -> Table`**.
 
@@ -382,6 +418,9 @@ t = read_1d_spectrum(p)
 
 ## `romanxyz.grism.line_search`
 
+- **`aperture_correction(path, lam_um=None) -> float`**: the optimal-to-total factor of a 1-D
+  product, `APCORR_OPT / psf_encircled_energy(lam_um, APCORR_R)`. Gives `APCORR_OPT` alone
+  without `lam_um`, or for products written before `APCORR_R` existed.
 - **`search_lines_in_file(path, min_snr=5.0, estimator="optimal") -> (solution | None, lines)`**:
   the redshift solution for one 1-D product, a dict with `z, anchor, center_A, fwhm_A,
   snr, line_flux, n_lines, partners, score, contam_frac`, and the list of detected

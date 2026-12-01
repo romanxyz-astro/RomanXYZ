@@ -147,7 +147,14 @@ def morphology_kernel(thumb: dict, jac_grism) -> tuple:
     return K / K.sum(), float(fx), float(fy)
 
 
-def source_model(trace_model, sensitivity, sca, x0, y0, mag, sigma=None, kernel=None, coeffs=None, half: int = 4, clip: bool = True):
+def trace_position(x0, y0, kernel=None):
+    """Where :func:`source_model` evaluates the trace: the source, or the origin of its morphology kernel."""
+
+    return (x0, y0) if kernel is None else (x0 + kernel[1], y0 + kernel[2])
+
+
+def source_model(trace_model, sensitivity, sca, x0, y0, mag, sigma=None, kernel=None, coeffs=None, half: int = 4, clip: bool = True,
+                 trace=None):
     """One source's dispersed model on a local box: ``(r0, c0, array)`` in e-/s, or None.
 
     Without ``kernel`` the cross-dispersion profile is a Gaussian of width ``sigma``
@@ -155,29 +162,35 @@ def source_model(trace_model, sensitivity, sca, x0, y0, mag, sigma=None, kernel=
     a :func:`morphology_kernel` the point-source trace is deposited at the kernel's
     origin and convolved with the cutout, i.e. every cutout pixel is dispersed.
     ``coeffs`` multiplies the flat-f_nu spectrum by :func:`spectrum_factor`.
+    ``trace``: ``trace_model.trace`` at :func:`trace_position`, when the caller already has it.
     """
 
-    if kernel is None:
-        out = source_trace_counts(trace_model, sensitivity, sca, x0, y0, mag)
-        if out is None:
-            return None
-        rows, xc, counts = out
-        dxs, dys, wavs = trace_model.trace(sca, x0, y0)
-        counts = counts * spectrum_factor(wavs, coeffs, clip)
-        r0 = int(rows.min())
-        c0 = int(np.rint(xc).min()) - half
-        local = np.zeros((int(rows.max()) - r0 + 1, int(np.rint(xc).max()) + half - c0 + 1))
-        deposit(local, rows - r0, xc - c0, counts, sigma=float(sigma), half=half)
-        return r0, c0, local
-    from scipy.signal import fftconvolve
+    raw = _raw_model(trace_model, sensitivity, sca, x0, y0, mag, sigma, kernel, coeffs, half, clip, trace)
+    return None if raw is None else _finish(raw, clip)
 
-    K, ox, oy = kernel
-    bx, by = x0 + ox, y0 + oy
-    dxs, dys, wavs = trace_model.trace(sca, bx, by)
+
+def _raw_model(trace_model, sensitivity, sca, x0, y0, mag, sigma, kernel, coeffs, half, clip, trace):
+    """:func:`source_model` before its final clipping: ``(r0, c0, array, convolved)``.  Linear in the spectrum
+    multiplier when ``clip`` is False, so a source's model for any coefficients is the sum of its basis models."""
+
+    if trace is None:
+        trace = trace_model.trace(sca, *trace_position(x0, y0, kernel))
+    dxs, dys, wavs = trace
     if dxs.size < 2:
         return None
     dlam = np.abs(np.gradient(wavs)) * 1e4
     counts = flat_fnu_flambda(mag, wavs) * sensitivity(sca, wavs) * dlam * spectrum_factor(wavs, coeffs, clip)
+    if kernel is None:
+        rows, xc = np.rint(y0 + dys).astype(int), x0 + dxs
+        r0 = int(rows.min())
+        c0 = int(np.rint(xc).min()) - half
+        local = np.zeros((int(rows.max()) - r0 + 1, int(np.rint(xc).max()) + half - c0 + 1))
+        deposit(local, rows - r0, xc - c0, counts, sigma=float(sigma), half=half)
+        return r0, c0, local, False
+    from scipy.signal import fftconvolve
+
+    K, ox, oy = kernel
+    bx, by = x0 + ox, y0 + oy
     rows = np.rint(by + dys).astype(int)
     xs = bx + dxs
     fl = np.floor(xs).astype(int)
@@ -186,12 +199,94 @@ def source_model(trace_model, sensitivity, sca, x0, y0, mag, sigma=None, kernel=
     T = np.zeros((int(rows.max()) - r0 + 1, int(fl.max()) - c0 + 2))
     np.add.at(T, (rows - r0, fl - c0), counts * (1 - w))
     np.add.at(T, (rows - r0, fl - c0 + 1), counts * w)
-    local = fftconvolve(T, K, mode="full")
-    if clip:
-        local = np.clip(local, 0.0, None)
-    else:   # the fit basis can be negative; remove only the FFT round-off
-        local[np.abs(local) < 1e-12 * np.abs(local).max()] = 0.0
+    return r0, c0, fftconvolve(T, K, mode="full"), True
+
+
+def _finish(raw, clip: bool):
+    """``(r0, c0, local)`` from :func:`_raw_model`: a convolved model clipped at 0, or (the fit basis, which can be
+    negative) with only its FFT round-off removed."""
+
+    r0, c0, local, convolved = raw
+    if convolved:
+        if clip:
+            local = np.clip(local, 0.0, None)
+        else:
+            local = local.copy()
+            local[np.abs(local) < 1e-12 * np.abs(local).max()] = 0.0
     return r0, c0, local
+
+
+def _combine(raws, coeffs):
+    """The clipped model for ``coeffs`` from the raw basis models (coefficient vectors e_k) of one source."""
+
+    c = np.asarray(coeffs, float)
+    local = c[0] * raws[0][2]
+    for ck, raw in zip(c[1:], raws[1:]):
+        local = local + ck * raw[2]
+    return _finish((raws[0][0], raws[0][1], local, raws[0][3]), True)
+
+
+#: Roman imaging band pivots (um) usable for a source's SED.  F146 is left out on purpose: it spans the whole grism
+#: band, so it carries no colour.
+SED_BAND_PIVOT_UM = {"F087": 0.869, "F106": 1.060, "F129": 1.293, "F158": 1.577, "F184": 1.842, "F213": 2.125}
+
+
+def photometric_spectra(catalog, mag, bands=("F106", "F129", "F158", "F184"), order: int = 2, prior_sigma=(1.0, 0.5, 0.5),
+                        mag_err_floor: float = 0.03, sed_floor: float = 0.05, max_factor: float = 5.0, reference_band=None):
+    """Each source's spectrum from its imaging colours: the Legendre multiplier of the flat-f_nu spectrum of AB magnitude
+    ``mag`` (:func:`spectrum_factor`) fitted to ``f_nu(band) / f_nu(mag)`` at the band pivots, from the catalogue's
+    ``mag_<band>`` / ``snr_<band>``.
+
+    Returns ``(coeffs, sed_err)``: ``coeffs`` (N, order + 1), NaN rows where fewer than two bands are measured (those keep
+    the flat spectrum); ``sed_err`` the fractional error of that spectrum (the fit's, averaged over the bands, with
+    ``sed_floor`` in quadrature for the shape between the pivots), NaN where no fit.  The coefficients have the
+    refinement's prior around flat (widths ``prior_sigma``) and at most ``n_bands - 1`` free terms; a multiplier above
+    ``max_factor`` or below 0 anywhere in 1.0-1.9 um falls back to one order lower.
+
+    With ``reference_band`` and the forced mosaic photometry of ``catalog_mosaic`` (``mag_<band>_ap``, one aperture
+    for every band) present, those colours are used, relative to the reference band (the multiplier is 1 there):
+    the per-band Kron magnitudes come from separate catalogues with their own apertures."""
+
+    from numpy.polynomial import legendre
+
+    ref = str(reference_band or "").lower()
+    suf = "_ap" if ref and f"mag_{ref}_ap" in catalog.colnames else ""
+    names = [b.upper() for b in bands if b.upper() in SED_BAND_PIVOT_UM and f"mag_{b.lower()}{suf}" in catalog.colnames]
+    n = len(catalog)
+    coeffs = np.full((n, order + 1), np.nan)
+    sed_err = np.full(n, np.nan)
+    if len(names) < 2:
+        return coeffs, sed_err
+    x = np.array([(SED_BAND_PIVOT_UM[b] - LAM_MID) / LAM_HALF for b in names])
+    m_b = np.column_stack([np.asarray(catalog[f"mag_{b.lower()}{suf}"], float) for b in names])
+    snr = np.column_stack([np.asarray(catalog[f"snr_{b.lower()}{suf}"], float) if f"snr_{b.lower()}{suf}" in catalog.colnames
+                           else np.full(n, 10.0) for b in names])
+    mag = np.asarray(catalog[f"mag_{ref}_ap"], float) if suf else np.asarray(mag, float)
+    ps = np.asarray(prior_sigma, float).ravel()
+    ps = np.r_[ps, np.full(max(0, order + 1 - ps.size), ps[-1])][:order + 1]
+    xg = (np.linspace(1.0, 1.9, 19) - LAM_MID) / LAM_HALF
+    for i in range(n):
+        ok = np.isfinite(m_b[i]) & np.isfinite(snr[i]) & (snr[i] > 0) & np.isfinite(mag[i])
+        if ok.sum() < 2:
+            continue
+        s = 10 ** (-0.4 * (m_b[i, ok] - mag[i]))
+        sig = s * 0.4 * np.log(10) * np.sqrt((1.0857 / snr[i, ok]) ** 2 + mag_err_floor ** 2)
+        for nc in range(min(order + 1, int(ok.sum())), 0, -1):
+            A = legendre.legvander(x[ok], nc - 1)
+            P = np.diag(1.0 / ps[:nc] ** 2)
+            G = A.T @ (A / sig[:, None] ** 2) + P
+            c = np.linalg.solve(G, A.T @ (s / sig ** 2) + P @ np.r_[1.0, np.zeros(nc - 1)])
+            mg = legendre.legval(xg, c)
+            if nc == 1 or (np.all(mg > 0) and np.max(mg) <= max_factor):
+                break
+        if not np.isfinite(c).all() or c[0] <= 0:
+            continue
+        cov = np.linalg.inv(G)
+        mb = A @ c
+        rel = np.sqrt(np.einsum("ij,jk,ik->i", A, cov, A)) / np.where(mb > 0, mb, np.inf)
+        coeffs[i] = np.r_[c, np.zeros(order + 1 - nc)]
+        sed_err[i] = float(np.sqrt(np.mean(rel ** 2) + sed_floor ** 2))
+    return coeffs, sed_err
 
 
 def add_local(frame, r0: int, c0: int, local, scale: float = 1.0) -> None:
@@ -223,13 +318,28 @@ def rectify_local(r0: int, c0: int, local, wave_table, aperture_len: int) -> np.
     return (1 - w) * at(base) + w * at(base + 1)
 
 
+_THUMBS: dict = {}
+
+
 def load_thumbnails(path) -> dict:
-    """``{ID: thumb}`` from ``direct_catalog_thumbs.npz`` (written by the imaging catalog step)."""
+    """``{ID: thumb}`` from ``direct_catalog_thumbs.npz`` (written by the imaging catalog step).
+
+    The last file read is kept per process (a worker models many frames of one group; the file is ~0.6 GB);
+    callers must not modify the returned dictionary."""
 
     from pathlib import Path
 
     if not path or not Path(path).exists():
         return {}
+    st = Path(path).stat()
+    key = (str(Path(path).resolve()), st.st_mtime_ns, st.st_size)
+    if key not in _THUMBS:
+        _THUMBS.clear()
+        _THUMBS[key] = _read_thumbnails(path)
+    return _THUMBS[key]
+
+
+def _read_thumbnails(path) -> dict:
     with np.load(path) as f:   # read every array once: indexing the lazy archive re-reads it each time
         d = {name: f[name] for name in f.files}
     out = {}
@@ -243,7 +353,8 @@ def load_thumbnails(path) -> dict:
 
 def build_contamination(header, sca: int, catalog, trace_model, sensitivity, shape=(4088, 4088), zeropoint_ab: float = 26.435,
                         mag_limit: float = 27.0, extra_orders=(), sed_uncertainty: float = 0.2, thumbnails=None,
-                        morph_min_snr: float = 20.0, refine: dict | None = None, sci=None, err=None, background=None) -> dict:
+                        morph_min_snr: float = 20.0, refine: dict | None = None, sci=None, err=None, background=None,
+                        sed: dict | None = None) -> dict:
     """Contamination model of one grism frame: ``{"model", "error", "spectra"}``.
 
     ``background``: ``f(model) -> the part of the model that the frame's own background subtraction removes`` (see
@@ -264,7 +375,11 @@ def build_contamination(header, sca: int, catalog, trace_model, sensitivity, sha
       amplitude <= 0 (no light where the flat-f_nu model predicts some) sets that
       source's model to zero.
 
-    ``spectra`` is a table (ID, morph, refined, c0..cN, eps2) from which every
+    * **photometric SED** (``sed["enabled"]``, the catalogue's ``mag_<band>`` columns): every source with >= 2 measured
+      bands starts from the multiplier fitted to its colours (:func:`photometric_spectra`) instead of flat f_nu, with
+      the fit's error as its SED error; the refinement's prior is then centred on it.
+
+    ``spectra`` is a table (ID, morph, refined, sed, c0..cN, eps2) from which every
     source's model can be rebuilt with :func:`source_model` (the own-trace
     subtraction in extract2d and stamps does this).
     """
@@ -284,14 +399,36 @@ def build_contamination(header, sca: int, catalog, trace_model, sensitivity, sha
     bright = np.isfinite(mag) & (mag < mag_limit)
     eps2 = np.asarray(relative_error2(catalog, sed_uncertainty), float)
     coeffs = {}
+    sed = dict(sed or {})
+    sed_used = np.zeros(len(catalog), bool)
+    if sed.get("enabled", False) and len(catalog):
+        c_ph, e_ph = photometric_spectra(catalog, mag, bands=tuple(sed.get("bands", ("F106", "F129", "F158", "F184"))),
+                                         order=order, prior_sigma=refine.get("prior_sigma", (1.0, 0.5, 0.5)),
+                                         mag_err_floor=float(sed.get("mag_err_floor", 0.03)),
+                                         sed_floor=float(sed.get("sed_floor", 0.05)), reference_band=sed.get("reference_band"))
+        flux = np.asarray(catalog["kron_flux"], float)
+        ferr = np.asarray(catalog["kron_fluxerr"], float) if "kron_fluxerr" in catalog.colnames else np.zeros_like(flux)
+        rel_flux2 = np.asarray(relative_error2_of(flux, ferr, 0.0), float)
+        for i in np.where(bright & np.isfinite(e_ph))[0]:
+            coeffs[i] = c_ph[i]
+            eps2[i] = rel_flux2[i] + e_ph[i] ** 2
+            sed_used[i] = True
     kernels = {}
     if thumbnails:
+        import warnings
+
         from .extract2d import sky_orientation
 
+        try:                                   # one celestial WCS per frame (sky_orientation builds the same per call)
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                cel = WCS(header).celestial
+        except Exception:  # noqa: BLE001 - sky_orientation then returns NaNs per source, as before
+            cel = None
         for i in np.where(bright & (snr >= morph_min_snr))[0]:
             th = thumbnails.get(int(ids[i]))
             if th is not None and 0 <= x[i] < shape[1] + 2000 and -3000 < y[i] < shape[0] + 3000:
-                jac = sky_orientation(header, float(x[i]), float(y[i]))["jacobian"]
+                jac = sky_orientation(header, float(x[i]), float(y[i]), wcs=cel)["jacobian"]
                 if np.all(np.isfinite(jac)):
                     k = morphology_kernel(th, jac)
                     if k is not None:
@@ -306,17 +443,31 @@ def build_contamination(header, sca: int, catalog, trace_model, sensitivity, sha
     model = np.zeros(shape)
     var = np.zeros(shape)
 
-    def models_of(i, cf):
+    def traces_of(i):
+        """Each order's trace of source i (None where the order cannot reach the frame): evaluated once per source."""
+
+        pos = trace_position(x[i], y[i], kernels.get(i))
+        return [tm.trace(sca, *pos) if near[k][i] else None for k, (tm, sens) in enumerate(orders)]
+
+    def models_of(i, cf, tr, raws=None):
+        """Source i's models ``[(order index, (r0, c0, local))]`` for coefficients ``cf`` (None: flat f_nu).  Order 1
+        comes from the basis ``raws`` when given (the model is linear in the coefficients) unless the multiplier dips
+        below 0 on the trace, where the clipped spectrum is not a sum of basis models."""
+
         out = []
         for k, (tm, sens) in enumerate(orders):
-            if near[k][i]:
-                m = source_model(tm, sens, sca, x[i], y[i], mag[i], sigma=sigma[i], kernel=kernels.get(i), coeffs=cf)
-                if m is not None:
-                    out.append(m)
+            if not near[k][i]:
+                continue
+            if k == 0 and raws is not None and (cf is None or np.min(spectrum_factor(tr[0][2], cf, False)) >= 0):
+                m = _combine(raws, np.r_[1.0, np.zeros(order)] if cf is None else cf)
+            else:
+                m = source_model(tm, sens, sca, x[i], y[i], mag[i], sigma=sigma[i], kernel=kernels.get(i), coeffs=cf, trace=tr[k])
+            if m is not None:
+                out.append((k, m))
         return out
 
     for i in np.where(np.any(near, axis=0))[0]:
-        for r0, c0, loc in models_of(i, None):
+        for _, (r0, c0, loc) in models_of(i, coeffs.get(i), traces_of(i)):
             add_local(model, r0, c0, loc)
             add_local(var, r0, c0, eps2[i] * loc ** 2)
     refined = np.zeros(len(catalog), bool)
@@ -329,26 +480,39 @@ def build_contamination(header, sca: int, catalog, trace_model, sensitivity, sha
         cand = np.where(near[0] & (mag < lim))[0]
         for _ in range(int(refine.get("iterations", 1))):
             for i in cand[np.argsort(mag[cand])]:
-                fit = _refine_one(i, models_of, coeffs.get(i), model - bkg, sci, err, order, trace_model, sensitivity, sca,
-                                  x[i], y[i], mag[i], sigma[i], kernels.get(i),
+                tr = traces_of(i)
+                raws = []                      # order-1 basis models (coefficient vectors e_k), built once per source
+                for k in range(order + 1):
+                    raw = _raw_model(trace_model, sensitivity, sca, x[i], y[i], mag[i], sigma[i], kernels.get(i),
+                                     np.eye(order + 1)[k], 4, False, tr[0])
+                    if raw is None:
+                        raws = None
+                        break
+                    raws.append(raw)
+                if raws is None:
+                    continue
+                old = models_of(i, coeffs.get(i), tr, raws)
+                wavs = tr[0][2] if i not in kernels else trace_model.trace(sca, x[i], y[i])[2]
+                fit = _refine_one([_finish(r, False) for r in raws], next((m for k, m in old if k == 0), None),
+                                  _Minus(model, bkg), sci, err, order, wavs,
                                   prior_sigma=refine.get("prior_sigma", (1.0, 0.5, 0.5)),
-                                  max_factor=float(refine.get("max_factor", 5.0)))
+                                  max_factor=float(refine.get("max_factor", 5.0)), prior_center=coeffs.get(i))
                 if fit is None:
                     continue
                 cf, rel2 = fit
-                for r0, c0, loc in models_of(i, coeffs.get(i)):
+                for _, (r0, c0, loc) in old:
                     add_local(model, r0, c0, loc, -1.0)
                     add_local(var, r0, c0, eps2[i] * loc ** 2, -1.0)
                 coeffs[i] = cf
                 eps2[i] = rel2 + f_ref ** 2
-                for r0, c0, loc in models_of(i, cf):
+                for _, (r0, c0, loc) in models_of(i, cf, tr, raws):
                     add_local(model, r0, c0, loc)
                     add_local(var, r0, c0, eps2[i] * loc ** 2)
                 refined[i] = True
     nc = order + 1
     cols = np.array([np.pad(np.asarray(coeffs.get(i, [1.0]), float), (0, max(0, nc - len(coeffs.get(i, [1.0])))))[:nc]
                      for i in range(len(catalog))]) if len(catalog) else np.zeros((0, nc))
-    spectra = Table({"ID": ids, "morph": [i in kernels for i in range(len(catalog))], "refined": refined, "eps2": eps2})
+    spectra = Table({"ID": ids, "morph": [i in kernels for i in range(len(catalog))], "refined": refined, "sed": sed_used, "eps2": eps2})
     for k in range(nc):
         spectra[f"c{k}"] = cols[:, k]
     spectra.meta.update({"lam_mid": LAM_MID, "lam_half": LAM_HALF, "basis": "legendre", "zeropoint_ab": zeropoint_ab})
@@ -384,25 +548,30 @@ def background_of_model(sci, bkg_cfg: dict, seed: int = 0):
     return f
 
 
-def _refine_one(i, models_of, cf_old, model, sci, err, order, tm, sens, sca, x0, y0, mag, sigma, kernel,
-                prior_sigma=(1.0, 0.5, 0.5), max_factor: float = 5.0):
+class _Minus:
+    """``a - b`` evaluated only where indexed (the refinement reads a box around each source; the whole frame
+    difference cost a full-frame allocation per source)."""
+
+    def __init__(self, a, b):
+        self.a, self.b, self.shape = a, b, a.shape
+
+    def __getitem__(self, key):
+        return self.a[key] - (self.b[key] if np.ndim(self.b) else self.b)
+
+
+def _refine_one(basis, old, model, sci, err, order, wavs, prior_sigma=(1.0, 0.5, 0.5), max_factor: float = 5.0, prior_center=None):
     """Fit one source's spectrum multiplier to the frame; ``(coeffs, (sigma_c0/c0)^2)`` or None.
 
-    The Legendre coefficients have a Gaussian prior around the flat spectrum (1, 0, 0, ...; widths ``prior_sigma``,
+    ``basis``: the source's order-1 models ``(r0, c0, local)`` for the coefficient vectors e_k (unclipped);
+    ``old``: its order-1 model now in ``model`` (same box), or None; ``wavs``: the wavelengths of its own trace.
+    The Legendre coefficients have a Gaussian prior around ``prior_center`` (the photometric spectrum) or the flat
+    spectrum (1, 0, 0, ...; widths ``prior_sigma``,
     the last one repeated for higher orders): a source whose trace is only partly usable (frame edge, masked core,
     a short stretch above 5 % of its peak) keeps a near-flat multiplier instead of an extrapolated polynomial.  If the
     multiplier still exceeds ``max_factor`` anywhere along the source's own trace, only a constant factor is fitted,
     capped at ``max_factor``.
     """
 
-    basis = []
-    for k in range(order + 1):
-        e = np.zeros(order + 1)
-        e[k] = 1.0
-        m = source_model(tm, sens, sca, x0, y0, mag, sigma=sigma, kernel=kernel, coeffs=e, clip=False)
-        if m is None:
-            return None
-        basis.append(m)
     r0, c0, b0 = basis[0]
     ny, nx = model.shape
     ys, xs = max(r0, 0), max(c0, 0)
@@ -411,11 +580,7 @@ def _refine_one(i, models_of, cf_old, model, sci, err, order, tm, sens, sca, x0,
         return None
     sl_f = np.s_[ys:ye, xs:xe]
     sl_l = np.s_[ys - r0:ye - r0, xs - c0:xe - c0]
-    old = np.zeros_like(b0)
-    for rr, cc, loc in models_of(i, cf_old):
-        if rr == r0 and cc == c0 and loc.shape == b0.shape:
-            old = loc
-            break
+    old = old[2] if old is not None and old[:2] == (r0, c0) and old[2].shape == b0.shape else np.zeros_like(b0)
     target = sci[sl_f] - model[sl_f] + old[sl_l]
     X = np.stack([b[2][sl_l] for b in basis], axis=-1)
     use = (np.abs(b0[sl_l]) > 0.05 * np.abs(b0[sl_l]).max()) & np.isfinite(target) & np.isfinite(err[sl_f]) & (err[sl_f] > 0)
@@ -429,7 +594,7 @@ def _refine_one(i, models_of, cf_old, model, sci, err, order, tm, sens, sca, x0,
         """Fit the first ``n`` coefficients (prior-weighted, 3-sigma clipped); ``(c, G)`` or None."""
 
         P = np.diag(1.0 / ps[:n] ** 2)
-        prior = np.r_[1.0, np.zeros(n - 1)]
+        prior = np.r_[1.0, np.zeros(n - 1)] if prior_center is None else np.r_[np.asarray(prior_center, float), np.zeros(n)][:n]
         u = use.copy()
         for _ in range(3):
             A = X[u][:, :n] * w[u][:, None]
@@ -446,7 +611,6 @@ def _refine_one(i, models_of, cf_old, model, sci, err, order, tm, sens, sca, x0,
     if fit is None:
         return None
     c, G = fit
-    wavs = tm.trace(sca, x0, y0)[2]
     if wavs.size and np.max(spectrum_factor(wavs, c)) > max_factor:      # an extrapolated polynomial: a constant only
         fit = solve(1)
         if fit is None:

@@ -1,11 +1,6 @@
-import importlib.util
-from pathlib import Path
-
 import numpy as np
 
-spec = importlib.util.spec_from_file_location("tilt_flag", Path(__file__).parents[1] / "scripts" / "tilt_flag.py")
-tf = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(tf)
+from romanxyz.post import emitters as tf
 
 
 def _scene(width, slope, amp=5.0, ny=21, nx=60, j0=30):

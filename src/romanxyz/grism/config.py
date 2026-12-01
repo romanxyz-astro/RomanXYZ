@@ -19,9 +19,15 @@ class GrismConfig:
     extract1d_recenter: bool = True
     extract1d_recenter_max_pix: float = 3.0
     extract1d_min_valid_pixels: int = 150
+    # Optimal-extraction profile: direct (the direct image's; the 2-D data without one) | auto (2-D data where
+    # bright, else the direct image) | data.
+    extract1d_profile: str = "direct"
     min_frames: int = 1
     # Keep each exposure's 2-D cutout next to the coadd (needed for kinematic fits).
     save_frames: bool = True
+    # 2-D product format: 2 = coadd file + per-exposure sidecar (romanxyz.grism.spec2d), 1 = one file
+    product_format: int = 2
+    sidecar_compression: str = "GZIP_2"      # lossless tile compression of the sidecar; "none" for fast full reads
     # Extended sources (direct-image half-light radius >= this, px; 0 = every source) keep everything: per-roll
     # coadds, all per-exposure planes, line stamps / maps (kinematics).  Compact sources keep the coadd and, per
     # exposure, only ``compact_frame_planes`` (+ WAVE-i) for the per-exposure line checks.
@@ -70,7 +76,7 @@ def build_grism_config(user: dict[str, Any] | None = None) -> GrismConfig:
         flat.update(user.pop(section, {}) or {})
     flat.update({k: v for k, v in user.items() if not isinstance(v, dict) or k in ("trace", "sensitivity", "roll_check")})
     aliases = {"aperture_pix": "extract1d_aperture_pix", "recenter": "extract1d_recenter",
-               "recenter_max_pix": "extract1d_recenter_max_pix", "min_valid_pixels": "extract1d_min_valid_pixels",
+               "recenter_max_pix": "extract1d_recenter_max_pix", "min_valid_pixels": "extract1d_min_valid_pixels", "profile": "extract1d_profile",
                "min_snr": "source_min_snr", "max_count": "source_max_count", "min_coverage": "source_min_coverage",
                "min_flux_radius": "source_min_flux_radius", "require_repeat": "source_require_repeat",
                "ids_file": "source_ids_file"}

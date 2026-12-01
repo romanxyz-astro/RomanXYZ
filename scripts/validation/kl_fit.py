@@ -65,8 +65,10 @@ def attach_psf(exps, lam_um):
 def load_exposures(path, rolls=None):
     """Per-exposure arrays needed by the model, from one ``spec_2d_*_comb.fits``."""
 
+    from romanxyz.grism.spec2d import open_2d
+
     out = []
-    with fits.open(path) as h:
+    with open_2d(path) as h:
         for i in range(int(h[0].header["N_COADD"])):
             hdr = h[f"SPEC2D-{i}"].header
             if rolls is not None and round(float(hdr["ROLL"])) not in rolls:

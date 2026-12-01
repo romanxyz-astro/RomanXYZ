@@ -112,6 +112,22 @@ def subtract_background(sci: np.ndarray, median_sky: np.ndarray | None = None, c
     return img.astype(np.float32), "; ".join(notes), scattered
 
 
+def row_median(z, width: int) -> np.ndarray:
+    """``scipy.ndimage.median_filter(z, size=(1, width))`` (its default 'reflect' edges), the same values from
+    bottleneck's running median when it is installed (an odd window; ~10x faster on a 4088^2 frame)."""
+
+    try:
+        import bottleneck as bn
+    except ImportError:
+        bn = None
+    if bn is None or width % 2 == 0 or not np.isfinite(z).all():
+        from scipy import ndimage
+
+        return ndimage.median_filter(z, size=(1, width))
+    h = width // 2
+    return bn.move_median(np.pad(z, ((0, 0), (h, h)), mode="symmetric"), window=width, axis=1)[:, width - 1:]
+
+
 def trace_mask(img, good, width: int = 41, smooth: int = 25, nsigma: float = 2.0, npixels: int = 40, grow=(12, 3)) -> np.ndarray:
     """Pixels of dispersed traces: narrow across the dispersion (x), long along it (y).  A median over ``width``
     columns is removed first, so broad structures (halos, ghosts, sky gradients) are not traces; then
@@ -121,7 +137,7 @@ def trace_mask(img, good, width: int = 41, smooth: int = 25, nsigma: float = 2.0
     from scipy import ndimage
 
     z = np.where(good, img, 0.0)
-    narrow = z - ndimage.median_filter(z, size=(1, int(width)))
+    narrow = z - row_median(z, int(width))
     sm = ndimage.uniform_filter1d(narrow, int(smooth), axis=0)
     v = sm[good][:: max(1, int(good.sum()) // 500_000)]
     med = np.median(v)
@@ -131,7 +147,9 @@ def trace_mask(img, good, width: int = 41, smooth: int = 25, nsigma: float = 2.0
         return np.zeros(img.shape, dtype=bool)
     keep = np.bincount(labels.ravel()) >= npixels
     keep[0] = False
-    return ndimage.binary_dilation(keep[labels], structure=np.ones((2 * grow[0] + 1, 2 * grow[1] + 1), dtype=bool))
+    # = binary_dilation with a (2 grow[0] + 1) x (2 grow[1] + 1) box, as a separable maximum filter (~20x faster)
+    return ndimage.maximum_filter(keep[labels].view(np.uint8), size=(2 * grow[0] + 1, 2 * grow[1] + 1),
+                                  mode="constant", cval=0).astype(bool)
 
 
 def coarse_background(image, good, block: int = 16, size: int = 5) -> np.ndarray:

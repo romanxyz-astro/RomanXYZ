@@ -414,7 +414,17 @@ Two estimators are written side by side for each of `flux` (total), `line_flux`
   the flux inside ±2 px, which is 0.80 of the total for a point source and
   0.5–0.7 for r_e = 0.15–0.35″ disks (see validation).
 - **Optimal** (Horne 1986): `F = Σ_k c_k D_k` with `c_k = (P_k/V_k) / Σ_k (P_k²/V_k)`.
-  - The spatial profile `P` (`spatial_profile`) is measured from `SPEC2D − CONTAM2D`
+  - By default (`extract1d.profile: direct`) `P` is the direct image's profile: each
+    band's aligned cut-out (`ALIGN_<band>`) collapsed along the dispersion, kept from the
+    peak outwards while it falls, and placed at the band's pivot wavelength. `P` at each
+    bin is interpolated linearly between the bands with profile S/N ≥ 20, so it follows
+    the PSF's growth with λ. F146 has no pivot and is not used. With one usable band its
+    profile is used at all λ; with no `ALIGN` cut-out, the 2-D data (below). Profiles
+    measured from the 2-D data are noisy and end at the first negative row, so they are
+    narrower than the source and bias the flux low. On the truth test bed, line fluxes
+    were 0.76 of the truth with `auto` and 0.79 with `direct`, at lower scatter, and
+    completeness at S/N ≥ 5 rose from 37% to 40%.
+  - With `profile: auto` or `data`, `P` (`spatial_profile`) is measured from `SPEC2D − CONTAM2D`
     in 8 wavelength chunks. Chunks with profile S/N ≥ 10 are interpolated linearly in
     wavelength, because the PSF widens with λ. If no chunk qualifies, one
     wavelength-averaged profile is used; if that is below S/N 10 too, a Gaussian with
@@ -429,6 +439,17 @@ Two estimators are written side by side for each of `flux` (total), `line_flux`
     lower the normalisation and bias the flux low by the over-subtracted fraction.
   - Missing rows do not bias the estimate: `Σ P D / Σ P²` over the good pixels
     still returns the profile's total.
+
+- **Total flux.** The optimal estimate is the flux inside the profile's rows. The 1-D header
+  carries `APCORR_OPT`, 1 / the direct image's light fraction in those rows, counting light
+  within `APCORR_R` = clip(4 r50, 10, 20) px of the source, without clipping negative pixels.
+  The total is `F × APCORR_OPT / EE(λ, APCORR_R)`, where `EE` (`psf_encircled_energy`) is the
+  encircled energy of the order-1 grism PSF: the STPSF models in the roman_disperser cache,
+  averaged over the 18 SCAs and 4×4 positions (spread ≤ 1.2% at 10 px). EE(10 px) is 0.94
+  at 0.9 µm and 0.88 at 2.0 µm. The line search reports `line_flux_tot` this way. On the
+  test bed it is 0.89 of the truth (0.91 at S/N ≥ 20, NMAD 0.16). Compact sources come out
+  at 1.06 and r_e ≥ 0.5″ disks at 0.79, because the catalog r50 underestimates large
+  galaxies' sizes.
 
 Uncertainties for both estimators: `var(F) = Σ c_k² V_k + 2 Σ c_k c_{k+1} COVX_k`.
 The covariance with the next wavelength bin is `Σ_k c_k(j) c_k(j+1) COVL_k(j)`
@@ -466,7 +487,8 @@ clean, roll_check, roll_shift_pix`. Line flux is in 10⁻¹⁷ erg s⁻¹ cm⁻�
 **`prune`** (optional; `grism.prune.enabled`, or `--step prune`). The per-exposure planes are most of a 2-D
 product. After the line search, sources without a line candidate at S/N ≥ `grism.prune.min_line_snr` (5) lose them
 (`extract2d.prune_exposure_planes`): the coadds, per-roll coadds, `STATS`, direct cut-outs and `WAVE-0` stay, and the
-file is marked `PRUNED = T`, `NFRAMEHD = 0`, so exposure loops skip it. Sources with a candidate keep their exposures
+file is marked `PRUNED = T`, `NFRAMEHD = 0`, so exposure loops skip it. In format 2, pruning deletes the sidecar, and
+`EXPOSURES` and `EXPTRACE` stay in the coadd file. Sources with a candidate keep their exposures
 for the exposure tests, the kinematic stamps and the line maps. Steps that read every exposure of every source
 (extract1d, line-search) cannot be rerun on pruned files.
 
@@ -615,18 +637,14 @@ Balmer breaks, CaII H+K, Mgb, NaD, TiO, the 1.6 µm bump).
   `tfit_chi2.npz` keeps χ²(z) per source for downstream use.
 - Cost: ~1 s per source (1260 grid steps) on one core; `--n-workers` parallelises.
 
-**`model`** (`post/model.py`): the interface for a learned spectral model (a
-foundation model later). Every model receives the same inputs from `features()`:
-- the 1-D line S/N in 0.01 µm bins;
-- the 2-D coadd's `LINE2D` S/N in three cross-dispersion bands (below, on and above
-  the trace centre).
-
-It returns `z`, its 68 % range, `p_best` and a runner-up. The current placeholder is
-a scikit-learn random forest (`RandomForestModel`, trained by
-`scripts/validation/train_model_placeholder.py`), whose p(z) is the spread of its
-trees. **Weights are restricted:** `load_model` accepts only a file under the
-restricted root, RomanXYZ never ships or downloads weights, and the output table is
-marked `RESTRICT`.
+**`emitters`** (`post/emitters.py`): the robust emission-line galaxies, at z_best. From the rank-1 line-search
+candidate of each source it keeps `clean` lines with anchor S/N ≥ `snr`, contamination ≤ `max_contam`, FWHM within
+`fwhm` and on the source's trace, and confirms the line in the exposures: S/N ≥ `exp_snr` in every exposure (up to
+`max_each` exposures) or in each of two interleaved halves, with consistent fluxes. Stars are vetoed last (point-like
+and bright, or matching the group's stellar absorption template; `star_class` when a classification exists). The
+`tilted_line` columns flag grism streaks that read as lines (a flag, not a cut). Writes `<group>/emitters_robust.ecsv`,
+`emitters_robust_stars.ecsv` and `star_flags.ecsv`; the product folder uses this sample.
+`scripts/select_emitters.py` runs the same selection from the command line.
 
 ## 4. Data products
 
@@ -660,6 +678,25 @@ Image headers carry `WAVE_1` (first-bin centre, µm), `D_WAVE` (µm), `APERTURE`
 is the trace centre. Roll angles within 0.5° of each other count as one roll
 (`extract2d.roll_groups`). The per-exposure planes take about 0.43 MB per exposure, and
 each roll coadd about 0.6 MB; `save_frames: false` drops the per-exposure planes.
+
+**File format v2** (`grism.extraction.product_format: 2`, the default; `romanxyz.grism.spec2d`). The table above
+is the content of a product. Format 1 writes it as one file. Format 2 writes two files with the same content:
+
+- `spec_2d_<...>_comb.fits` (primary `PRODVER = 2`) keeps everything except the per-exposure planes, and adds
+  `EXPOSURES` and `EXPTRACE`. `EXPOSURES` has one row per exposure k: `col0, ncol, ny` and `cards`, the headers of
+  the exposure's extensions as JSON. `EXPTRACE` has one row per native sample of every exposure (rows
+  `col0 … col0+ncol−1` are exposure k): `k, wavelength, xs, ys` and `dq_core`, the bitwise OR of `DQ2D-k` over
+  the central ±3 rows. These hold everything the line-search checks need.
+- `spec_2d_<...>_exp.fits` (named by the primary card `SIDECAR`) holds the per-exposure planes. Each plane is one
+  image with the exposures side by side along the dispersion axis, and `WAVE` is one (column, sample) image. The
+  images are compressed with lossless GZIP_2 (`sidecar_compression`). `DECONTAM2D-k` is not stored; readers
+  compute it as `SPEC2D-k − CONTAM2D-k`.
+
+Read either format with `spec2d.open_2d`. On that object, `h["SPEC2D-3"]` and `"LINE2D-0" in h` behave as on a
+format-1 file. `extract2d.frame_hdu`, `frame_header` and `frame_count` accept a plain `fits.open` of either format.
+Format 2 is lossless: converting the v0.5 products to it and back reproduces every extension and header card
+exactly. It is 60% of the size of format 1, and the coadd file alone is about 2.5 MB per source.
+`scripts/convert_2d_v2.py` converts existing products.
 
 **Mapping a sky model into an exposure.** Kinematic and shear fits need two pieces of
 geometry, both stored with the exposure:
@@ -727,7 +764,7 @@ the header keys `LINE, LAMOBS, NEXPTOT, LAPER, LFLUX, LFLUXERR`.
 | `grism/tracecal/trace_offsets.ecsv` | per-SCA trace offsets (§3.5) |
 | `grism/extract2d/roll_check.ecsv` | `ID, n_frames, roll_check, roll_shift_pix, roll_wave_um` per source (§3.7) |
 | `grism/line_search/line_candidates.ecsv` | §3.9 |
-| `post/redshifts_lineid.ecsv`, `post/redshifts_tfit.ecsv`, `post/redshifts_<model>.ecsv` | §3.13: common columns, then method-specific ones (`anchor_second, gain, logpost, prior_terms, line_snr`; `chi2_min, chi2_poly, chi2_red, tfit_gain, dchi2, npix, candidates`; `z_lo, z_hi`) |
+| `post/redshifts_lineid.ecsv`, `post/redshifts_tfit.ecsv` | §3.13: common columns, then method-specific ones (`anchor_second, gain, logpost, prior_terms, line_snr`; `chi2_min, chi2_poly, chi2_red, tfit_gain, dchi2, npix, candidates`) |
 | `post/tfit_chi2.npz` | §3.13: `ids`, `lnz` grid, `chi2` (sources × grid), `chi2_poly`, `npix` |
 | `post/photz/photz.fits`, `photz_pz.npz` | §3.12 |
 
@@ -844,6 +881,7 @@ file are resolved against that file's directory.
 | `grism.extraction.wavelength_{min,max,step}_um` | 0.95, 1.95, 0.001 | coadd grid |
 | `grism.extraction.trace_aperture_pix` | 10 | 2-D half-width |
 | `grism.extraction.save_frames` | `true` | keep per-exposure cutouts |
+| `grism.extraction.product_format`, `sidecar_compression` | 2, `GZIP_2` | 2-D product files: coadd file + sidecar (1: one file); sidecar compression (`none`: larger, faster full reads) |
 | `grism.extraction.astrometry_sigma_pix` | 0.0 | direct-to-grism astrometric error |
 | `grism.extract1d.aperture_pix` | 2 | boxcar half-width |
 | `grism.extract1d.optimal` | `true` | write optimal columns |
@@ -868,7 +906,7 @@ file are resolved against that file's directory.
 | `post.photz.enabled`, `photz_catalog`, `photz_pz` | `false`, `null`, `null` | EAZY on a photometry table, or an external p(z) |
 | `post.tfit.enabled`, `z_min`, `z_max`, `dlnz` | `false`, 0.03, 3.6, 0.001 | full-spectrum template fit and its ln(1 + z) grid |
 | `post.tfit.poly_order`, `sys_frac`, `templates` | 10, 0.03, `blue_sfhz_13` | Legendre nuisance order; fractional error floor; eazy-py template set |
-| `post.model.enabled`, `kind`, `weights` | `false`, `rf_placeholder`, `null` | learned model; weights under `restricted_root` |
+| `post.emitters.snr`, `max_contam`, `exp_snr`, `fwhm` | 10, 0.2, 3, 15–250 Å | robust emitters (§3.13) |
 
 **Restricted calibration assets** (`romanxyz/restricted.py`). Trace or optical models
 calibrated on commissioning data, and model weights, may not leave the machine they

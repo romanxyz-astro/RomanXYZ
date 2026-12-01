@@ -428,7 +428,8 @@ def test_line_search_chunk_rows_top3(monkeypatch):
     err = np.full_like(wave, 0.3)
     monkeypatch.setattr(line_search, "read_1d_spectrum", lambda path, est: (wave, flux, err, total, contam, np.zeros_like(wave)))
     rows = workflow._line_search_chunk((["x/extract1d/spec_1d_g_GRISM_ID42_comb.dat"], "optimal", 500.0, {}))
-    assert len(rows) == 2 and all(len(r) == 17 for r in rows) and [r[2] for r in rows] == [1, 2]
+    assert len(rows) == 2 and all(len(r) == 18 for r in rows) and [r[2] for r in rows] == [1, 2]
+    assert all(np.isnan(r[17]) for r in rows)          # line_flux_tot: no APCORR without a 1-D product
     assert rows[0][0] == 42 and rows[0][5] == pytest.approx(16400.0, abs=5) and rows[1][13] > 0.3
 
 

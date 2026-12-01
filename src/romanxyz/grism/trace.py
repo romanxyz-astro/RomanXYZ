@@ -23,7 +23,7 @@ Two backends:
     HLSS simulations, which were made with aXeSIM.  aXeSIM disperses along x,
     so the simulation team rotated inputs and outputs by 90 degrees; the
     mapping between the Roman frame and the aXe frame is configurable and was
-    fixed empirically on bright stars (see ``scripts/validate_trace.py``).
+    fixed empirically on bright stars (see ``scripts/validation/validate_trace.py``).
 
 Either backend can carry a per-SCA :class:`TraceOffsets` correction measured by
 ``tracecal.py`` (trace self-calibration).
@@ -32,6 +32,7 @@ Either backend can carry a per-SCA :class:`TraceOffsets` correction measured by
 from __future__ import annotations
 
 import re
+from collections import OrderedDict
 import copy
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -180,6 +181,13 @@ class TraceModel:
         fallback = self.offsets.default_sigma if self.offsets.default_sigma is not None else self.sigma_dy_pix
         return float(self.offsets.dy_sigma.get(int(sca), fallback))
 
+    def __copy__(self):
+        # A shallow copy shares the loaded models and compiled curve functions.  The default copy goes through
+        # __getstate__, which drops them for pickling, so every per-frame copy would reload and recompile the model.
+        out = type(self).__new__(type(self))
+        out.__dict__.update(self.__dict__)
+        return out
+
     def for_frame(self, path) -> "TraceModel":
         """This model with the per-exposure constant of grism exposure ``path`` (shares the curve caches)."""
 
@@ -272,7 +280,7 @@ class AxeConfTrace(TraceModel):
 
     aXeSIM disperses along its own x axis; the simulation team rotated inputs
     and outputs by 90 degrees.  Fitted on 65 bright-star traces across all 18
-    SCAs (``scripts/validate_trace.py``), the mapping is:
+    SCAs (``scripts/validation/validate_trace.py``), the mapping is:
 
     * field dependence evaluated at the Roman 1-indexed pixel ``(x + 1, y + 1)``;
     * along dispersion ``dy = -dxa`` (aXe dispersion axis runs against +y);
@@ -329,6 +337,10 @@ class AxeConfTrace(TraceModel):
 # ---------------------------------------------------------------------------
 
 
+CURVE_CACHE = 256       # curves kept per process (OpticalModelTrace.curve), shared by every model of the same file
+_CURVES: OrderedDict = OrderedDict()
+
+
 class OpticalModelTrace(TraceModel):
     """Trace from the roman_disperser optical model (order 1 by default).
 
@@ -351,6 +363,7 @@ class OpticalModelTrace(TraceModel):
         state = self.__dict__.copy()
         state["_funcs"], state["_model"] = {}, {}
         state.pop("_order1", None)
+        state.pop("_curve_lru", None)
         return state
 
     def trace(self, sca: int, x0: float, y0: float):
@@ -431,8 +444,22 @@ class OpticalModelTrace(TraceModel):
         return np.asarray(xs) - 1.0, np.asarray(ys) - 1.0
 
     def curve(self, sca: int, x0: float, y0: float) -> TraceCurve:
-        xs, ys = self.curves(sca, x0, y0)
-        return TraceCurve(dx=xs[0] - x0, dy=ys[0] - y0, wave=self.wave_grid.copy())
+        # The same positions are traced repeatedly (a source's trace and its contamination model, orders 0 and 2
+        # both taking the order-1 slope from their own order-1 model, the refinement pass), so the last CURVE_CACHE
+        # curves are kept, keyed by model file, order and grid as well: every model instance of the same file shares
+        # them.  A cached curve is the very result of the single-source call (a batched call differs at float32 rounding).
+        key = (str(self.model_path), self.order, len(self.wave_grid), float(self.wave_grid[1] - self.wave_grid[0]),
+               int(sca), type(x0), float(x0), type(y0), float(y0))
+        cache = _CURVES
+        hit = cache.get(key)
+        if hit is None:
+            xs, ys = self.curves(sca, x0, y0)
+            hit = cache[key] = (xs[0] - x0, ys[0] - y0)
+            if len(cache) > CURVE_CACHE:
+                cache.popitem(last=False)
+        else:
+            cache.move_to_end(key)
+        return TraceCurve(dx=hit[0].copy(), dy=hit[1].copy(), wave=self.wave_grid.copy())
 
     def trace_extent(self, sca: int, x, y):
         xs, ys = self.curves(sca, x, y)
@@ -458,8 +485,3 @@ def build_trace_model(config: dict) -> TraceModel:
         extra = {k: config[k] for k in ("order", "wave_step") if k in config}
         return OpticalModelTrace(config.get("model_path"), offsets=offsets, wave_range=wave_range, sigma_dy_pix=sigma_dy, **extra)
     raise ValueError(f"Unknown trace backend {backend!r}; choose axe_conf or optical_model")
-
-
-def sca_from_name(text: str) -> int | None:
-    match = re.search(r"(?:SCA|wfi)0?(\d{1,2})", str(text), flags=re.IGNORECASE)
-    return int(match.group(1)) if match else None

@@ -200,7 +200,8 @@ def run_imaging_group(group_manifest, output_root, config: dict, step: str = "al
         from .mosaic_phot import refine_catalog
 
         try:
-            note = refine_catalog(catalog_path, dirs["mosaics"], dirs["prepared"], cm_cfg)
+            note = refine_catalog(catalog_path, dirs["mosaics"], dirs["prepared"],
+                                  {**cm_cfg, "source_detection": dict(cfg.get("source_detection", {}))})
             rows.append(status_row("catalog-mosaic", str(dirs["mosaics"]), catalog_path, "completed", note))
         except Exception as exc:  # noqa: BLE001
             rows.append(status_row("catalog-mosaic", str(dirs["mosaics"]), catalog_path, "error", error_note(exc)))

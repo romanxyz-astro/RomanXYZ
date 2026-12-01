@@ -17,6 +17,7 @@ from astropy.io import fits
 from astropy.table import Table
 from astropy.wcs import WCS
 from ..grism.extract2d import frame_header, frame_indices
+from ..grism.spec2d import front_names, open_2d
 
 #: lines labelled on VI pages (vacuum rest wavelength, A): display name
 LABEL_LINES = {
@@ -45,7 +46,8 @@ def embedded_bands(h) -> list[str]:
 
     from ..imaging.workflow import BAND_PIVOT_UM
 
-    bands = [x.name[len("DIRECT_"):] for x in h if x.name.startswith("DIRECT_") and f"ALIGN_{x.name[7:]}" in h]
+    names = set(front_names(h))
+    bands = [n[len("DIRECT_"):] for n in names if n.startswith("DIRECT_") and f"ALIGN_{n[7:]}" in names]
     return sorted(bands, key=lambda b: BAND_PIVOT_UM.get(b.upper(), 99.0))
 
 
@@ -115,7 +117,7 @@ def vi_page(group, entries, out, direct_group=None, zoom: float = 0.0, dpi: int 
         f2 = str(next((G / "grism" / "extract2d").glob(f"spec_2d_*_ID{sid}_comb.fits")))
         lam_line = float(ent["center_A"]) / 1e4 if ent.get("center_A") is not None and np.isfinite(ent.get("center_A")) else None
         z = float(ent["z"]) if ent.get("z") is not None and np.isfinite(ent.get("z")) else None
-        h = fits.open(f2)
+        h = open_2d(f2)
         nexp = len(frame_indices(h))
         bands = embedded_bands(h)
         aligned = bool(bands)

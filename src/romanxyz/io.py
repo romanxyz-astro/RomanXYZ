@@ -168,7 +168,7 @@ def _read_fits(path: Path, meta: dict, wcs_from_truth: bool) -> Exposure:
         dq = np.asarray(hdul["DQ"].data, dtype=np.uint32) if "DQ" in hdul else np.zeros(sci.shape, np.uint32)
         emline = np.asarray(hdul["EMLINE"].data, dtype=np.float32) if "EMLINE" in hdul else None
         header = sci_hdu.header.copy()
-        for key in ("RG_KIND", "RG_SCA", "RG_FIELD", "RG_ROLL", "RG_DITH", "RG_ELEM", "RG_FLAV", "EXPTIME"):
+        for key in ("RG_KIND", "RG_SCA", "RG_FIELD", "RG_ROLL", "RG_DITH", "RG_ELEM", "RG_FLAV", "EXPTIME", "RG_ZP"):
             if key in primary:
                 meta.setdefault(_META_KEYS.get(key, key.lower()), primary[key])
         meta.setdefault("exptime", float(primary.get("EXPTIME", np.nan)))

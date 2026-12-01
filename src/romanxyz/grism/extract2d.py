@@ -176,6 +176,19 @@ def trace_continuum(spec, config: dict | None = None):
     first = data - ndimage.median_filter(data, footprint=footprint, mode="reflect")
     mad = 1.4826 * np.median(np.abs(first - np.median(first)))
     high = np.abs(first) > 2.0 * (mad if mad > 0 else np.inf)
+    ms = float(config.get("line_mask_sigma", 0) or 0)
+    if ms > 0:
+        # Faint lines: per-pixel S/N ~1-3, so the 2-sigma pixel test misses them and the running median rides up under
+        # the line -- a small bias per sample that, summed over a resolved line, removes ~1/4 of its flux.  Flag them
+        # in the spectrum collapsed over the central rows and smoothed over a line width, and mask whole columns.
+        q = int(config.get("line_mask_rows", 4))
+        c = data.shape[1] // 2
+        col = np.sum(first[:, max(c - q, 0):c + q + 1], axis=1)
+        sm = ndimage.uniform_filter1d(col, max(int(config.get("line_mask_width", 5)), 1), mode="reflect")
+        noise = 1.4826 * np.median(np.abs(sm - np.median(sm)))
+        if noise > 0:
+            lines = ndimage.binary_dilation(sm > ms * noise, iterations=max(int(config.get("line_mask_grow", l_mask)), 1))
+            high |= lines[:, None]
     long_med = _column_median(data, long_box)
     cleaned = np.where(high, long_med, data)
     return _column_median(cleaned, short_box)
@@ -220,6 +233,10 @@ def apply_sensitivity(hdul, sens_values, flux_scale: float = 1e-17, min_relative
             hdul[ext].data = (hdul[ext].data * inv).astype(np.float32)
     if continuum is not None:
         spec = np.asarray(hdul["SPEC2D"].data, dtype=float).T  # (n_wave, aperture)
+        if continuum.get("decontaminate", False) and "CONTAM2D" in hdul:
+            # filter the decontaminated spectrum: neighbours' traces starting / ending in the window otherwise bend the
+            # running-median continuum under the line (the model removes ~90% of the contamination per exposure)
+            spec = spec - np.nan_to_num(np.asarray(hdul["CONTAM2D"].data, dtype=float).T)
         hdul["LINE2D"].data = (spec - trace_continuum(spec, continuum)).T.astype(np.float32)
     hdul["WHT2D"].data = np.nan_to_num(hdul["WHT2D"].data * np.where(conv > 0, conv, 0.0) ** 2).astype(np.float32)
     if "COVX2D" in hdul:
@@ -377,7 +394,8 @@ def _is_complete(path: Path) -> bool:
     """An existing, fully written 2-D product (a run stopped mid-write leaves a truncated file, which is redone)."""
 
     # One stat per file (cheap on 1e5 files): a FITS file is a whole number of 2880-byte blocks, and a buffered
-    # write cut off mid-way almost never is.  New products are written atomically (_write_atomic).
+    # write cut off mid-way almost never is.  New products are written atomically (spec2d.write_2d_product; a v2
+    # sidecar before its coadd file).
     try:
         size = path.stat().st_size
     except FileNotFoundError:
@@ -386,9 +404,9 @@ def _is_complete(path: Path) -> bool:
 
 
 def _write_atomic(hdul, output: Path):
-    tmp = output.with_name(output.name + ".tmp")
-    hdul.writeto(tmp, overwrite=True)
-    os.replace(tmp, output)
+    from .spec2d import write_atomic
+
+    write_atomic(hdul, output)
 
 
 def _init_worker(state: dict):
@@ -460,7 +478,8 @@ class _ContamSpectra:
         order = np.argsort(ids, kind="stable")
         self.ids = ids[order]
         self.morph = np.asarray(t["morph"], bool)[order]
-        self.refined = np.asarray(t["refined"], bool)[order]
+        # "refined": the source has coefficients (a frame refinement, or its photometric SED) -- used as stored
+        self.refined = (np.asarray(t["refined"], bool) | (np.asarray(t["sed"], bool) if "sed" in t.colnames else False))[order]
         self.eps2 = np.asarray(t["eps2"], float)[order]
         self.coef = (np.column_stack([np.asarray(t[c], float) for c in cols])[order] if cols
                      else np.zeros((len(ids), 0)))
@@ -570,7 +589,10 @@ def _worker(task: dict) -> list[dict]:
                                      "notes": f"{len(frames['fits'])} frames"})
                     continue
                 hdul = _combine_2d_source(source_id, _STATE["rows"][source_id], frames, config)
-                _write_atomic(hdul, output)
+                from .spec2d import write_2d_product
+
+                write_2d_product(hdul, output, int(getattr(config, "product_format", 2)),
+                                 str(getattr(config, "sidecar_compression", "GZIP_2")))
                 print(f"ID{source_id}: {len(frames['fits'])} frames in {time.time() - t0:.3f}s")
                 out_rows.append({"source_id": source_id, "output_file": str(output), "status": "completed",
                                  "notes": f"{len(frames['fits'])} frames coadded", **roll_row(hdul[0].header)})
@@ -589,7 +611,8 @@ def read_contam_spectra(path) -> dict:
         return {}
     t = Table.read(path, format="ascii.ecsv")
     cols = sorted((c for c in t.colnames if c.startswith("c") and c[1:].isdigit()), key=lambda c: int(c[1:]))
-    return {int(r["ID"]): (bool(r["morph"]), np.array([r[c] for c in cols], float) if bool(r["refined"]) else None, float(r["eps2"]))
+    has = lambda r: bool(r["refined"]) or ("sed" in t.colnames and bool(r["sed"]))  # noqa: E731  (refined or photometric SED)
+    return {int(r["ID"]): (bool(r["morph"]), np.array([r[c] for c in cols], float) if has(r) else None, float(r["eps2"]))
             for r in t}
 
 
@@ -790,22 +813,20 @@ def _add_wavelength_errors(hdul, sigma_trace_pix: float, sigma_pos_pix: float, j
     """
 
     from astropy.io import fits
-    from astropy.table import Table
 
-    tab = Table(hdul["WAVE"].data)
-    dldy = np.abs(np.gradient(np.asarray(tab["wavelength"], float)))
-    tab["wave_err_sys"] = dldy * float(sigma_trace_pix)
-    tab["wave_err_pos"] = dldy * float(sigma_pos_pix)
-    tab["wave_err_sys"].unit = tab["wave_err_pos"].unit = "um"
-    hdr = fits.Header()
-    hdr["SIGDYSYS"] = (round(float(sigma_trace_pix), 5), "trace zero-point sigma along y [pix]")
-    hdr["SIGDYPOS"] = (round(float(sigma_pos_pix), 5), "source position sigma along y [pix]")
+    old = hdul["WAVE"]
+    dldy = np.abs(np.gradient(np.asarray(old.data["wavelength"], float)))
+    cols = [fits.Column(c.name, c.format, unit=c.unit, array=np.asarray(old.data[c.name])) for c in old.columns]
+    cols += [fits.Column("wave_err_sys", "D", unit="um", array=dldy * float(sigma_trace_pix)),
+             fits.Column("wave_err_pos", "D", unit="um", array=dldy * float(sigma_pos_pix))]
     if jac is not None:
-        hdul["WAVE"] = _jacobian_hdu(tab, hdr, jac)
-        return
-    new = fits.BinTableHDU(tab, name="WAVE")
-    for key in ("SIGDYSYS", "SIGDYPOS"):
-        new.header[key] = (hdr[key], hdr.comments[key])
+        cols += [fits.Column(name, "D", array=jac[:, i, k]) for name, (i, k) in
+                 (("t_xx", (0, 0)), ("t_xy", (0, 1)), ("t_yx", (1, 0)), ("t_yy", (1, 1)))]
+    new = fits.BinTableHDU.from_columns(cols, name="WAVE")
+    new.header["SIGDYSYS"] = (round(float(sigma_trace_pix), 5), "trace zero-point sigma along y [pix]")
+    new.header["SIGDYPOS"] = (round(float(sigma_pos_pix), 5), "source position sigma along y [pix]")
+    if jac is not None:
+        new.header["COMMENT"] = "t_ij = d(trace position i)/d(source position j), i,j in (x, y)"
     hdul["WAVE"] = new
 
 
@@ -1117,11 +1138,15 @@ def frame_count(h) -> int:
 
 
 def frame_hdu(h, name: str, k):
-    """Extension ``<name>-<k>``, or None if the product has none (finding that out reads every header: look up only
-    planes the product keeps -- compact sources, header ``EXTENDED = F``, keep ``compact_frame_planes`` + WAVE)."""
+    """Extension ``<name>-<k>``, or None if the product has none (finding that out reads every header of a v1 file:
+    look up only planes the product keeps -- compact sources, header ``EXTENDED = F``, keep ``compact_frame_planes``
+    + WAVE).  Format v2 (:mod:`~romanxyz.grism.spec2d`): built from the sidecar."""
+
+    from .spec2d import _v2
 
     try:
-        return h[f"{name}-{int(k)}"]
+        st = _v2(h)
+        return st.hdu(name, int(k)) if st is not None else h[f"{name}-{int(k)}"]
     except (KeyError, IndexError):
         return None
 
@@ -1142,6 +1167,11 @@ def frame_header(h, k):
     On ``WAVE-k`` (current products, one of the small extensions at the front of the file); older products carry
     it on ``SPEC2D-k``, or on ``LINE2D-k`` for compact sources (which keep no per-exposure SPEC2D)."""
 
+    from .spec2d import _v2, exposure_header
+
+    if _v2(h) is not None:
+        hdr = exposure_header(h, int(k), "WAVE")
+        return hdr if hdr is not None and "DATAPATH" in hdr else None
     wave = frame_hdu(h, "WAVE", k)
     if wave is not None and "DATAPATH" in wave.header:
         return wave.header
@@ -1373,6 +1403,10 @@ def prune_exposure_planes(path) -> int:
     from astropy.io import fits
 
     path = Path(path)
+    if int(fits.getheader(path, 0).get("PRODVER", 1)) >= 2:
+        from .spec2d import prune_v2
+
+        return prune_v2(path)
     with fits.open(path) as h:
         if h[0].header.get("PRUNED", False):
             return 0

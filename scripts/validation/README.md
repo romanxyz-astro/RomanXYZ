@@ -12,7 +12,6 @@ quoted in [docs/validation.md](../../docs/validation.md).
 | `validate_trace.py` | Wang et al. 2022 images | bright-star trace centres and slopes vs a trace backend |
 | `wang_star_vs_galaxy.py` | Wang et al. 2022 images | trace-offset distributions of stars vs galaxies |
 | `validate_wang.py` | Wang et al. 2022 reduction | imaging completeness, star flux calibration |
-| `validate_redshifts.py` | any reduction with truth | line-search redshifts vs truth, split by contamination |
 | `make_kl_sim.py` | writes `test_data/kl` | sheared rotating disks (velocity-sliced Hα) at two roll angles, two dithers each, noisy + noiseless |
 | `kl_fit.py` | KL reduction | joint forward-model fit of every exposure's 2-D spectrum: shear, v_max, geometry; `--mode forecast` gives Fisher errors at the truth |
 | `rdsim/` | – | roman_disperser configuration and pointings for the two-roll simulation |

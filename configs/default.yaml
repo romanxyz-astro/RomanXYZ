@@ -102,6 +102,7 @@ imaging:
     npixels: 8
     kernel_fwhm: 1.5
     min_snr: 5.0
+    mask_neighbours: true  # Kron apertures leave other detections' pixels out (faint galaxies beside bright stars)
     zeropoint_ab: 26.435   # F158, e-/s (measured on the Wang et al. sims against truth)
   merge_radius_arcsec: 0.25
   repeat_confirmation:          # imaging/confirm.py: is each source detected again in the other detection-band frames?
@@ -109,6 +110,13 @@ imaging:
     min_cover: 3                # fewer covering frames: too little coverage to judge, kept
     min_fraction: 0.25          # else detected in >= 2 frames and >= this fraction of the covering ones
     edge_pix: 8.0
+  catalog_mosaic:               # step catalog-mosaic (after mosaic; imaging/mosaic_phot.py)
+    enabled: false
+    detection_band: F146        # band of the detection mosaic
+    stack_detect: false         # add sources found on the detection mosaic but in no single exposure (column stack)
+    stack_min_snr: 5.0          #   Kron S/N on the stack
+    stack_min_nexp: 2           #   pixels covered by fewer exposures are masked
+    stack_match_arcsec: 0.5     #   and > 2 r50 from a catalogued source (not a fragment of it)
 
 grism:
   trace:
@@ -158,11 +166,23 @@ grism:
       poly_order: 2             # Legendre order of the multiplier of the flat-f_nu spectrum
       iterations: 1
       sed_uncertainty: 0.05     # residual SED error of a refined source
+    sed:                        # multi-band photometric spectra: each source starts from the Legendre multiplier fitted to
+      enabled: false            #   its imaging colours (catalogue mag_<band>; >= 2 bands) instead of flat f_nu, with that
+      bands: [F106, F129, F158, F184]   # fit's error as its SED error; never F146 (no colour: it spans the grism band)
+      mag_err_floor: 0.03
+      sed_floor: 0.05           # shape error between the band pivots, in quadrature
+      reference_band: null      # e.g. F158: use catalog_mosaic's forced mosaic colours (mag_<band>_ap) relative to it
   continuum:
     l_box: 25
     l_mask: 5
     long_box: 150
     short_box: 51
+    line_mask_sigma: 2.0        # mask line columns found in the row-collapsed, line-width-smoothed spectrum before the final
+    line_mask_width: 7          #   median (0 = off): faint lines (per-pixel S/N ~1-3) otherwise lift the running median and lose
+    line_mask_grow: 10          #   ~1/4 of their flux (truth test bed: line flux 0.70 -> 0.77, completeness +2-3 points, purity same)
+    line_mask_rows: 4
+    decontaminate: true         # filter SPEC2D - CONTAM2D (neighbour traces ending in the window bend the median); test bed:
+                                #   clean purity-completeness frontier +15% in completeness at fixed purity
   source_selection:
     min_snr: 10.0               # direct-image Kron S/N
     max_count: 0
@@ -176,6 +196,9 @@ grism:
     trace_aperture_pix: 10      # 2-D cross-dispersion half-width
     min_frames: 1
     save_frames: true           # keep per-exposure 2-D cutouts (kinematic lensing) next to the coadd
+    product_format: 2           # 2: spec_2d_*_comb.fits (coadds + exposure table/trace) + spec_2d_*_exp.fits (per-exposure
+                                #   planes); 1: one file with every <PLANE>-<k> extension
+    sidecar_compression: GZIP_2 # lossless; none = larger but ~20x faster full per-exposure reads
     extended_min_flux_radius: 1.8   # px (r50); extended sources keep per-roll coadds, all per-exposure planes and
                                     # stamps / line maps (kinematics); 0 = treat every source as extended
     compact_frame_planes: [LINE2D, WHT2D, DQ2D]   # per-exposure planes kept for compact sources (+ WAVE-i)
@@ -193,6 +216,7 @@ grism:
     recenter_max_pix: 3.0
     min_valid_pixels: 150
     optimal: true               # Horne optimal extraction alongside the boxcar
+    profile: direct             # optimal weights: direct (direct-image profile, ALIGN_<band>; 2-D data without one) | auto (2-D data where bright) | data
   tracecal:
     min_snr: 50.0
     max_sources: 60
@@ -286,17 +310,11 @@ grism:
 products:                       # <output_root>/products_<version>/<group>/ after each reduce (romanxyz make-products)
   enabled: true
   min_snr: 10.0                 # direct-image S/N of the sources whose spectra go in (spec_catalog, spectra/)
-  emitter_snr: 5.0              # confident emitters: anchor line S/N in 1-D and 2-D ...
-  max_offset_pix: 1.5           #   ... line on the trace (centroid within this of the centre) ...
-  exp_snr: 2.0                  #   ... and S/N >= this in every exposure covering it ...
-  max_fwhm_A: 120.0             #   ... no broader (broader ones: broad_line_candidates) ...
-  min_ew_A: 20.0                #   ... observed EW at least this (bright continua's residuals fail it)
-  vi_max: 300                   # VI pages for at most this many (best first)
-  stamps: true                  # stamps + line maps of the confident emitters
+  vi_max: 300                   # VI pages for at most this many robust emitters (post.emitters; best first)
+  stamps: true                  # stamps + line maps of the line-emitter sample
   mosaic_bin: 8
   dpi: 300
-  lite: true                    # also products_<version>_emitters/<group>/: the line-emitter sample only
-  ownership: true               # drop confident lines a neighbour on the same trace owns (single roll)
+  ownership: true               # drop robust lines a neighbour on the same trace owns (single roll)
 post:                           # romanxyz run-post-group (and reduce, when enabled)
   enabled: false
   lineid:
@@ -348,8 +366,18 @@ post:                           # romanxyz run-post-group (and reduce, when enab
     grade_p: [0.8, 0.5]         # z_grade A / B thresholds on p_cal (else p_best), with contam_frac <= max_contam
     max_contam: 0.3
     catalog: null               # direct catalog (mag_ab, flux_radius); null = <group>/imaging/catalogs/direct_catalog.ecsv
-  model:
-    enabled: false              # learned spectral model; weights are restricted (never shipped or downloaded)
-    kind: rf_placeholder
-    weights: null               # must lie under restricted_root
+  emitters:                     # robust emission-line galaxies at z_best (post/emitters.py -> <group>/emitters_robust.ecsv,
+                                #   <group>/star_flags.ecsv); the product folder uses them
+    enabled: true
+    snr: 10.0                   # anchor-line S/N
+    max_contam: 0.2             # contamination fraction at the line
+    exp_snr: 3.0                # S/N in every exposure (<= max_each exposures) or in each of two interleaved halves
+    max_each: 4
+    fwhm: [15.0, 250.0]         # line FWHM limits (A)
+    pair_snr: 5.0               # oiii_halpha: both lines at >= this in the 1-D spectrum (and exp_snr in the exposures)
+    ontrace: true               # require line_ontrace (the line on the source's trace)
+    ignore_roll_check: false    # rebuild clean without the roll check (products before the PA_DISP roll grouping)
+    star_class: auto            # imaging/catalogs/star_class.ecsv if present; none; or a path
+    keep_stars: false           # keep vetoed stars (star_flag column)
+    tilt: true                  # tilted_line flag columns (a flag, not a cut)
 

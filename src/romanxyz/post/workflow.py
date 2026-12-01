@@ -9,9 +9,10 @@ Steps (``--step`` selects one; ``all`` runs those enabled under ``post:``)::
              with a Legendre nuisance (post/tfit.py; redshifts_tfit.ecsv, tfit_chi2.npz)
     zbest    one adopted redshift per source (post/zbest.py): the line-ID modes re-weighted by the photo-z p(z) and
              the magnitude-size prior, the line search where the line ID has nothing (redshifts_best.ecsv)
-    model    a learned spectral model on the 1-D and 2-D spectra (post/model.py; restricted weights)
+    emitters the robust emission-line galaxies at z_best (post/emitters.py): <group>/emitters_robust.ecsv (the vetoed
+             stars in emitters_robust_stars.ecsv) and the star veto of every line-search source, <group>/star_flags.ecsv
 
-``lineid``, ``tfit`` and ``model`` write tables with the same leading columns
+``lineid`` and ``tfit`` write tables with the same leading columns
 (:data:`COMMON_COLUMNS`) to ``post/redshifts_<method>.ecsv``; ``post.dir`` moves ``post/``.
 """
 
@@ -25,7 +26,7 @@ from astropy.table import Table
 
 from ..parallel import map_workers
 
-VALID_STEPS = ["photz", "lineid", "tfit", "zbest", "model", "all"]
+VALID_STEPS = ["photz", "lineid", "tfit", "zbest", "emitters", "all"]
 #: Columns of ``redshifts_lineid_modes.ecsv`` (SAPPHIRES ``*_modes.ecsv`` plus the anchor's n_lines).
 MODE_COLUMNS = ("ID", "rank", "z", "anchor", "ln_data", "ln_prior", "ln_photz", "ln_break", "n_lines", "explains")
 #: Line-ID options (``post.lineid``) besides photz_weight / lyman_break / estimator / detect_snr.  ``morph_width``: the
@@ -117,16 +118,14 @@ def run_post_group(group_manifest, output_root, config: dict, step: str = "all",
         pz_zb = zb_cfg.get("photz_pz") or (str(pz_path) if pz_path and Path(pz_path).exists() else None)
         out["zbest"] = str(run_zbest(root, dirs["post"], zb_cfg, pz_path=pz_zb))
 
-    m_cfg = dict(pcfg.get("model", {}))
-    if step == "model" or (step == "all" and m_cfg.get("enabled", False)):
-        from .model import load_model, predict_files
+    em_cfg = dict(pcfg.get("emitters", {}))
+    if step == "emitters" or (step == "all" and em_cfg.get("enabled", True)):
+        from .emitters import select_robust, star_flags_table
 
-        model = load_model(m_cfg, config)
-        rows = predict_files(model, spectra, root / "grism" / "extract2d")
-        path = dirs["post"] / f"redshifts_{model.name}.ecsv"
-        _write(rows, path, {"method": model.name, "weights": "restricted" if restricted else str(m_cfg.get("weights")),
-                            "restricted": True})
-        out["model"] = str(path)
+        if (root / "grism/line_search/line_candidates.ecsv").exists():
+            star_flags_table(root, star_class=em_cfg.get("star_class", "auto"))
+            select_robust(root, {k: v for k, v in em_cfg.items() if k != "enabled"}, n_workers=n_workers)
+            out["emitters"] = str(root / "emitters_robust.ecsv")
     return out
 
 
