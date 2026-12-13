@@ -390,7 +390,14 @@ def build_contamination(header, sca: int, catalog, trace_model, sensitivity, sha
     refine = dict(refine or {})
     do_refine = bool(refine.get("enabled", False)) and sci is not None and err is not None
     order = int(refine.get("poly_order", 2))
-    x, y = WCS(header).world_to_pixel_values(np.asarray(catalog["RA"], float), np.asarray(catalog["DEC"], float))
+    from ..skyproj import MARGIN_PIX, project_to_frame
+
+    # guarded projection (far-off sources / non-converged SIP inversions -> NaN, i.e. not near this frame); the margin
+    # covers every modelled order's trace extent
+    ext = max(float(np.max(np.abs(np.r_[c.dx, c.dy]))) for c in (tm.curve(sca, shape[1] / 2.0, shape[0] / 2.0)
+                                                                for tm, _ in [(trace_model, sensitivity), *extra_orders]))
+    x, y = project_to_frame(WCS(header), np.asarray(catalog["RA"], float), np.asarray(catalog["DEC"], float),
+                            shape=shape, margin_pix=max(MARGIN_PIX, ext + 500.0))
     with np.errstate(invalid="ignore", divide="ignore"):
         mag = -2.5 * np.log10(np.asarray(catalog["kron_flux"], float)) + zeropoint_ab
     sigma = cross_sigma(catalog["a"], catalog["b"], catalog["theta"])

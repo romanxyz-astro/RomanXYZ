@@ -18,6 +18,7 @@ from astropy.table import Table
 from astropy.wcs import WCS
 from ..grism.extract2d import frame_header, frame_indices
 from ..grism.spec2d import front_names, open_2d
+from ..skyproj import project_to_frame
 
 #: lines labelled on VI pages (vacuum rest wavelength, A): display name
 LABEL_LINES = {
@@ -33,8 +34,8 @@ def direct_stamp(direct_dir: Path, ra, dec, half=25):
     for f in sorted((direct_dir / "imaging" / "prepared").glob("*.fits")):
         with fits.open(f) as h:
             w = WCS(h["SCI"].header)
-            x, y = w.world_to_pixel_values(ra, dec)
             ny, nx = h["SCI"].data.shape
+            x, y = (float(v) for v in project_to_frame(w, ra, dec, shape=(ny, nx), margin_pix=100.0))   # NaN: elsewhere
             if half <= x < nx - half and half <= y < ny - half:
                 xi, yi = int(round(float(x))), int(round(float(y)))
                 return h["SCI"].data[yi - half:yi + half + 1, xi - half:xi + half + 1].astype(float), f.name, h[0].header.get("RG_SCA")

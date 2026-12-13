@@ -26,6 +26,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import numpy as np
+from ..skyproj import project_to_frame
 
 DQ_DO_NOT_USE = 1
 
@@ -461,7 +462,8 @@ def artifact_flags(ra, dec, radius_pix, frames: list[tuple[str, int]], maps: dic
                 continue
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore")
-                x, y = WCS(fits.getheader(path, "SCI")).celestial.world_to_pixel_values(ra, dec)
+                w = WCS(fits.getheader(path, "SCI")).celestial
+            x, y = project_to_frame(w, ra, dec, shape=amap.shape, margin_pix=100.0)       # NaN: not on this frame
             ix, iy = np.rint(x), np.rint(y)
             inside = np.isfinite(ix) & np.isfinite(iy) & (ix >= 0) & (ix < nx) & (iy >= 0) & (iy < ny)
             k = np.flatnonzero(inside)
