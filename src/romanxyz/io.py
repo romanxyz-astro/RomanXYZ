@@ -11,8 +11,8 @@ flavours are understood:
   users to the catalog for positions.
 * romancal / romanisim (I-Sim) L2 ASDF (``roman_datamodels`` ``ImageModel``):
   ``data``/``err``/``dq`` in DN/s (MJy/sr once romancal's flux step has run),
-  converted to e-/s with the per-pixel gain reference named in
-  ``meta.ref_file.gain`` (looked up in ``$CRDS_PATH``) or a configured gain;
+  converted to e-/s with ONE gain per detector: the median of the gain reference named in
+  ``meta.ref_file.gain`` (looked up in ``$CRDS_PATH``) or a configured gain (see :func:`asdf_scalar_gain`);
   the gwcs becomes an approximate FITS-SIP header.  Labels (grism vs direct,
   SCA, field, roll, exposure) come from ``meta`` (see :func:`asdf_labels`).
 
@@ -262,6 +262,18 @@ def asdf_gain(model, gain=None, crds_path=None) -> np.ndarray | float:
                      f"with the reference {ref or '(none named)'}")
 
 
+def asdf_scalar_gain(model, gain=None, crds_path=None) -> float:
+    """One gain per detector (e-/DN) for the L2 DN/s -> e-/s conversion: ``gain`` if given, else the median of the CRDS
+    gain map (:func:`asdf_gain`), the same number the AB zero point uses (``meta["gain_median"]``).
+
+    L2 rates are flat-fielded: a uniform sky is uniform in DN/s, and romancal's ``photom`` conversion applies to every
+    pixel alike.  Multiplying by the per-pixel gain map instead (romanxyz <= 2026-12-11) imprinted the map (5% MAD,
+    128-pixel amplifier-channel structure) times the sky on every frame: +41% pixel noise and 4x column stripes in
+    FLO F213 (scratch/flo_stripes, NEXT_ROUND_TODO item 24)."""
+
+    return float(np.nanmedian(np.asarray(asdf_gain(model, gain, crds_path), dtype=np.float64)))
+
+
 def smoothed_poisson_err(err, var_poisson, size: int = 25):
     """``err`` with its Poisson part replaced by a running median of ``var_poisson`` along detector y (``size`` rows).
 
@@ -285,7 +297,7 @@ def _read_asdf(path: Path, meta: dict, gain=None, crds_path=None, smooth_poisson
 
     with rdm.open(path) as model:
         meta.update({k: v for k, v in asdf_labels(model, path).items() if k not in meta or not meta[k]})
-        scale = np.asarray(asdf_gain(model, gain, crds_path), dtype=np.float32)  # e- per DN
+        scale = np.float32(asdf_scalar_gain(model, gain, crds_path))   # e- per DN: one value per detector (flat-fielded rates)
         cal = getattr(model.meta, "cal_step", None)
         flux_done = str(getattr(cal, "flux", "")).upper() == "COMPLETE" if cal is not None else False
         if flux_done:  # MJy/sr -> DN/s
@@ -298,7 +310,7 @@ def _read_asdf(path: Path, meta: dict, gain=None, crds_path=None, smooth_poisson
             meta["err_poisson_smoothed"] = int(smooth_poisson)
         err = err * scale
         dq = np.asarray(model.dq, dtype=np.uint32)
-        meta["gain_median"] = float(np.median(scale))
+        meta["gain_median"] = float(scale)
         ph = getattr(model.meta, "photometry", None)
         try:   # AB zero point of this exposure in e-/s (as scripts/zeropoint_from_l2.py); per band, from its own keywords
             conv = float(ph.conversion_megajanskys) * 1e6 * float(ph.pixel_area) / 3631.0 / meta["gain_median"]

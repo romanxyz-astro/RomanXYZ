@@ -320,6 +320,39 @@ def test_asdf_l2_reader(tmp_path):
         read_exposure(path, asdf_options={"crds_path": str(tmp_path)})  # no gain anywhere
 
 
+def test_asdf_l2_reader_scalar_gain(tmp_path):
+    """Flat-fielded L2 rates take ONE gain per detector (the median of the CRDS gain map), not the per-pixel map: a
+    uniform sky stays uniform (the per-pixel map imprinted 5% channel stripes x sky, NEXT_ROUND_TODO item 24)."""
+
+    asdf = pytest.importorskip("asdf")
+    datamodels = pytest.importorskip("roman_datamodels.datamodels")
+    from romanxyz.io import read_exposure
+
+    n, border = 16, 4
+    rng = np.random.default_rng(1)
+    gmap = (1.8 + 0.1 * rng.standard_normal((n + 2 * border, n + 2 * border))).astype(np.float32)
+    gmap[:, 2::8] *= 1.1                                        # channel-like column structure
+    ref = tmp_path / "crds" / "references" / "roman" / "wfi" / "roman_wfi_gain_test.asdf"
+    ref.parent.mkdir(parents=True)
+    asdf.AsdfFile({"roman": {"data": gmap}}).write_to(ref)
+    m = datamodels.ImageModel.create_fake_data(shape=(n, n))
+    m.meta.instrument.optical_element = "F213"
+    m.meta.exposure.type = "WFI_IMAGE"
+    m.meta.instrument.detector = "WFI01"
+    m.meta.ref_file.gain = "crds://roman_wfi_gain_test.asdf"
+    m.data = np.full((n, n), 2.0, np.float32)                  # uniform sky in DN/s (flat-fielded)
+    m.err = np.full((n, n), 0.1, np.float16)
+    m.dq = np.zeros((n, n), np.uint32)
+    path = tmp_path / "sim_wfi01_f213_cal.asdf"
+    m.save(path)
+    e = read_exposure(path, asdf_options={"crds_path": str(tmp_path / "crds")})
+    g = float(np.median(gmap[border:-border, border:-border]))
+    assert np.nanmax(e.sci) - np.nanmin(e.sci) == 0.0          # uniform: no gain-map imprint
+    assert np.nanmedian(e.sci) == pytest.approx(2.0 * g, rel=1e-6)
+    assert np.median(e.err) == pytest.approx(0.1 * g, rel=1e-3)
+    assert e.meta["gain_median"] == pytest.approx(g, rel=1e-6)  # the zero point's gain is the same number
+
+
 def test_trace_offsets_relabel_wavelength_on_tilted_trace():
     """dy relabels wavelengths along the model path (as tracecal measures it); the path itself moves only by dx."""
 
