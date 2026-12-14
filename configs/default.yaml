@@ -4,7 +4,8 @@
 input_roots: []
 output_root: work
 file_patterns: ["*_slitless_final.fits", "*_direct_final.fits", "*_cal.asdf", "*_l2.asdf", "*_grism_rate.fits"]
-n_workers: null          # null = half the cores
+n_workers: null          # null = logical CPUs - 8 (56 on the 64-CPU machine); --n-workers wins
+worker_threads: 1        # BLAS / OpenMP / XLA (JAX trace model) threads per pool worker
 
 grouping:
   mode: auto             # single (all exposures one group) | label | position | auto: by field label unless a group
@@ -36,6 +37,11 @@ imaging:
     clip_frac: 0.1
     clip_tile: 1024
     cache_dir: null             # clip: per-exposure resampled planes (~140 MB each, removed per band); put it on an SSD
+    zp:                         # next round (items 12/14; imaging/zpterms.py): every exposure on the band's reference AB zp
+      normalise: false          #   scale by 10^(0.4 (zp_ref - RG_ZP + dz)) before combining (per-SCA RG_ZP spread ~0.04 mag)
+      terms: null               #   zpterms table (ECSV: band, kind epoch|sca|mosaic, key, dz): measured on the overlaps
+      reference: {}             #   {band: AB zp} the mosaic refers to (default: median RG_ZP of the band)
+      epoch: pass               #   term key: program | pass (program + plan + pass: the separate epochs) | observation
   background:
     box_size: [128, 128]
     filter_size: [5, 5]
@@ -110,6 +116,54 @@ imaging:
     min_cover: 3                # fewer covering frames: too little coverage to judge, kept
     min_fraction: 0.25          # else detected in >= 2 frames and >= this fraction of the covering ones
     edge_pix: 8.0
+  deep_catalog:                 # next round (item 28; step deepcat, after mosaic; imaging/deepcat.py): the group catalogue
+    enabled: true               #   from one deep multi-band detection stack + forced photometry in every band (v1.0p
+                                #   default, PI 2026-12-13; false = the v1.2.0.1 single-exposure catalogue)
+    replace_direct: true        #   write direct_catalog.ecsv + thumbnails (step all then skips catalog / catalog-mosaic)
+    mosaic_dirs: []             #   extra mosaic directories on the same grid (extra programs: F158_extra etc.)
+    bands: null                 #   bands used (default all; F146 = detection + contamination normalisation only)
+    exclude: []                 #   mosaic names left out
+    detection_bands: null       #   bands in the detection stack (default all used)
+    band_weights: {}            #   {band: factor} on its inverse-variance weight in the stack
+    combine: ivar               #   ivar | snr | chi2
+    zp_terms: null              #   zpterms table; kind 'mosaic' rows (e.g. F158_extra) apply here
+    weight_smooth: 32           #   px: block-median weights (source Poisson noise must not shape the stack)
+    background_box: 96          #   px: local background of every band (sources masked)
+    detect_background_box: 48   #   px: finer background of the detection image only (bright-star halos)
+    hot_box: 16                 #   hot-mode pass inside giant segments (area >= hot_min_area px; 0: off): fine background,
+    hot_min_area: 1500          #   (stars only: peak/flux >= hot_min_concentration or a masked core); halo = azimuthal median profile;
+    hot_min_concentration: 0.06 #   threshold hot_threshold_sigma, compact (b/a >= hot_min_axis_ratio), >= hot_min_dist px
+    hot_threshold_sigma: 5.0    #   from the giant's centre, light at the point-mirrored position < hot_mirror_max x its own;
+    hot_min_dist: 8.0           #   deep_flag 128, column hot_mode; confirmed only at stack S/N >= hot_confirm_snr
+    hot_min_axis_ratio: 0.4
+    hot_mirror_max: 0.5
+    hot_confirm_snr: 10.0
+    tile: 4096
+    margin: 256
+    threshold_sigma: 3.0        #   SEP matched filter (Gaussian kernel_fwhm px)
+    npixels: 5
+    kernel_fwhm: 1.5
+    deblend_nthresh: 32
+    deblend_cont: 0.0003
+    min_snr: 3.0                #   stack Kron S/N kept
+    confirm_snr: 5.0            #   confirmed (= repeat_confirmed): stack S/N >= this and not single-band ...
+    single_band_snr: 3.0        #   ... (significant, f_ap S/N >= this, in only one of >= 2 covering bands)
+    single_band_keep_snr: null  #   ... unless the stack S/N is at least this (null: never; bright single-band = artefacts)
+    r_ap: 3.0                   #   px (0.32"): forced aperture, corrected to total with the curve of growth ...
+    r_total: 30.0               #   ... measured out to this radius (3.2"; item 13), sky annulus cog_sky
+    cog_sky: [35.0, 50.0]
+    cog_min_stars: 20          #   fewer stars: that band's curve of growth from cog_file (a previous deep_photometry.json)
+    cog_file: null
+    kron_factor: 2.5            #   Kron ellipse max(kron_factor x kron_radius, kron_min) x (a, b), <= kron_max px
+    kron_min: 3.5
+    kron_max: 150.0
+    norm_band: F146             #   kron_flux / mag_ab (contamination normalisation): f_tot of this band (fallbacks)
+    id_prefix: RomanXYZ         #   public name <id_prefix>-J<RA>p<Dec>-<ID> (field centre rounded; field_tag overrides)
+    field_tag: null
+    previous_catalog: null      #   carry IDs over (stable IDs across reruns)
+    crossmatch: null            #   {catalog: <previous direct_catalog>, tag: v1201, prefix: COMT2, radius_arcsec: 0.5}
+    aliases: {}                 #   {LRD1: 12900}: alias -> previous-release ID
+    save_detection: true        #   deep_detection.asdf (stack + noise)
   catalog_mosaic:               # step catalog-mosaic (after mosaic; imaging/mosaic_phot.py)
     enabled: false
     detection_band: F146        # band of the detection mosaic
@@ -130,6 +184,10 @@ grism:
   sensitivity:
     backend: optical_model      # optical_model (per-SCA roman_disperser curves) | axe
     order: "1"
+    epochs: []                  # in-flight sets by exposure start MJD: [{directory, mjd_min, mjd_max}] ([min, max), null =
+                                #   open; first match; else `directory`), e.g. fluxcal_v2 nov08 < 61364 <= dec01
+    mjd_table: null             # exposure MJDs for frames prepared without RG_MJD (visit-dates json or ecsv exposure, mjd)
+    position_term: null         # per-SCA (1 + p(x, y)) table (sca, gx, gy), e.g. fluxcal_v2/position_term_v2.ecsv
   background:
     median_min_frames: 5        # build a per-SCA median sky when at least this many exposures exist
     box_size: [128, 128]
@@ -166,12 +224,33 @@ grism:
       poly_order: 2             # Legendre order of the multiplier of the flat-f_nu spectrum
       iterations: 1
       sed_uncertainty: 0.05     # residual SED error of a refined source
-    sed:                        # multi-band photometric spectra: each source starts from the Legendre multiplier fitted to
-      enabled: false            #   its imaging colours (catalogue mag_<band>; >= 2 bands) instead of flat f_nu, with that
-      bands: [F106, F129, F158, F184]   # fit's error as its SED error; never F146 (no colour: it spans the grism band)
-      mag_err_floor: 0.03
-      sed_floor: 0.05           # shape error between the band pivots, in quadrature
-      reference_band: null      # e.g. F158: use catalog_mosaic's forced mosaic colours (mag_<band>_ap) relative to it
+    # per-source inputs (grism/contam_sources.py; built once per run into prepared/contam_sources/).  v1.2.0.1 model:
+    # normalisation kron, sed.mode flat (or colours), extended.enabled false.
+    normalisation: total        # total: f_tot_<band> (uJy, deep catalogue Kron x c(r)) of the first measured norm_bands;
+    norm_bands: [F146, F158, F129, F106, F184, F087, F062, F213]   # kron: the detection-band Kron flux (v1.2.0.1)
+    sed:                        # each source's spectrum (a multiplier of flat f_nu, normalised over its norm band):
+      mode: template            #   template: best photo-z template at the source's photo-z fitted to its f_tot colours
+      bands: [F062, F087, F106, F129, F158, F184, F213]   # -> photometry: log-linear interpolation of the f_tot colours
+      min_snr: 3.0              #   between the band pivots -> flat.  colours: the v1.2.0.1 Legendre fit to mag_<band>.
+      min_bands: 2              # never F146 (no colour: it spans the grism band)
+      template_min_bands: 3
+      templates: null           # eazy .param or a directory of template FITS; null = eazy-py's sfhz/blue_sfhz_13 if installed
+      photz: {}                 # {z_column: z_phot} (catalogue) or {file: photz.fits, id_column: id_v1201, file_id_column: ID}
+      interp_floor: 0.08        # shape error of the interpolated spectrum between pivots (in quadrature)
+      template_floor: 0.05
+      max_err: 0.5
+      mag_err_floor: 0.03       # (colours mode)
+      sed_floor: 0.05           # (colours mode) shape error between the band pivots, in quadrature
+      reference_band: null      # (colours mode) e.g. F158: catalog_mosaic's forced mosaic colours (mag_<band>_ap)
+    extended:                   # light outside the segmentation-masked cut-out of bright sources: empirical WFI PSF wings
+      enabled: true             #   (stacked EDF-N stars, to ~10" + power law) and a PSF-convolved Sersic beyond the segment
+      mag_limit: 23.0           # (n of sersic_n that best fits the segment's outer pixels, scaled to the segment's flux)
+      sersic_n: [1.0, 4.0]
+      point_re_px: 0.3          # intrinsic half-light radius below which a source is a point source (PSF only)
+      r_max_arcsec: 12.0
+      wing_floor_ujy: 0.005     # outer radius: where the light per detector column F x 2 r I(r) drops below this
+      uncertainty: 0.5          # fractional error of the modelled outer light (x its share of the flux) in the model error
+      psf_profile: null         # ECSV (r_px, profile, meta pixscale_arcsec, tail_beta); null = built-in F146 profile
   continuum:
     l_box: 25
     l_mask: 5
@@ -183,6 +262,35 @@ grism:
     line_mask_rows: 4
     decontaminate: true         # filter SPEC2D - CONTAM2D (neighbour traces ending in the window bend the median); test bed:
                                 #   clean purity-completeness frontier +15% in completeness at fixed purity
+    stack_mask: true            # find the lines in the stack of all exposures first and in-paint them before every exposure's
+                                #   running median (grism/linevet.py; the per-exposure median otherwise takes 10-30% of each line
+                                #   and ~40% of Hbeta next to [OIII]4960)
+    stack_mask_rows: 4          # central 2 rows + 1 summed for the stack
+    stack_mask_snr: 3.5         # line seed: smoothed stack S/N (robustly rescaled)
+    stack_mask_grow_snr: 1.5    # ... grown down to this S/N
+    stack_mask_width: 5         # smoothing (samples) for that S/N
+    stack_mask_pad_A: 15.0      # padding either side of a detected run
+    stack_mask_partner_snr: 5.0 # lines this strong also mask their partners as Halpha and as [OIII]5008 (Hbeta, [OIII]4960, ...)
+    stack_mask_min_hw_A: 35.0   # predicted windows: +-max(this, 1.5 FWHM)
+    stack_mask_max_frac: 0.4    # at most this fraction of the band masked (predicted windows dropped first)
+    inpaint_side: 25            # in-painting: line through the medians of this many unmasked samples either side (5: +35% noise
+                                #   on a +-100 A masked line, 25: +14%, 50: +6%)
+    mask_redshifts: null        # table(s) ID + z / z_best / z_phot (catalogue, photo-z, an earlier release): every line at z masked
+  line_check:                   # extract2d, per line of the stack (LINECHK table; line search columns sca_* / blob_* ; flags only)
+    enabled: true
+    rows: 3                     # line box = central 2 rows + 1 x +-max(min_box_half, 0.75 FWHM) samples
+    min_box_half: 2
+    sca_ratio_min: 0.3          # single_sca: the other SCAs see < this x the best SCA's flux and detect it at S/N < sca_rest_max_snr
+    sca_rest_max_snr: 3.0       #   (or see < sca_strong_ratio x it at any S/N) ...
+    sca_strong_ratio: 0.1
+    sca_nsig: 3.0               #   ... at > this many sigma below it ...
+    sca_min_expected_snr: 3.0   #   ... where they would have seen it at >= this S/N (else sca_check = low_snr; one SCA: n/a)
+    blob_frac: 0.3              # contam_blob: a compact CONTAM2D peak at the line >= this x the exposure's line flux ...
+    blob_max_halfwidth_pix: 4   #   (half maximum within this many samples: a zeroth order) in >= half of the exposures
+    blob_signal_snr: 2.0        #   that carry the line (box S/N >= this)
+    match_A: 25.0               # line search: a candidate takes the LINECHK row within max(match_A, FWHM/2) ...
+    fallback_min_snr: 5.0       #   else (the stack clips features of a few exposures, e.g. zeroth orders) it is checked on
+                                #   the exposures' planes when its S/N >= this
   source_selection:
     min_snr: 10.0               # direct-image Kron S/N
     max_count: 0
@@ -199,6 +307,20 @@ grism:
     product_format: 2           # 2: spec_2d_*_comb.fits (coadds + exposure table/trace) + spec_2d_*_exp.fits (per-exposure
                                 #   planes); 1: one file with every <PLANE>-<k> extension
     sidecar_compression: GZIP_2 # lossless; none = larger but ~20x faster full per-exposure reads
+    storage: zarr               # zarr: one Zarr store per group (extract2d/spec2d.zarr) + Parquet 1-D spectra
+                                #   (extract1d/spec1d.parquet); fits: per-source files.  Readers take either; per-object
+                                #   FITS on demand: `romanxyz export-objects` (--format 1 for RomanXYZ_portal; products/build
+                                #   exports itself).  PI 2026-12-13
+    store_block_mb: 512         # zarr: each worker writes its buffered sources as one block (no locking) at this size
+    frame_planes: candidates    # per-exposure planes: candidates = none at extraction (except the two keys below); the
+                                #   line candidates at S/N >= prune.min_line_snr are re-extracted with theirs right after
+                                #   the line search (or --step frame-planes).  all = every source
+    frame_planes_max_mag: null  # also keep them at extraction for sources brighter than this (Kron mag) or listed in
+    frame_planes_ids_file: ""   #   this file (one ID per line or a table with ID)
+    frame_plane_dtype: float32  # PI 2026-12-13: ALL per-exposure planes float32 (float16 SPEC2D / CONTAM2D / LINE2D move
+                                #   per-exposure line S/N by up to 0.30 / 0.30 / 0.012). float16: the planes listed in
+    frame_plane_float16: []     #   frame_plane_float16; quantized: SPEC2D / LINE2D / CONTAM2D / CONTAMERR2D as int32
+    frame_plane_quantize: 1000  #   multiples of WHT^-1/2 / Q (Q 1000: pixels within 0.0005 sigma, line S/N within 0.003)
     extended_min_flux_radius: 1.8   # px (r50); extended sources keep per-roll coadds, all per-exposure planes and
                                     # stamps / line maps (kinematics); 0 = treat every source as extended
     compact_frame_planes: [LINE2D, WHT2D, DQ2D]   # per-exposure planes kept for compact sources (+ WAVE-i)
@@ -244,6 +366,10 @@ grism:
                                 #   shrinkage when an SCA has < 3 well-sampled exposures (else measured; floor 0.05 px)
     frame_max_dx_pix: 2.0       # per-exposure constants: an exposure whose median offset from the SCA field exceeds these
     frame_max_dy_pix: 6.0       #   (or < half its stars within 1.5x) locked on a wrong start: measured again from the field
+    rigid_frames: unguided      # frames with no constant of their own (no calibrators on the SCA) in an exposure whose other
+                                #   SCAs have one get the exposure's rigid offset (tracecal.rigid_fill): unguided (guide_flag
+                                #   bit 2 in the manifest; pointing errors up to ~20 px) | all | off
+    rigid_min_scas: 3           # ... measured on at least this many of the exposure's other SCAs
   line_search: true
   prune:                        # strip the per-exposure planes of 2-D products without a line candidate (step prune)
     enabled: false              # also run within --step all (after line-search); the coadds, per-roll coadds, STATS,
@@ -273,6 +399,8 @@ grism:
     max: 60
   line_search_quality:
     estimator: optimal          # 1-D spectrum searched: optimal | boxcar
+    stage_dir: null             # e.g. an SSD folder: the 1-D spectra and 2-D coadd parts are copied there in one pass
+                                #   before the search (no per-exposure planes), removed after
     max_contam_frac: 0.3        # candidates above are flagged clean=False (and ranked last, demote_contaminated)
     n_candidates: 3             # redshift candidates kept per source in line_candidates.ecsv (rank 1 = best)
     contam_penalty: true        # rank by score_eff = score x (1 - contam_frac): contaminated features rarely win
@@ -285,6 +413,16 @@ grism:
     reject_order0: true         # clean=False when the line sits on another source's zeroth-order image (column order0):
     order0_mag_limit: 22.0      #   sources brighter than this; their order-0 images are compact and mimic lines
     order0_radius_pix: 5.0
+    order0_external:            # item 7 (grism/order0.py): order-0 images of sources beyond the frame's source list
+      enabled: true
+      legacy: null              # Legacy DR10 table (ra, dec, flux_z, flux_w1, gaia_phot_g_mean_mag, brick_primary)
+      euclid: null              # Euclid MER table (ra, dec, flux_y_templfit, flux_h_templfit)
+      table: null               # or a ready table: ra, dec, mag_ab (the catalogue's mag_ab scale)
+      min_exp_frac: 0.5         # veto (order0_ext, clean=False): hits in >= this fraction of the exposures covering the line
+      veto: true
+      footprint: true           # order0_unchecked: the culprit position is outside the imaging (<group>/imaging/prepared) in
+      footprint_inset_arcsec: 1.0   #   every exposure; order0_nearby = order0_unchecked or a hit short of the veto (caution)
+      footprint_files: []       # extra imaging frames (globs) for the footprint
     ontrace:                    # line-trace alignment (line_search.line_trace_alignment): a real line sits on the source's
                                 #   trace with its cross-dispersion profile; adds line_dy_pix, line_width_ratio, line_snr2d,
                                 #   src_sigma_pix, line_ontrace; select_emitters / quick-look lists require line_ontrace
@@ -295,6 +433,9 @@ grism:
       width_ratio: [0.3, 3.0]   # line spatial sigma / source sigma (direct image ALIGN_<band>)
       min_snr: 3.0              # line S/N in the 5 central rows of the 2-D coadd
       band: F146
+      cont_max_dy_pix: 2.0      # line_cont_offset (caution): line centroid vs the source's grism continuum (DECONTAM2D beside
+      cont_nsig: 3.0            #   the line) off by > max(cont_max_dy_pix, cont_nsig x error), or > max_edge_frac of the line
+      max_edge_frac: 0.3        #   light on the outer 3 rows (a neighbour's line / a blend)
   roll_check:                   # extract2d: do a source's exposures agree on its strongest line (grism/rollcheck.py)?
                                 #   "missing" / "shift" are judged per roll (extraction.roll_group_tol_deg), "offtrace" per exposure
     enabled: true
@@ -305,6 +446,11 @@ grism:
     max_shift_pix: 5.0          # |shift| above: "shift" (lines split in the coadd)
     max_xcen_pix: 2.0           # line centroid this far off the trace centre: "offtrace" (a neighbour's line)
     missing_ratio: 0.3          # S/N below this fraction of the expected in another exposure: "missing"
+    reference: coadd            # the line = strongest peak of the coadd of all exposures; each roll combined and judged
+                                #   against it (single: the strongest single exposure, the pre-2026-12-13 rule: with tens of
+                                #   exposures that is mostly a noise / CR spike, and 296/303 deep EDF-N sources were flagged)
+    judge_snr: 4.0              # coadd mode: a roll must see the line at this S/N to be judged "shift" / "offtrace"
+    missing_reference: others   # single mode: expected flux = the other exposures' mean (max: the strongest exposure)
     edge_A: 500.0               # band-edge zone ignored
 
 products:                       # <output_root>/products_<version>/<group>/ after each reduce (romanxyz make-products)
@@ -366,6 +512,19 @@ post:                           # romanxyz run-post-group (and reduce, when enab
     grade_p: [0.8, 0.5]         # z_grade A / B thresholds on p_cal (else p_best), with contam_frac <= max_contam
     max_contam: 0.3
     catalog: null               # direct catalog (mag_ab, flux_radius); null = <group>/imaging/catalogs/direct_catalog.ecsv
+    # demotions (z_grade_raw -> z_grade; reasons in grade_flags)
+    demote_conflict: true       # z_conflict -> C
+    demote_oii_zmin: 3.0        # single-line [OII] at z_best > this -> C (null: off)
+    demote_columns: [order0, order0_ext, single_sca, contam_blob]   # rank-1 line flags -> C (absent columns ignored;
+                                #   order0_ext / single_sca / contam_blob come from the nr/extract line checks)
+    flag_columns: [order0_nearby, order0_unchecked, line_cont_offset]  # rank-1 line flags recorded in grade_flags only
+    min_exp_A: 3                # grade A needs >= this many extracted exposures (else B); 0: off
+    nexp_table: null            # ID + n_frames/n_exp; null = <group>/grism/extract2d/roll_check.ecsv
+    # per-field calibration: the field's own isotonic map when >= calib_min_ref references survive the demotions
+    calib_refs: []              # [{path, name, purity, z_col, id_col | ra_col/dec_col + radius_arcsec, where: {col: [lo, hi]}}]
+    calib_min_ref: 100          # fewer: `calib` is transferred (calibration_source transfer:<file>)
+    calib_tol: 0.02             # correct: |z_best - z_ref| < calib_tol (1 + z_ref)
+    transfer_max_grade: A       # B: no grade A under a transferred map (fields without own references)
   emitters:                     # robust emission-line galaxies at z_best (post/emitters.py -> <group>/emitters_robust.ecsv,
                                 #   <group>/star_flags.ecsv); the product folder uses them
     enabled: true

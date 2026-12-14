@@ -20,6 +20,7 @@ from astropy.io import fits
 from astropy.table import Table
 
 from ..grism.extract2d import frame_count, frame_hdu
+from ..grism.spec2d import open_2d
 from ..grism.line_search import _snr_at, best_per_source, read_1d_spectrum
 from ..post.lines import REST_LINES
 
@@ -134,19 +135,29 @@ def asymmetry_and_band_ratio(group: Path, r, band=("F146",)) -> tuple[float, flo
     return asym, line / (flam * width_um * 1e4) if np.isfinite(flam) and flam > 0 else np.nan
 
 
-def equivalent_width(group: Path, r) -> float:
+def equivalent_width(group: Path, r, n_fwhm: float | None = None, min_fwhm_A: float = 25.0) -> float:
     """Observed-frame equivalent width (A) of the candidate's line: its flux in 5 bins of the continuum-filtered
     1-D spectrum over the median continuum 50-150 A away (inf when the continuum is not positive).  Residuals of
-    bright continua (filter edges, a star's bands) have small EWs; emission lines large ones."""
+    bright continua (filter edges, a star's bands) have small EWs; emission lines large ones.
+
+    ``n_fwhm`` (broad lines): the flux within +- ``n_fwhm`` x FWHM (``fwhm_A``, at least ``min_fwhm_A``) over the median
+    continuum 2.5-4 x FWHM away.  The 5-bin flux over a continuum 50-150 A away measures a broad line's core over its
+    own wings (DESI QSOs with broad Halpha: median 48 A vs 199 A over +- 1.5 FWHM; a third fail EW >= 30)."""
 
     try:
         w, f, _, tot, _, _ = read_1d_spectrum(Path(group) / "grism/extract1d" / str(r["file"]))
     except Exception:  # noqa: BLE001
         return np.nan
     c0 = float(r["center_A"])
-    i = int(np.argmin(np.abs(w - c0)))
-    flux = float(np.nansum(f[max(i - 2, 0):i + 3]) * np.median(np.diff(w)))
-    side = (np.abs(w - c0) > 50) & (np.abs(w - c0) < 150)
+    if n_fwhm:
+        fw = max(float(r["fwhm_A"]) if np.isfinite(float(r["fwhm_A"])) else 0.0, min_fwhm_A)
+        m = np.abs(w - c0) <= n_fwhm * fw
+        side = (np.abs(w - c0) > 2.5 * fw) & (np.abs(w - c0) < 4.0 * fw)
+        flux = float(np.nansum(f[m]) * np.median(np.diff(w)))
+    else:
+        i = int(np.argmin(np.abs(w - c0)))
+        flux = float(np.nansum(f[max(i - 2, 0):i + 3]) * np.median(np.diff(w)))
+        side = (np.abs(w - c0) > 50) & (np.abs(w - c0) < 150)
     cont = float(np.nanmedian((tot - f)[side])) if side.any() else np.nan
     return flux / cont if cont > 0 else np.inf
 
@@ -270,7 +281,7 @@ def broad_line_candidates(group: Path, candidates: Table, min_snr: float = 15.0,
     keep = []
     for r in t:
         try:
-            with fits.open(spec2d_of(group, r["file"]), memmap=True, lazy_load_hdus=True) as h:
+            with open_2d(spec2d_of(group, r["file"])) as h:
                 ex = exposure_line_flux(h, float(r["center_A"]))
                 shape = line_shape(h, float(r["center_A"]), r50_pix=float(r["flux_radius"]) if "flux_radius" in t.colnames else None,
                                    fwhm_A=float(r["fwhm_A"]), max_outer=max_outer)
@@ -359,7 +370,7 @@ def oiii_halpha_pairs(group: Path, candidates: Table, catalog: Table, min_snr: f
         r50 = float(c["flux_radius"])
         ok = True
         try:
-            with fits.open(path, memmap=True, lazy_load_hdus=True) as h:
+            with open_2d(path) as h:
                 for lam in (lo, lh):
                     ex = exposure_line_flux(h, lam)
                     off, _ = line_on_trace(h, lam)

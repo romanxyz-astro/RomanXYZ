@@ -12,7 +12,9 @@ refined for bright sources by fitting a smooth multiplier to the frame
 the source along -y, as bright per row as a good part of the order-1 peak)
 and the faint order 2 are added when the trace backend provides them; an
 order-0 knot crossing another spectrum otherwise looks like an emission line.
-The model is stored per grism frame (``*_contam.fits``) and cut out alongside
+With the per-source inputs of :mod:`contam_sources` (next round), every source carries its total flux, its photo-z
+template / multi-band spectrum and, if bright, its PSF wings and light beyond the segment; the refinement then acts
+on top of that spectrum.  The model is stored per grism frame (``*_contam.fits``) and cut out alongside
 each spectrum (``CONTAM2D``) after removing the source's own order-1 trace.
 """
 
@@ -38,6 +40,32 @@ def cross_sigma(a, b, theta, floor: float = 0.65) -> np.ndarray:
     return np.sqrt(sig**2 + floor**2)
 
 
+def cross_sigma_frame(a, b, theta_sky_deg, jac, pixscale_cat: float, floor: float = 0.65) -> np.ndarray:
+    """Cross-dispersion (frame x) Gaussian sigma (frame pixels) of an ellipse given on the sky.
+
+    ``a``, ``b``: semi-axes in catalogue pixels of ``pixscale_cat`` arcsec; ``theta_sky_deg``: position angle of the
+    major axis east of north (the deep catalogue's ``theta_sky``); ``jac``: (..., 4) frame Jacobians (dE/dx, dE/dy,
+    dN/dx, dN/dy) in arcsec/px (:func:`extract2d.local_jacobians`).  The sky covariance is mapped into the frame,
+    ``C_pix = J^-1 C_sky J^-T``; sigma = sqrt(C_pix[x, x]), with ``floor`` in quadrature as :func:`cross_sigma`.  A
+    catalogue ``theta`` measured on another grid (the mosaic) says nothing about the frame's x axis."""
+
+    shape = np.shape(a)
+    a, b, th = (np.atleast_1d(np.nan_to_num(np.asarray(v, float), nan=0.0)) for v in (a, b, theta_sky_deg))
+    J = np.asarray(jac, float).reshape(-1, 2, 2)
+    pa = np.deg2rad(th)
+    u = np.stack([np.sin(pa), np.cos(pa)], axis=-1)         # major axis (E, N)
+    v = np.stack([np.cos(pa), -np.sin(pa)], axis=-1)        # minor axis
+    sa2, sb2 = (a * pixscale_cat) ** 2, (b * pixscale_cat) ** 2
+    C = sa2[:, None, None] * u[:, :, None] * u[:, None, :] + sb2[:, None, None] * v[:, :, None] * v[:, None, :]
+    det = J[:, 0, 0] * J[:, 1, 1] - J[:, 0, 1] * J[:, 1, 0]
+    ok = np.isfinite(det) & (np.abs(det) > 0)
+    Ji = np.zeros_like(J)
+    Ji[ok] = np.linalg.inv(J[ok])
+    Cp = Ji @ C @ np.swapaxes(Ji, -1, -2)
+    sig2 = np.where(ok, Cp[:, 0, 0], 0.0)
+    return np.sqrt(np.clip(sig2, 0.0, None) + floor ** 2).reshape(shape)
+
+
 def source_trace_counts(trace_model, sensitivity, sca, x0, y0, mag):
     """``(rows, x_centres, counts_per_row)`` for one source's order-1 trace (e-/s)."""
 
@@ -45,8 +73,17 @@ def source_trace_counts(trace_model, sensitivity, sca, x0, y0, mag):
     if dxs.size < 2:
         return None
     dlam = np.abs(np.gradient(wavs)) * 1e4
-    counts = flat_fnu_flambda(mag, wavs) * sensitivity(sca, wavs) * dlam
+    counts = flat_fnu_flambda(mag, wavs) * _sens(sensitivity, sca, wavs, x0, y0 + dys) * dlam
     return np.rint(y0 + dys).astype(int), x0 + dxs, counts
+
+
+def _sens(sensitivity, sca, wavs, x0, ys):
+    """S(lambda) along a trace, with the position term (x: the source column, y: the trace rows) where the
+    sensitivity has one (grism/sensitivity.py)."""
+
+    if getattr(sensitivity, "position_term", None):
+        return sensitivity(sca, wavs, x=x0, y=ys)
+    return sensitivity(sca, wavs)
 
 
 def deposit(model, rows, xc, counts, sigma, half: int = 4, square: bool = False):
@@ -148,13 +185,21 @@ def morphology_kernel(thumb: dict, jac_grism) -> tuple:
 
 
 def trace_position(x0, y0, kernel=None):
-    """Where :func:`source_model` evaluates the trace: the source, or the origin of its morphology kernel."""
+    """Where :func:`source_model` evaluates the trace: the source, or the pixel of its morphology kernel nearest to it.
 
-    return (x0, y0) if kernel is None else (x0 + kernel[1], y0 + kernel[2])
+    Every kernel pixel is dispersed with that trace, shifted by the pixel's (integer) offset.  Up to v1.2.0.1 the trace
+    was evaluated at the kernel's corner: the trace's x offset varies by ~0.018 px per px across an SCA, so cut-outs
+    were displaced by ~0.4 px across the dispersion (1.5 px for the ~90-px boxes of bright sources with extended light),
+    which the refinement then absorbed as a too-low amplitude."""
+
+    if kernel is None:
+        return (x0, y0)
+    ox, oy = kernel[1], kernel[2]
+    return (x0 + ox + np.round(-ox), y0 + oy + np.round(-oy))
 
 
 def source_model(trace_model, sensitivity, sca, x0, y0, mag, sigma=None, kernel=None, coeffs=None, half: int = 4, clip: bool = True,
-                 trace=None):
+                 trace=None, sed=None):
     """One source's dispersed model on a local box: ``(r0, c0, array)`` in e-/s, or None.
 
     Without ``kernel`` the cross-dispersion profile is a Gaussian of width ``sigma``
@@ -162,14 +207,15 @@ def source_model(trace_model, sensitivity, sca, x0, y0, mag, sigma=None, kernel=
     a :func:`morphology_kernel` the point-source trace is deposited at the kernel's
     origin and convolved with the cutout, i.e. every cutout pixel is dispersed.
     ``coeffs`` multiplies the flat-f_nu spectrum by :func:`spectrum_factor`.
-    ``trace``: ``trace_model.trace`` at :func:`trace_position`, when the caller already has it.
+    ``trace``: ``trace_model.trace`` at :func:`trace_position`, when the caller already has it.  ``sed``: the
+    source's spectrum as a multiplier of the flat-f_nu spectrum on :data:`contam_sources.WAVE_GRID_UM` (None = flat).
     """
 
-    raw = _raw_model(trace_model, sensitivity, sca, x0, y0, mag, sigma, kernel, coeffs, half, clip, trace)
+    raw = _raw_model(trace_model, sensitivity, sca, x0, y0, mag, sigma, kernel, coeffs, half, clip, trace, sed)
     return None if raw is None else _finish(raw, clip)
 
 
-def _raw_model(trace_model, sensitivity, sca, x0, y0, mag, sigma, kernel, coeffs, half, clip, trace):
+def _raw_model(trace_model, sensitivity, sca, x0, y0, mag, sigma, kernel, coeffs, half, clip, trace, sed=None):
     """:func:`source_model` before its final clipping: ``(r0, c0, array, convolved)``.  Linear in the spectrum
     multiplier when ``clip`` is False, so a source's model for any coefficients is the sum of its basis models."""
 
@@ -179,7 +225,11 @@ def _raw_model(trace_model, sensitivity, sca, x0, y0, mag, sigma, kernel, coeffs
     if dxs.size < 2:
         return None
     dlam = np.abs(np.gradient(wavs)) * 1e4
-    counts = flat_fnu_flambda(mag, wavs) * sensitivity(sca, wavs) * dlam * spectrum_factor(wavs, coeffs, clip)
+    counts = flat_fnu_flambda(mag, wavs) * _sens(sensitivity, sca, wavs, x0, y0 + dys) * dlam * spectrum_factor(wavs, coeffs, clip)
+    if sed is not None:
+        from .contam_sources import WAVE_GRID_UM
+
+        counts = counts * np.interp(wavs, WAVE_GRID_UM, np.asarray(sed, float))
     if kernel is None:
         rows, xc = np.rint(y0 + dys).astype(int), x0 + dxs
         r0 = int(rows.min())
@@ -190,7 +240,8 @@ def _raw_model(trace_model, sensitivity, sca, x0, y0, mag, sigma, kernel, coeffs
     from scipy.signal import fftconvolve
 
     K, ox, oy = kernel
-    bx, by = x0 + ox, y0 + oy
+    px, py = trace_position(x0, y0, kernel)    # the trace was evaluated here (an integer offset from the corner)
+    bx, by = px - np.round(-ox), py - np.round(-oy)
     rows = np.rint(by + dys).astype(int)
     xs = bx + dxs
     fl = np.floor(xs).astype(int)
@@ -351,10 +402,31 @@ def _read_thumbnails(path) -> dict:
     return out
 
 
+def frame_sigma(catalog, header, x, y, sources=None, floor: float = 0.65) -> np.ndarray:
+    """Gaussian cross-dispersion sigma of every source in this frame: from ``theta_sky`` and the frame's Jacobian at
+    the source (:func:`cross_sigma_frame`) when ``sources`` says the catalogue has a sky orientation, else the
+    historical frame-aligned :func:`cross_sigma`."""
+
+    legacy = cross_sigma(catalog["a"], catalog["b"], catalog["theta"], floor)
+    if sources is None or not sources.meta.get("theta_sky") or "theta_sky" not in catalog.colnames or not len(catalog):
+        return legacy
+    from .extract2d import local_jacobians
+
+    ok = np.isfinite(x) & np.isfinite(y)
+    out = np.asarray(legacy, float).copy()
+    if ok.any():
+        jac = local_jacobians(header, np.asarray(x, float)[ok], np.asarray(y, float)[ok])
+        sig = cross_sigma_frame(np.asarray(catalog["a"], float)[ok], np.asarray(catalog["b"], float)[ok],
+                                np.asarray(catalog["theta_sky"], float)[ok], jac, float(sources.meta.get("pixscale_arcsec", 0.11)), floor)
+        good = np.all(np.isfinite(jac), axis=1) & np.isfinite(np.asarray(catalog["theta_sky"], float)[ok])
+        out[np.where(ok)[0][good]] = sig[good]
+    return out
+
+
 def build_contamination(header, sca: int, catalog, trace_model, sensitivity, shape=(4088, 4088), zeropoint_ab: float = 26.435,
                         mag_limit: float = 27.0, extra_orders=(), sed_uncertainty: float = 0.2, thumbnails=None,
                         morph_min_snr: float = 20.0, refine: dict | None = None, sci=None, err=None, background=None,
-                        sed: dict | None = None) -> dict:
+                        sed: dict | None = None, sources=None) -> dict:
     """Contamination model of one grism frame: ``{"model", "error", "spectra"}``.
 
     ``background``: ``f(model) -> the part of the model that the frame's own background subtraction removes`` (see
@@ -379,6 +451,12 @@ def build_contamination(header, sca: int, catalog, trace_model, sensitivity, sha
       bands starts from the multiplier fitted to its colours (:func:`photometric_spectra`) instead of flat f_nu, with
       the fit's error as its SED error; the refinement's prior is then centred on it.
 
+    * **per-source inputs** (``sources``, a :class:`contam_sources.ContamSources` built once per run): the model
+      normalisation (total flux), the spectrum (photo-z template / multi-band interpolation, as a multiplier of the
+      flat spectrum; the refinement's multiplier and prior act on top of it), the model error and the extended light
+      (PSF wings + the profile beyond the segment) of bright sources; the Gaussian profile's width uses the catalogue's
+      sky orientation (``theta_sky``) when given.  Sources absent from it are not modelled.
+
     ``spectra`` is a table (ID, morph, refined, sed, c0..cN, eps2) from which every
     source's model can be rebuilt with :func:`source_model` (the own-trace
     subtraction in extract2d and stamps does this).
@@ -398,17 +476,26 @@ def build_contamination(header, sca: int, catalog, trace_model, sensitivity, sha
                                                                 for tm, _ in [(trace_model, sensitivity), *extra_orders]))
     x, y = project_to_frame(WCS(header), np.asarray(catalog["RA"], float), np.asarray(catalog["DEC"], float),
                             shape=shape, margin_pix=max(MARGIN_PIX, ext + 500.0))
-    with np.errstate(invalid="ignore", divide="ignore"):
-        mag = -2.5 * np.log10(np.asarray(catalog["kron_flux"], float)) + zeropoint_ab
-    sigma = cross_sigma(catalog["a"], catalog["b"], catalog["theta"])
     ids = np.asarray(catalog["ID"], int) if "ID" in catalog.colnames else np.arange(len(catalog)) + 1
     snr = np.asarray(catalog["snr"], float) if "snr" in catalog.colnames else np.full(len(catalog), np.inf)
+    jrow = sources.index(ids) if sources is not None else None
+    if sources is None:
+        with np.errstate(invalid="ignore", divide="ignore"):
+            mag = -2.5 * np.log10(np.asarray(catalog["kron_flux"], float)) + zeropoint_ab
+        eps2 = np.asarray(relative_error2(catalog, sed_uncertainty), float)
+    else:
+        from .contam_sources import source_eps2
+
+        mag = np.where(jrow >= 0, np.asarray(sources.mag, float)[np.clip(jrow, 0, None)], np.nan) if len(catalog) else np.zeros(0)
+        eps2 = np.array([source_eps2(sources, j) if j >= 0 else sed_uncertainty ** 2 for j in jrow], float)
+    sigma = frame_sigma(catalog, header, x, y, sources)
     bright = np.isfinite(mag) & (mag < mag_limit)
-    eps2 = np.asarray(relative_error2(catalog, sed_uncertainty), float)
+    seds = {} if sources is None else {i: sources.spectrum(int(jrow[i])) for i in np.where(bright & (jrow >= 0))[0]}
+    seds = {i: v for i, v in seds.items() if v is not None}
     coeffs = {}
     sed = dict(sed or {})
     sed_used = np.zeros(len(catalog), bool)
-    if sed.get("enabled", False) and len(catalog):
+    if sed.get("enabled", False) and len(catalog) and sources is None:
         c_ph, e_ph = photometric_spectra(catalog, mag, bands=tuple(sed.get("bands", ("F106", "F129", "F158", "F184"))),
                                          order=order, prior_sigma=refine.get("prior_sigma", (1.0, 0.5, 0.5)),
                                          mag_err_floor=float(sed.get("mag_err_floor", 0.03)),
@@ -421,6 +508,7 @@ def build_contamination(header, sca: int, catalog, trace_model, sensitivity, sha
             eps2[i] = rel_flux2[i] + e_ph[i] ** 2
             sed_used[i] = True
     kernels = {}
+    extended = np.zeros(len(catalog), bool)
     if thumbnails:
         import warnings
 
@@ -437,6 +525,9 @@ def build_contamination(header, sca: int, catalog, trace_model, sensitivity, sha
             if th is not None and 0 <= x[i] < shape[1] + 2000 and -3000 < y[i] < shape[0] + 3000:
                 jac = sky_orientation(header, float(x[i]), float(y[i]), wcs=cel)["jacobian"]
                 if np.all(np.isfinite(jac)):
+                    if sources is not None and sources.ext_params(int(jrow[i])) is not None:
+                        th = sources.extended_thumb(int(jrow[i]), th)
+                        extended[i] = True
                     k = morphology_kernel(th, jac)
                     if k is not None:
                         kernels[i] = k
@@ -468,7 +559,8 @@ def build_contamination(header, sca: int, catalog, trace_model, sensitivity, sha
             if k == 0 and raws is not None and (cf is None or np.min(spectrum_factor(tr[0][2], cf, False)) >= 0):
                 m = _combine(raws, np.r_[1.0, np.zeros(order)] if cf is None else cf)
             else:
-                m = source_model(tm, sens, sca, x[i], y[i], mag[i], sigma=sigma[i], kernel=kernels.get(i), coeffs=cf, trace=tr[k])
+                m = source_model(tm, sens, sca, x[i], y[i], mag[i], sigma=sigma[i], kernel=kernels.get(i), coeffs=cf, trace=tr[k],
+                                 sed=seds.get(i))
             if m is not None:
                 out.append((k, m))
         return out
@@ -491,7 +583,7 @@ def build_contamination(header, sca: int, catalog, trace_model, sensitivity, sha
                 raws = []                      # order-1 basis models (coefficient vectors e_k), built once per source
                 for k in range(order + 1):
                     raw = _raw_model(trace_model, sensitivity, sca, x[i], y[i], mag[i], sigma[i], kernels.get(i),
-                                     np.eye(order + 1)[k], 4, False, tr[0])
+                                     np.eye(order + 1)[k], 4, False, tr[0], seds.get(i))
                     if raw is None:
                         raws = None
                         break
@@ -499,7 +591,7 @@ def build_contamination(header, sca: int, catalog, trace_model, sensitivity, sha
                 if raws is None:
                     continue
                 old = models_of(i, coeffs.get(i), tr, raws)
-                wavs = tr[0][2] if i not in kernels else trace_model.trace(sca, x[i], y[i])[2]
+                wavs = tr[0][2]
                 fit = _refine_one([_finish(r, False) for r in raws], next((m for k, m in old if k == 0), None),
                                   _Minus(model, bkg), sci, err, order, wavs,
                                   prior_sigma=refine.get("prior_sigma", (1.0, 0.5, 0.5)),
@@ -520,9 +612,15 @@ def build_contamination(header, sca: int, catalog, trace_model, sensitivity, sha
     cols = np.array([np.pad(np.asarray(coeffs.get(i, [1.0]), float), (0, max(0, nc - len(coeffs.get(i, [1.0])))))[:nc]
                      for i in range(len(catalog))]) if len(catalog) else np.zeros((0, nc))
     spectra = Table({"ID": ids, "morph": [i in kernels for i in range(len(catalog))], "refined": refined, "sed": sed_used, "eps2": eps2})
+    if sources is not None:
+        spectra["sedk"] = np.where(jrow >= 0, np.asarray(sources.kind)[np.clip(jrow, 0, None)], 0).astype(np.int8) if len(catalog) else np.zeros(0, np.int8)
+        spectra["ext"] = extended
+        spectra["mag"] = mag.astype(np.float32)
     for k in range(nc):
         spectra[f"c{k}"] = cols[:, k]
     spectra.meta.update({"lam_mid": LAM_MID, "lam_half": LAM_HALF, "basis": "legendre", "zeropoint_ab": zeropoint_ab})
+    if sources is not None:
+        spectra.meta["sources"] = "contam_sources (normalisation, spectrum multiplier, extended light per source)"
     if background is not None:
         bkg = background(model)
         spectra.meta["background_removed_median"] = float(np.median(bkg))

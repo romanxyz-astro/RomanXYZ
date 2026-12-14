@@ -146,7 +146,11 @@ def dispersed_model(trace_model, sensitivity, sca: int, x0: float, y0: float, ke
 
     K, ox, oy = kernel
     bx, by = x0 + ox, y0 + oy
-    dxs, dys, wavs = trace_model.trace(sca, bx, by)
+    from .contamination import trace_position
+
+    px, py = trace_position(x0, y0, kernel)                 # the kernel pixel nearest the source (not the corner)
+    bx, by = px - np.round(-ox), py - np.round(-oy)
+    dxs, dys, wavs = trace_model.trace(sca, px, py)
     if dxs.size < 2:
         return None
     counts = row_flux(wavs, continuum, lines, sigma_kms) * sensitivity(sca, wavs)

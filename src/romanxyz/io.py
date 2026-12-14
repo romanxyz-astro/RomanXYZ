@@ -168,7 +168,7 @@ def _read_fits(path: Path, meta: dict, wcs_from_truth: bool) -> Exposure:
         dq = np.asarray(hdul["DQ"].data, dtype=np.uint32) if "DQ" in hdul else np.zeros(sci.shape, np.uint32)
         emline = np.asarray(hdul["EMLINE"].data, dtype=np.float32) if "EMLINE" in hdul else None
         header = sci_hdu.header.copy()
-        for key in ("RG_KIND", "RG_SCA", "RG_FIELD", "RG_ROLL", "RG_DITH", "RG_ELEM", "RG_FLAV", "EXPTIME", "RG_ZP"):
+        for key in ("RG_KIND", "RG_SCA", "RG_FIELD", "RG_ROLL", "RG_DITH", "RG_ELEM", "RG_FLAV", "EXPTIME", "RG_ZP", "RG_MJD"):
             if key in primary:
                 meta.setdefault(_META_KEYS.get(key, key.lower()), primary[key])
         meta.setdefault("exptime", float(primary.get("EXPTIME", np.nan)))
@@ -193,6 +193,7 @@ _META_KEYS = {
     "RG_FLAV": "flavour",
     "EXPTIME": "exptime",
     "RG_ZP": "zeropoint_ab",
+    "RG_MJD": "mjd",
 }
 
 
@@ -234,7 +235,25 @@ def asdf_labels(model, path: Path) -> dict:
             "exptime": float(getattr(meta.exposure, "exposure_time", np.nan)),
             "ra_center": float(getattr(meta.wcsinfo, "ra_ref", np.nan)), "dec_center": float(getattr(meta.wcsinfo, "dec_ref", np.nan)),
             "flavour": "romancal",
-            "guide_mode": str(getattr(getattr(meta, "guide_star", None), "guide_mode", "") or "")}
+            "guide_mode": str(getattr(getattr(meta, "guide_star", None), "guide_mode", "") or ""),
+            "mjd": _start_mjd(meta.exposure)}
+
+
+def _start_mjd(exposure) -> float:
+    """Exposure start MJD (``meta.exposure.start_time``, an astropy Time or ISO string); NaN if absent.  Selects the
+    in-flight sensitivity epoch (grism/sensitivity.py ``epochs``)."""
+
+    t = getattr(exposure, "start_time", None)
+    if t is None:
+        return np.nan
+    try:
+        if hasattr(t, "mjd"):
+            return float(t.mjd)
+        from astropy.time import Time
+
+        return float(Time(str(t)).mjd)
+    except Exception:  # noqa: BLE001
+        return np.nan
 
 
 def asdf_gain(model, gain=None, crds_path=None) -> np.ndarray | float:
@@ -352,8 +371,8 @@ def write_exposure(exposure: Exposure, path: str | Path, history: list[str] | No
     meta = exposure.meta
     for key, name in [("RG_KIND", "kind"), ("RG_SCA", "sca"), ("RG_FIELD", "field"), ("RG_ROLL", "roll"),
                       ("RG_DITH", "dither"), ("RG_ELEM", "optical_element"), ("RG_FLAV", "flavour"), ("EXPTIME", "exptime"),
-                      ("RG_ZP", "zeropoint_ab")]:
-        if meta.get(name) is not None:
+                      ("RG_ZP", "zeropoint_ab"), ("RG_MJD", "mjd")]:
+        if meta.get(name) is not None and not (name == "mjd" and not np.isfinite(float(meta[name]))):
             primary.header[key] = meta[name]
     if exposure.path is not None:
         primary.header["RG_SRC"] = (Path(exposure.path).name, "input rate image")

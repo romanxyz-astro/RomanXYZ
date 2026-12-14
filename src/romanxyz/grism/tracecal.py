@@ -101,6 +101,8 @@ def _star_like(row, edge: float = 150.0, npix: int = 4088) -> bool:
         return False
     if "a" in row.colnames and "b" in row.colnames and not (row["b"] >= 0.5 * row["a"]):
         return False
+    if (getattr(row, "meta", None) or {}).get("xy_frame") == "mosaic":
+        return True         # deep catalogue (imaging/deepcat.py): x, y on the mosaic grid, no detector edge to avoid
     return bool(edge <= row["x"] < npix - edge and edge <= row["y"] < npix - edge)
 
 
@@ -586,6 +588,61 @@ def solve_sca_frames(x, y, dx, dy, frames, gate: dict, max_dx_pix: float = 2.0, 
     return sol, frame_sol
 
 
+def exposure_of(frame: str) -> str:
+    """The exposure a frame (``<exposure>_wfiNN_...``) belongs to."""
+
+    return str(frame).split("_wfi")[0]
+
+
+def rigid_fill(frame_sols: dict, eligible=None, min_scas: int = 3, scas_ok=None, n_iter: int = 5) -> dict:
+    """Exposure-wide (rigid) constants for frames without one of their own.
+
+    An unguided exposure's pointing error (up to ~20 px) is the same on every SCA to a few tenths of a pixel, so a frame
+    with no calibrator of its own (status ``none`` / ``failed``) takes its exposure's offset measured on the other SCAs.
+    The ``ok`` constants are split by a two-way median polish into an exposure term E(e) and an SCA term b(s) (median of
+    b = 0; b absorbs what an SCA's constants carry of their own, e.g. the field mean on a ``small`` SCA), so SCAs seen in
+    different subsets of the exposures compare; a filled frame gets b(s) + E(e), E(e) from at least ``min_scas`` other
+    SCAs (an SCA without any ``ok`` frame keeps its existing value as b).  ``frame_sols``: {frame: (sca, dx, dy, n_used,
+    status)} as :func:`solve_sca_frames` gives them; ``eligible``: exposures (or frames) to fill (None: all); ``scas_ok``:
+    SCAs whose constants are used (applied / small fields; None: all).  Filled frames get status ``rigid`` and
+    ``n_used`` = the number of SCAs behind E(e).  Returns a new dict."""
+
+    rows = {f: tuple(v) for f, v in frame_sols.items()}
+    ok = [(f, int(v[0]), exposure_of(f), float(v[1]), float(v[2])) for f, v in rows.items()
+          if v[4] == "ok" and (scas_ok is None or int(v[0]) in scas_ok)]
+    out = dict(rows)
+    if not ok:
+        return out
+    scas = sorted({o[1] for o in ok})
+    exps = sorted({o[2] for o in ok})
+    si, ei = {s: k for k, s in enumerate(scas)}, {e: k for k, e in enumerate(exps)}
+    S = np.array([si[o[1]] for o in ok])
+    X = np.array([ei[o[2]] for o in ok])
+    V = np.array([(o[3], o[4]) for o in ok], float)
+    b, E = np.zeros((len(scas), 2)), np.zeros((len(exps), 2))
+    for _ in range(int(n_iter)):
+        r = V - b[S]
+        for k in range(len(exps)):
+            E[k] = np.median(r[X == k], axis=0)
+        r = V - E[X]
+        for k in range(len(scas)):
+            b[k] = np.median(r[S == k], axis=0)
+        shift = np.median(b, axis=0)
+        b, E = b - shift, E + shift
+    n_exp = np.bincount(X, minlength=len(exps))
+    elig = None if eligible is None else {str(e) for e in eligible}
+    for f, v in rows.items():
+        if v[4] not in ("none", "failed") or (scas_ok is not None and int(v[0]) not in scas_ok):
+            continue
+        e = exposure_of(f)
+        if (elig is not None and e not in elig and f not in elig) or e not in ei or n_exp[ei[e]] < int(min_scas):
+            continue
+        bs = b[si[int(v[0])]] if int(v[0]) in si else np.array([v[1], v[2]], float)
+        c = bs + E[ei[e]]
+        out[f] = (int(v[0]), float(c[0]), float(c[1]), int(n_exp[ei[e]]), "rigid")
+    return out
+
+
 def _solve_scas(src: Table, frames, gate: dict, config: dict) -> tuple[dict, dict]:
     """Per SCA: :func:`solve_sca_frames` on its well-measured calibrators; ``(sols, frame_sols)``."""
 
@@ -645,6 +702,14 @@ def calibrate_traces(frames: dict[str, Path], source_lists: dict[str, Path], cat
         for (key, _), rows in zip(redo, map_workers(_calibrate_frame, retry, n_workers)):
             per_frame[key] = rows
         src, frame_of, sols, frame_sols = solve()
+    rigid = str(config.get("rigid_frames", "unguided")).lower()
+    if rigid in ("all", "unguided"):
+        # frames without a constant of their own, in exposures whose other SCAs have one: the exposure's rigid offset
+        # (unguided exposures: pointing errors up to ~20 px; "unguided" needs config["unguided_exposures"])
+        eligible = None if rigid == "all" else [exposure_of(Path(str(f)).stem) for f in config.get("unguided_exposures", [])]
+        fitted = {sca for sca, sol in sols.items() if sol["status"] in APPLIED_STATUSES + ("small",)}
+        if eligible is None or eligible:
+            frame_sols = rigid_fill(frame_sols, eligible, int(config.get("rigid_min_scas", 3)), fitted)
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     out_src = src.copy()   # + the grism exposure of each measurement (roll / per-exposure checks)
@@ -654,7 +719,9 @@ def calibrate_traces(frames: dict[str, Path], source_lists: dict[str, Path], cat
                  dtype=[str, int, float, float, int, str])
     ftab.meta["model"] = ("per-exposure constants (pixels) added to the SCA field; failed / none: no constant. On SCAs "
                           "with status small (field not applied) the constant is the whole offset of the exposure "
-                          "(field mean over its stars, dy minus dy_bias_pix, + its deviation); failed / none there: the SCA mean")
+                          "(field mean over its stars, dy minus dy_bias_pix, + its deviation); failed / none there: the SCA mean; "
+                          "rigid: no constant of its own, the exposure's offset on its other SCAs (n_used of them) added to "
+                          "the SCA's median constant (tracecal.rigid_fill)")
     ftab.meta["dy_bias_pix"] = float(config.get("dy_bias_pix", -1.4))
     ftab.write(output_path.with_name("trace_offsets_frames.ecsv"), format="ascii.ecsv", overwrite=True)
     rows = []

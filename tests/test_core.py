@@ -422,6 +422,47 @@ def test_roll_check_judges_rolls_not_single_exposures():
     assert s["status"] == "shift" and s["max_shift_pix"] == pytest.approx(12.9, abs=0.5)
 
 
+def test_roll_check_missing_is_judged_against_the_other_exposures():
+    """A spike (cosmic-ray / hot-pixel residual) on the line in one of 40 exposures made that exposure the reference and
+    the line "missing" everywhere else (the old max rule; most deep EDF-N lines); the mean of the other exposures does
+    not, and a roll that really lacks the line is still "missing"."""
+
+    from astropy.io import fits
+
+    from romanxyz.grism.rollcheck import roll_consistency
+
+    def fr(seed, amp, spike=0.0, n=900):
+        w = 9600.0 + 10.8 * np.arange(n)
+        rows = np.arange(21)[:, None] - 10
+        L = np.random.default_rng(seed).normal(0, 1, (21, n))
+        j = (14000.0 - w[0]) / 10.8
+        L += amp * np.exp(-0.5 * ((np.arange(n)[None, :] - j) / 1.2) ** 2) * np.exp(-0.5 * (rows / 1.0) ** 2)
+        L[10, int(j):int(j) + 2] += spike
+        tab = np.zeros(n, dtype=[("wavelength", "f8")])
+        tab["wavelength"] = w / 1e4
+        return fits.HDUList([fits.PrimaryHDU(), fits.ImageHDU(L, name="LINE2D"), fits.ImageHDU(np.ones((21, n)), name="WHT2D"),
+                             fits.BinTableHDU(tab, name="WAVE")])
+
+    g = [list(range(20)), list(range(20, 40))]
+    fl = [fr(0, 5.0, spike=40.0)] + [fr(k, 5.0) for k in range(1, 40)]
+    assert roll_consistency(fl, {"reference": "single", "missing_reference": "max"}, groups=g)[1]["status"] == "missing"
+    assert roll_consistency(fl, {"reference": "single"}, groups=g)[1]["status"] == "ok"
+    assert roll_consistency(fl, groups=g)[1]["status"] == "ok"
+    fl = [fr(0, 5.0, spike=40.0)] + [fr(k, 5.0) for k in range(1, 20)] + [fr(k, 0.0) for k in range(20, 40)]
+    assert roll_consistency(fl, groups=g)[1]["status"] == "missing"
+    # deep data: 54 exposures at per-exposure S/N ~2, a spike far from the line in one exposure (it was the reference)
+    def spiky(seed, amp):
+        h = fr(seed, amp)
+        h["LINE2D"].data[10, 300:302] += 25.0 if seed == 7 else 0.0
+        return h
+
+    g = [list(range(27)), list(range(27, 54))]
+    fl = [spiky(k, 2.0) for k in range(54)]
+    assert roll_consistency(fl, {"reference": "single"}, groups=g)[1]["status"] in ("missing", "shift", "offtrace")
+    per, summ = roll_consistency(fl, groups=g)
+    assert summ["status"] == "ok" and summ["wave_A"] == pytest.approx(14000.0, abs=15.0)
+
+
 def test_line_ranking_penalises_contamination_and_keeps_top3():
     """score_eff = score x (1 - contam_frac); contaminated / contam-edge lines rank last; distinct z only."""
 

@@ -148,12 +148,16 @@ def extract_2d_spec(img, wrange, x0, y0, dxs, dys, wave, img_wht, img_dq, img_li
                          fits.ImageHDU(np.float32(contam_err.T), name="CONTAMERR2D"), fits.BinTableHDU(tb_wave, name="WAVE")])
 
 
-def trace_continuum(spec, config: dict | None = None):
+def trace_continuum(spec, config: dict | None = None, mask=None):
     """SAPPHIRES's gapped running median, along wavelength in the rectified frame.
 
     ``spec`` is (n_wave, aperture).  Two passes as in ``continuum.emline_map``:
     a gapped median, then a short median of the image with >2 sigma line pixels
     replaced by a long median.
+
+    ``mask`` (n_wave,): samples known to hold lines (:func:`romanxyz.grism.linevet.stack_line_mask`) -- in-painted
+    first (straight line through the medians of ``inpaint_side`` unmasked samples either side), so the medians never see
+    them (a line at per-pixel S/N ~1 otherwise lifts the running median and loses 10-30% of its flux).
     """
 
     from scipy import ndimage
@@ -171,6 +175,10 @@ def trace_continuum(spec, config: dict | None = None):
             data[:, k] = 0.0
         elif not good.all():
             data[:, k] = np.interp(idx, idx[good], data[good, k])
+    if mask is not None and np.any(mask):
+        from .linevet import inpaint_runs
+
+        data = inpaint_runs(data, np.asarray(mask, bool), int(config.get("inpaint_side", 25)))
     footprint = np.ones((2 * l_box + 1, 1))
     footprint[l_box - l_mask:l_box + l_mask + 1] = 0
     first = data - ndimage.median_filter(data, footprint=footprint, mode="reflect")
@@ -232,18 +240,52 @@ def apply_sensitivity(hdul, sens_values, flux_scale: float = 1e-17, min_relative
         if ext in hdul:
             hdul[ext].data = (hdul[ext].data * inv).astype(np.float32)
     if continuum is not None:
-        spec = np.asarray(hdul["SPEC2D"].data, dtype=float).T  # (n_wave, aperture)
-        if continuum.get("decontaminate", False) and "CONTAM2D" in hdul:
-            # filter the decontaminated spectrum: neighbours' traces starting / ending in the window otherwise bend the
-            # running-median continuum under the line (the model removes ~90% of the contamination per exposure)
-            spec = spec - np.nan_to_num(np.asarray(hdul["CONTAM2D"].data, dtype=float).T)
-        hdul["LINE2D"].data = (spec - trace_continuum(spec, continuum)).T.astype(np.float32)
+        filter_line2d(hdul, continuum)
     hdul["WHT2D"].data = np.nan_to_num(hdul["WHT2D"].data * np.where(conv > 0, conv, 0.0) ** 2).astype(np.float32)
     if "COVX2D" in hdul:
         hdul["COVX2D"].data = np.nan_to_num(hdul["COVX2D"].data * np.where(conv > 0, inv, 0.0) ** 2).astype(np.float32)
     for ext in ("SPEC2D", "LINE2D", "CONTAM2D", "CONTAMERR2D"):
         if ext in hdul:
             hdul[ext].header["BUNIT"] = (f"{flux_scale:g} erg/s/cm2/A", "f_lambda per pixel")
+
+
+def filter_line2d(hdul, continuum: dict, intervals=()):
+    """``LINE2D = SPEC2D (- CONTAM2D) - trace_continuum(...)`` on a flux-calibrated exposure cutout, with the samples
+    inside ``intervals`` ((lo_A, hi_A): the source's line mask) in-painted before the medians."""
+
+    spec = np.asarray(hdul["SPEC2D"].data, dtype=float).T  # (n_wave, aperture)
+    if continuum.get("decontaminate", False) and "CONTAM2D" in hdul:
+        # filter the decontaminated spectrum: neighbours' traces starting / ending in the window otherwise bend the
+        # running-median continuum under the line (the model removes ~90% of the contamination per exposure)
+        spec = spec - np.nan_to_num(np.asarray(hdul["CONTAM2D"].data, dtype=float).T)
+    mask = None
+    if intervals:
+        from .linevet import intervals_mask
+
+        mask = intervals_mask(np.asarray(hdul["WAVE"].data["wavelength"], float) * 1e4, intervals)
+    hdul["LINE2D"].data = (spec - trace_continuum(spec, continuum, mask=mask)).T.astype(np.float32)
+
+
+def source_line_mask(fits_list, continuum: dict, source_id=None) -> dict:
+    """The source's line mask (:func:`romanxyz.grism.linevet.stack_line_mask`) from its flux-calibrated exposures,
+    with the ``mask_redshifts`` of ``source_id`` (loaded once per worker into ``_STATE``)."""
+
+    from .linevet import MASK_DEFAULTS, exposure_columns, load_redshift_tables, stack_line_mask
+
+    c = {**MASK_DEFAULTS, **(continuum or {})}
+    zs = ()
+    if c.get("mask_redshifts"):
+        if "mask_z" not in _STATE:
+            _STATE["mask_z"] = load_redshift_tables(c["mask_redshifts"])
+        zs = _STATE["mask_z"].get(int(source_id), ()) if source_id is not None else ()
+    cols = [exposure_columns(h, int(c["stack_mask_rows"]), bool(c.get("decontaminate", False))) for h in fits_list]
+    return stack_line_mask(cols, c, zs)
+
+
+def stack_mask_enabled(continuum: dict | None) -> bool:
+    from .linevet import MASK_DEFAULTS
+
+    return bool(continuum) and bool({**MASK_DEFAULTS, **continuum}.get("stack_mask")) and str(continuum.get("mode", "trace")) != "image"
 
 
 # ---------------------------------------------------------------------------
@@ -274,7 +316,7 @@ def extract_2d_sources(source_lists: dict[str, Path], catalog, output_dir, confi
                        target: str = "group", overwrite: bool = False, n_workers: int = 1, logs_dir=None,
                        continuum_cfg: dict | None = None, zeropoint_ab: float = 26.435, frame_info: dict | None = None,
                        sed_uncertainty: float = 0.2, thumbnails: str | None = None, plane_cache: bool = True,
-                       keep_plane_cache: bool = False) -> list[dict]:
+                       keep_plane_cache: bool = False, only_ids=None, force_frame_planes: bool = False) -> list[dict]:
     """Extract and coadd 2-D spectra for every source that lands on at least one grism frame.
 
     ``frame_info`` maps each grism file to ``{"roll": deg}``; frames are coadded
@@ -286,6 +328,11 @@ def extract_2d_sources(source_lists: dict[str, Path], catalog, output_dir, confi
     ``plane_cache``: first write each frame's planes transposed (``<grism>/extract2d_cache``, ~0.3 GB per frame), so
     a trace -- a strip of ~20 detector columns along y -- is contiguous on disk instead of spanning ~900 full rows;
     removed afterwards unless ``keep_plane_cache``.
+
+    ``config.storage = "zarr"``: the products go to the group's run store (:mod:`romanxyz.grism.store`), one block per
+    worker flush; ``frame_planes_max_mag`` / ``frame_planes_ids_file`` keep the per-exposure planes of some sources only
+    (:func:`keep_frame_planes`).  ``only_ids``: extract these sources only (with ``force_frame_planes``, with their
+    per-exposure planes: the frame-planes step).
     """
 
     output_dir = Path(output_dir)
@@ -295,10 +342,30 @@ def extract_2d_sources(source_lists: dict[str, Path], catalog, output_dir, confi
     frames = source_frame_map(source_lists)
     rows_by_id = {str(int(r["ID"])): {name: (r[name].item() if hasattr(r[name], "item") else r[name]) for name in catalog.colnames}
                   for r in catalog}
+    storage = str(getattr(config, "storage", "fits")).lower()
+    store_dir = None
+    done_in_store: set = set()
+    if storage == "zarr":
+        from .store import STORE_2D, init_store, store_2d
+
+        store_dir = output_dir / STORE_2D
+        if overwrite and only_ids is None and (store_dir / "blocks").is_dir():
+            import shutil                     # the whole step is redone: the old blocks go
+
+            old = store_dir.with_name(f".{STORE_2D}.old")
+            shutil.rmtree(old, ignore_errors=True)
+            os.replace(store_dir, old)
+            shutil.rmtree(old, ignore_errors=True)
+        init_store(store_dir, target)
+        if not overwrite:
+            done_in_store = set(store_2d(store_dir).index())
+    wanted = None if only_ids is None else {str(int(i)) for i in only_ids}
     results, todo = [], []
     for source_id in sorted(frames, key=int):
+        if wanted is not None and source_id not in wanted:
+            continue
         out = source_output_path(output_dir, target, source_id)
-        if not overwrite and _is_complete(out):
+        if not overwrite and (_is_complete(out) or int(source_id) in done_in_store):
             results.append({"source_id": source_id, "output_file": str(out), "status": "skipped_existing", "notes": ""})
         elif source_id not in rows_by_id:
             results.append({"source_id": source_id, "output_file": str(out), "status": "skipped_missing_catalog_source", "notes": ""})
@@ -312,7 +379,7 @@ def extract_2d_sources(source_lists: dict[str, Path], catalog, output_dir, confi
     # each task carries only its own sources' frames and catalog rows (a global map of 1e5 sources x 80 frames,
     # inherited by every worker, costs GBs per worker once reference counting touches it)
     tasks = [{"source_ids": ids, "frames": {sid: frames[sid] for sid in ids}, "rows": {sid: rows_by_id[sid] for sid in ids},
-              "log_file": str(logs_dir / f"extract2d_batch{i // SOURCES_PER_TASK:05d}.log")}
+              "log_file": str(logs_dir / f"extract2d_batch{i // SOURCES_PER_TASK:05d}.log"), "task_index": i // SOURCES_PER_TASK}
              for i in range(0, len(todo), SOURCES_PER_TASK) for ids in [todo[i:i + SOURCES_PER_TASK]]]
     cache_dir = None
     if plane_cache and todo:
@@ -328,7 +395,10 @@ def extract_2d_sources(source_lists: dict[str, Path], catalog, output_dir, confi
              "continuum_cfg": continuum_cfg or {}, "continuum_mode": str((continuum_cfg or {}).get("mode", "trace")),
              "zeropoint_ab": zeropoint_ab, "astrometry_sigma_pix": float(getattr(config, "astrometry_sigma_pix", 0.0)),
              "frame_info": {str(k): dict(v) for k, v in (frame_info or {}).items()}, "sed_uncertainty": float(sed_uncertainty),
-             "thumbnails": thumbnails, "frame_cache_max": int(getattr(config, "frame_cache_frames", FRAME_CACHE_FRAMES))}
+             "thumbnails": thumbnails, "frame_cache_max": int(getattr(config, "frame_cache_frames", FRAME_CACHE_FRAMES)),
+             "storage": storage, "store_dir": str(store_dir) if store_dir else None,
+             "run_stamp": time.strftime("%Y%m%d%H%M%S") + f"{os.getpid() % 10000:04d}",
+             "force_frame_planes": bool(force_frame_planes)}
     if n_workers <= 1 or len(tasks) <= 1:
         _init_worker(state)
         for task in tasks:
@@ -342,7 +412,52 @@ def extract_2d_sources(source_lists: dict[str, Path], catalog, output_dir, confi
         import shutil
 
         shutil.rmtree(cache_dir, ignore_errors=True)
+    if store_dir is not None:
+        from .store import write_index
+
+        write_index(store_dir)
     return results
+
+
+def keep_frame_planes(source_id, source_row, config, zeropoint_ab: float = 26.435, ids: set | None = None) -> bool:
+    """Does this source keep its per-exposure planes?  Every source unless ``frame_planes = "candidates"`` or
+    ``frame_planes_max_mag`` / ``frame_planes_ids_file`` is set; then only those brighter (catalogue Kron magnitude) or
+    listed (the line candidates get theirs in the frame-planes step)."""
+
+    max_mag = getattr(config, "frame_planes_max_mag", None)
+    only_selected = str(getattr(config, "frame_planes", "all")).lower() == "candidates"
+    if max_mag is None and not ids and not getattr(config, "frame_planes_ids_file", "") and not only_selected:
+        return True
+    if ids and int(source_id) in ids:
+        return True
+    if max_mag is not None:
+        try:
+            flux = float(source_row.get("kron_flux", np.nan))
+        except (TypeError, ValueError):
+            flux = np.nan
+        if np.isfinite(flux) and flux > 0 and -2.5 * np.log10(flux) + float(zeropoint_ab) < float(max_mag):
+            return True
+    return False
+
+
+def read_id_list(path) -> set:
+    """IDs from a file: an ECSV / table with an ``ID`` column, or one ID per line (``#`` comments)."""
+
+    if not path:
+        return set()
+    path = Path(path)
+    try:
+        from astropy.table import Table
+
+        t = Table.read(path, format="ascii.ecsv")
+        return {int(i) for i in t["ID"]}
+    except Exception:  # noqa: BLE001 - a plain list
+        out = set()
+        for line in path.read_text().splitlines():
+            line = line.split("#")[0].strip()
+            if line:
+                out.add(int(line.split()[0]))
+        return out
 
 
 _CACHE_PLANES = ("image", "err", "dq", "contam", "contam_err", "line")
@@ -426,6 +541,7 @@ def _init_worker(state: dict):
     from ..imaging.cutouts import Mosaics
 
     _STATE["mosaics"] = Mosaics(Path(state["output_dir"]).parent.parent)     # <group>/imaging/mosaics, if built
+    _STATE["frame_ids"] = read_id_list(getattr(state["config"], "frame_planes_ids_file", ""))
 
 
 class _UnsignedView:
@@ -575,6 +691,16 @@ def _load_frame(path: str) -> dict:
 def _worker(task: dict) -> list[dict]:
     _STATE["frames"], _STATE["rows"] = task["frames"], task["rows"]
     out_rows = []
+    config = _STATE["config"]
+    writer = None
+    if _STATE.get("storage") == "zarr":
+        from .store import BlockWriter
+
+        writer = BlockWriter(_STATE["store_dir"], f"r{_STATE['run_stamp']}_t{int(task.get('task_index', 0)):05d}",
+                             str(getattr(config, "frame_plane_dtype", "float32")),
+                             float(getattr(config, "store_block_mb", 512.0)) * 1e6,
+                             float(getattr(config, "frame_plane_quantize", 1000.0)),
+                             tuple(getattr(config, "frame_plane_float16", ()) or ()))
     with open(task["log_file"], "a", encoding="utf-8") as handle, contextlib.redirect_stdout(handle), \
             contextlib.redirect_stderr(handle), warnings.catch_warnings():
         warnings.simplefilter("ignore")
@@ -589,16 +715,23 @@ def _worker(task: dict) -> list[dict]:
                                      "notes": f"{len(frames['fits'])} frames"})
                     continue
                 hdul = _combine_2d_source(source_id, _STATE["rows"][source_id], frames, config)
-                from .spec2d import write_2d_product
+                keep = _STATE.get("force_frame_planes") or keep_frame_planes(
+                    source_id, _STATE["rows"][source_id], config, _STATE.get("zeropoint_ab", 26.435), _STATE.get("frame_ids"))
+                if writer is not None:
+                    writer.add(source_id, hdul, keep_exposures=keep)
+                else:
+                    from .spec2d import write_2d_product
 
-                write_2d_product(hdul, output, int(getattr(config, "product_format", 2)),
-                                 str(getattr(config, "sidecar_compression", "GZIP_2")))
+                    write_2d_product(hdul, output, int(getattr(config, "product_format", 2)),
+                                     str(getattr(config, "sidecar_compression", "GZIP_2")), keep_exposures=keep)
                 print(f"ID{source_id}: {len(frames['fits'])} frames in {time.time() - t0:.3f}s")
                 out_rows.append({"source_id": source_id, "output_file": str(output), "status": "completed",
                                  "notes": f"{len(frames['fits'])} frames coadded", **roll_row(hdul[0].header)})
             except Exception as exc:  # noqa: BLE001 - recorded per source
                 handle.write(traceback.format_exc())
                 out_rows.append({"source_id": source_id, "output_file": str(output), "status": "error", "notes": str(exc)})
+        if writer is not None:
+            writer.flush()
     return out_rows
 
 
@@ -617,18 +750,44 @@ def read_contam_spectra(path) -> dict:
 
 
 def own_source_model(source_id, source_row, frame, data, trace_model=None, sens=None, thumbs=None, zeropoint=None,
-                     sed_uncertainty=None):
-    """The source's own order-1 model exactly as the contamination step built it: ``((r0, c0, local) or None, eps2)``."""
+                     sed_uncertainty=None, sources=None):
+    """The source's own order-1 model exactly as the contamination step built it: ``((r0, c0, local) or None, eps2)``.
 
-    from .contamination import cross_sigma, morphology_kernel, source_model
+    With the run's :class:`contam_sources.ContamSources` (``sources``, else found beside the frame's prepared file)
+    the model uses its normalisation, spectrum, extended light and sky-oriented Gaussian width; a source the step did
+    not model (absent, or fainter than its magnitude limit) has no own model."""
+
+    from .contamination import cross_sigma, cross_sigma_frame, morphology_kernel, source_model
 
     trace_model = (trace_model or _STATE["trace_model"]).for_frame(frame.get("grism_file", ""))
-    sens = sens or _STATE["sensitivity"]
+    from .sensitivity import bind_frame
+
+    sens = bind_frame(sens or _STATE["sensitivity"], frame.get("grism_file", ""))      # the exposure's epoch set
     thumbs = _STATE.get("thumbs", {}) if thumbs is None else thumbs
     zp = float(_STATE.get("zeropoint_ab", 26.435) if zeropoint is None else zeropoint)
     sed = float(_STATE.get("sed_uncertainty", 0.2) if sed_uncertainty is None else sed_uncertainty)
     flux = float(source_row.get("kron_flux", np.nan))
     eps2 = float(relative_error2_of(flux, source_row.get("kron_fluxerr", np.nan), sed))
+    sources = sources if sources is not None else _sources_for(frame)
+    if sources is not None:
+        from .contam_sources import source_eps2
+
+        j = int(sources.index(int(source_id))[0])
+        if j < 0 or not (float(sources.mag[j]) < float(sources.meta.get("mag_limit", 99.0))):
+            return None, eps2
+        morph, coeffs, e2 = data.get("spectra", {}).get(int(source_id), (False, None, source_eps2(sources, j)))
+        jac = sky_orientation(data["header"], frame["x0"], frame["y0"], _frame_wcs(data))["jacobian"]
+        kernel = None
+        if morph and int(source_id) in thumbs:
+            kernel = morphology_kernel(sources.extended_thumb(j, thumbs[int(source_id)]), jac)
+        if sources.meta.get("theta_sky") and np.isfinite(float(source_row.get("theta_sky", np.nan))) and np.all(np.isfinite(jac)):
+            sigma = float(cross_sigma_frame(float(source_row.get("a", 0.0)), float(source_row.get("b", 0.0)),
+                                            float(source_row["theta_sky"]), np.asarray(jac, float),
+                                            float(sources.meta.get("pixscale_arcsec", 0.11))))
+        else:
+            sigma = float(cross_sigma(source_row.get("a", 0.0), source_row.get("b", 0.0), source_row.get("theta", 0.0)))
+        return source_model(trace_model, sens, frame["sca"], frame["x0"], frame["y0"], float(sources.mag[j]), sigma=sigma,
+                            kernel=kernel, coeffs=coeffs, sed=sources.spectrum(j)), e2
     if not np.isfinite(flux) or flux <= 0:
         return None, eps2
     morph, coeffs, e2 = data.get("spectra", {}).get(int(source_id), (False, None, eps2))
@@ -638,6 +797,17 @@ def own_source_model(source_id, source_row, frame, data, trace_model=None, sens=
     sigma = float(cross_sigma(source_row.get("a", 0.0), source_row.get("b", 0.0), source_row.get("theta", 0.0)))
     mag = -2.5 * np.log10(flux) + zp
     return source_model(trace_model, sens, frame["sca"], frame["x0"], frame["y0"], mag, sigma=sigma, kernel=kernel, coeffs=coeffs), e2
+
+
+def _sources_for(frame):
+    """The run's contamination-source table beside the frame's prepared file (None if absent / no file)."""
+
+    path = frame.get("grism_file")
+    if not path:
+        return None
+    from .contam_sources import load_sources, sources_path
+
+    return load_sources(sources_path(path))
 
 
 def own_model_rectified(source_id, source_row, frame, data, wave_table, aperture_len):
@@ -703,11 +873,15 @@ def position_sigma_pix(source_row, floor_pix: float = 0.0) -> float:
 
 
 def _extract_source_frames(source_id: str) -> dict:
+    from .sensitivity import bind_frame
+
     config = _STATE["config"]
     sens = _STATE["sensitivity"]
     source_row = _STATE["rows"][source_id]
     sigma_pos = position_sigma_pix(source_row, float(_STATE.get("astrometry_sigma_pix", 0.0)))
     fits_list, paths, scas, meta = [], [], [], []
+    cont_cfg = _STATE.get("continuum_cfg") or {}
+    masked, deferred = stack_mask_enabled(cont_cfg), []
     for frame in _STATE["frames"][source_id]:
         data = _load_frame(frame["grism_file"])
         trace_model = _STATE["trace_model"].for_frame(frame["grism_file"])     # + this exposure's pointing offset
@@ -725,7 +899,12 @@ def _extract_source_frames(source_id: str) -> dict:
                 continue
             raise
         wl = np.asarray(hdul["WAVE"].data["wavelength"], dtype=float)
-        sens_values = sens(frame["sca"], wl)
+        fsens = bind_frame(sens, frame["grism_file"])        # the exposure's epoch set (sensitivity.epochs)
+        if getattr(fsens, "position_term", None):                              # (1 + p(x, y)): source column, trace row at each wavelength
+            o = np.argsort(wavs)
+            sens_values = fsens(frame["sca"], wl, x=frame["x0"], y=frame["y0"] + np.interp(wl, wavs[o], dys[o]))
+        else:
+            sens_values = fsens(frame["sca"], wl)
         if data["contam"] is not None:
             own, eps2 = own_model_rectified(source_id, source_row, frame, data, hdul["WAVE"].data, hdul["CONTAM2D"].data.shape[0])
             # not clipped at 0: a background-matched model is negative where the background step removed more
@@ -734,7 +913,10 @@ def _extract_source_frames(source_id: str) -> dict:
                 own_var = eps2 * np.asarray(own).T ** 2
                 hdul["CONTAMERR2D"].data = np.sqrt(np.clip(hdul["CONTAMERR2D"].data.astype(float) ** 2 - own_var, 0.0, None)).astype(np.float32)
         refilter = (_STATE.get("continuum_cfg") or {}) if data["line"] is None else None
-        apply_sensitivity(hdul, sens_values, float(config.flux_scale), continuum=refilter)
+        # with the stack line mask, every exposure is filtered after all are calibrated (below)
+        apply_sensitivity(hdul, sens_values, float(config.flux_scale), continuum=None if (refilter is not None and masked) else refilter)
+        if refilter is not None and masked:
+            deferred.append(len(fits_list))
         _add_wavelength_errors(hdul, trace_model.sigma_dy(frame["sca"]), sigma_pos,
                                jac=trace_jacobian(trace_model, frame["sca"], frame["x0"], frame["y0"], wl))
         fits_list.append(hdul)
@@ -742,7 +924,14 @@ def _extract_source_frames(source_id: str) -> dict:
         scas.append(frame["sca"])
         roll = _STATE.get("frame_info", {}).get(frame["grism_file"], {}).get("roll", data["header"].get("RG_ROLL", np.nan))
         meta.append({"roll": float(roll), **sky_orientation(data["header"], frame["x0"], frame["y0"], _frame_wcs(data))})
-    return {"fits": fits_list, "paths": paths, "scas": scas, "meta": meta}
+    line_mask = None
+    if deferred:
+        # item 1: find the lines in the stack of all exposures (where they are significant) and in-paint them before
+        # each exposure's running median
+        line_mask = source_line_mask([fits_list[i] for i in deferred], cont_cfg, source_id)
+        for i in deferred:
+            filter_line2d(fits_list[i], cont_cfg, line_mask["intervals"])
+    return {"fits": fits_list, "paths": paths, "scas": scas, "meta": meta, "line_mask": line_mask}
 
 
 def sky_orientation(header, x0: float, y0: float, wcs=None) -> dict:
@@ -993,6 +1182,7 @@ def _combine_2d_source(source_id, source_row, frames, config):
     from .rollcheck import roll_consistency
 
     line_check, roll_summary = roll_consistency(frames["fits"], getattr(config, "roll_check", None), groups=groups)
+    linechk = _line_check_hdu(source_id, frames, config)
 
     from .background import SCATTERED_LIGHT
 
@@ -1083,6 +1273,8 @@ def _combine_2d_source(source_id, source_row, frames, config):
     hdus.extend(direct_cutout_hdus(source_row, frames, meta, groups if extended else [],
                                    _STATE.get("mosaics") if "_STATE" in globals() else None,
                                    int(config.trace_aperture_pix), half=int(getattr(config, "direct_cutout_half", 25))))
+    if linechk is not None:
+        hdus.append(linechk)
     frame_hdus = []
     if save_frames:
         keep = None if extended else (*tuple(getattr(config, "compact_frame_planes", ("LINE2D", "WHT2D", "DQ2D"))), "WAVE")
@@ -1093,6 +1285,39 @@ def _combine_2d_source(source_id, source_row, frames, config):
     hdus.extend(roll_hdus)
     hdus.extend(h for h in frame_hdus if not h.name.startswith(small))
     return fits.HDUList(hdus)
+
+
+def _line_check_hdu(source_id, frames, config):
+    """``LINECHK`` (:func:`romanxyz.grism.linevet.linechk_hdu`): the single-detector and contamination-blob checks
+    of every line of the stack (the line mask's detections), on the exposures' filtered planes; None when off."""
+
+    from .linevet import CHECK_DEFAULTS, line_checks, linechk_hdu
+
+    c = {**CHECK_DEFAULTS, **(getattr(config, "line_check", None) or {})}
+    if not c.get("enabled", True) or not frames["fits"]:
+        return None
+    lm = frames.get("line_mask")
+    try:
+        if lm is None:          # no stack mask in the filter: detect the stack lines for the checks only
+            cont = dict((_STATE.get("continuum_cfg") if "_STATE" in globals() else None) or {})
+            lm = source_line_mask(frames["fits"], {**cont, "stack_mask": True, "mask_redshifts": None}, source_id)
+        lines = [d for d in lm["lines"] if d.get("kind") == "det"]
+        exps = []
+        for hdul, sca in zip(frames["fits"], frames["scas"]):
+            W = np.asarray(hdul["WHT2D"].data, float)
+            with np.errstate(divide="ignore"):
+                var = np.where(W > 0, 1.0 / W, np.nan)
+            exps.append({"wave_A": np.asarray(hdul["WAVE"].data["wavelength"], float) * 1e4,
+                         "L": np.asarray(hdul["LINE2D"].data, float), "var": var,
+                         "C": np.asarray(hdul["CONTAM2D"].data, float) if "CONTAM2D" in hdul else None, "sca": int(sca)})
+        rows = line_checks(exps, lines, c)
+        for r, d in zip(rows, lines):
+            r.update(snr_stack=d["snr"], kind=d["kind"])
+        rows += [{"center_A": d["center_A"], "snr_stack": np.nan, "kind": d["kind"]} for d in lm["lines"] if d.get("kind") != "det"]
+        return linechk_hdu(rows, lm)
+    except Exception:  # noqa: BLE001 - a failed check is no check, never a failed extraction
+        traceback.print_exc()
+        return None
 
 
 def _circular_mean(deg) -> float:

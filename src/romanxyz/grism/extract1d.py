@@ -289,7 +289,7 @@ def weighted_sum(planes: dict, weights: np.ndarray, var: np.ndarray, covx: np.nd
 
 
 def extract_1d_spectrum(spec2d_path, output_path=None, aperture: int = 2, recenter: bool = True, recenter_max: float = 3.0,
-                        min_valid_pixels: int = 150, optimal: bool = True, profile: str = "direct"):
+                        min_valid_pixels: int = 150, optimal: bool = True, profile: str = "direct", return_table: bool = False):
     """Write the boxcar (and optimal) 1-D spectrum of a ``spec_2d_*_comb.fits`` product.
 
     ``profile`` (optimal weights): ``direct`` -- the direct-image profile (``ALIGN_<band>``; with two or more bands
@@ -299,15 +299,17 @@ def extract_1d_spectrum(spec2d_path, output_path=None, aperture: int = 2, recent
     first negative row, so they are narrower than the source and bias the flux low (test bed: line fluxes 0.75 of the
     truth with ``auto`` vs 0.82 with ``direct``, at lower scatter).
 
-    Returns the output path, or ``None`` when fewer than ``min_valid_pixels``
-    wavelength bins carry data.
+    Returns the output path (``return_table``: the Table instead, nothing written -- the run store), or ``None``
+    when fewer than ``min_valid_pixels`` wavelength bins carry data.
     """
 
     from astropy.io import ascii, fits
     from astropy.table import Table
 
+    from .spec2d import open_2d
+
     spec2d_path = Path(spec2d_path)
-    with fits.open(spec2d_path) as hdul:
+    with open_2d(spec2d_path) as hdul:
         spec2d = np.asarray(hdul["SPEC2D"].data, dtype=float)
         line2d = np.asarray(hdul["LINE2D"].data, dtype=float)
         contam2d = np.asarray(hdul["CONTAM2D"].data, dtype=float) if "CONTAM2D" in hdul else np.zeros_like(line2d)
@@ -403,6 +405,8 @@ def extract_1d_spectrum(spec2d_path, output_path=None, aperture: int = 2, recent
         f"Produced with RomanXYZ {__version__}: Roman eXtraction by YZ, {time.strftime('%Y-%m-%d')}",
         "-" * 70,
     ])
+    if return_table:
+        return table
     if output_path is None:
         output_path = spec2d_path.with_name(spec2d_path.name.replace("spec_2d", "spec_1d").replace(".fits", ".dat"))
     output_path = Path(output_path)
@@ -416,6 +420,13 @@ def read_1d_spectrum(path):
 
     from astropy.io import ascii
 
+    path = Path(path)
+    if not path.exists():                    # 1-D run store (grism.extraction.storage: zarr) of the file's directory
+        from .store import store_1d
+
+        st = store_1d(path.parent)
+        if st is not None and path.name in st:
+            return st.read(path.name)
     return ascii.read(path, format="commented_header")
 
 

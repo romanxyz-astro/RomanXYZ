@@ -40,6 +40,28 @@ at z_best: what the line the selections measure is), ``p_best`` (posterior of th
 ``p_second``, ``p_cal`` (calibrated P(correct), isotonic map of p_best from ``calib``; NaN without), ``z_grade`` (A:
 p >= 0.8, B: p >= 0.5, both with contam_frac <= 0.3; C), ``z_ls``, ``anchor_ls``, ``z_lineid`` (the unweighted
 line-ID z), ``z_conflict`` (|z_best - z_ls| > conflict_tol (1 + z_ls)), ``ln_photz_best``, ``ln_magsize_best``.
+
+Grades (:func:`assign_grades`; next round, 2026-12-13).  ``z_grade_raw`` is the p-threshold grade; ``z_grade`` applies
+the demotions, each recorded in ``grade_flags`` (comma-separated; flags, so nothing is thrown away):
+
+* ``conflict``: z_conflict -> C (the line ID and the line search disagree: ~55% pure in EDF-N grade A, 2% in FLO);
+* ``oii_highz``: a single-line [OII] identification (anchor OII3727, <= 1 line) at z_best > ``demote_oii_zmin`` -> C
+  (a lone line read as [OII] at z 3-3.8: 0/12 right against NIRSpec / DESI / Euclid);
+* line-search flags of the rank-1 line: each of ``demote_columns`` that is True -> C (the zeroth-order hits ``order0``
+  and ``order0_ext`` -- the extraction's external veto --, ``single_sca``: seen on one detector only, ``contam_blob``: a
+  compact contamination residual); each of ``flag_columns`` that is True is only recorded (``order0_nearby``,
+  ``order0_unchecked``: the culprit's position is off the imaging, ~95% of such lines are real; ``line_cont_offset``:
+  the line is off its continuum).  Absent columns are ignored;
+* ``few_exp``: fewer than ``min_exp_A`` extracted exposures (``n_exp``: ``n_frames`` of extract2d/roll_check.ecsv or
+  ``nexp_table``) -> grade A becomes B;
+* ``transfer``: the p_cal map is not the field's own and ``transfer_max_grade`` is B -> grade A becomes B.
+
+``p_cal`` is calibrated per field (:func:`field_calibration`): with ``calib_refs`` (spectroscopic references) and at
+least ``calib_min_ref`` of them on line-ID sources that survive the demotions, an isotonic P(correct | p_best) is fitted
+on the field itself (correct: |dz| < ``calib_tol`` (1 + z_ref); a reference of purity pi < 1 counts 1/pi per agreement,
+so an impure reference such as the Euclid wide SPE does not drag the map down) and written to
+``<post>/calib_zbest_field.json``; otherwise the ``calib`` map (a donor field's) is transferred.  ``calibration_source``
+says which: ``field:<refs>(N)``, ``transfer:<file>`` or ``none``.
 """
 
 from __future__ import annotations
@@ -67,7 +89,22 @@ ZBEST_DEFAULTS = {
     "grade_p": [0.8, 0.5],
     "max_contam": 0.3,
     "catalog": None,             # direct catalog with ID, mag_ab, flux_radius (default <group>/imaging/catalogs/direct_catalog.ecsv)
+    # grade demotions (assign_grades)
+    "demote_conflict": True,     # z_conflict -> C
+    "demote_oii_zmin": 3.0,      # single-line [OII] at z_best > this -> C (None / inf: off)
+    "demote_columns": ["order0", "order0_ext", "single_sca", "contam_blob"],   # rank-1 line flags -> C (absent: ignored)
+    "flag_columns": ["order0_nearby", "order0_unchecked", "line_cont_offset"],  # rank-1 line flags recorded only
+    "min_exp_A": 3,              # grade A needs >= this many extracted exposures, else B (0: off)
+    "nexp_table": None,          # table with ID, n_frames (or n_exp); None: <group>/grism/extract2d/roll_check.ecsv
+    # per-field calibration (field_calibration)
+    "calib_refs": [],            # list of {path, name, purity, z_col, ra_col, dec_col, radius_arcsec, where: {col: [lo, hi]}}
+    "calib_min_ref": 100,        # >= this many usable references: the field's own map; else `calib` is transferred
+    "calib_tol": 0.02,           # correct: |z_best - z_ref| < calib_tol (1 + z_ref)
+    "transfer_max_grade": "A",   # best grade allowed under a transferred map ("B": no grade A without own references)
 }
+
+#: Demotion flags (``grade_flags``) that send a redshift to grade C.
+DEMOTE_TO_C = ("conflict", "oii_highz")
 
 #: Rest wavelengths (A) used to re-identify the line-search line at z_best (the line-search names).
 LINE_REST = {
@@ -360,11 +397,12 @@ def fit_isotonic(p, correct) -> dict:
 
     p, y = np.asarray(p, float), np.asarray(correct, float)
     ok = np.isfinite(p)
-    o = np.argsort(p[ok], kind="stable")
-    x, y = p[ok][o], y[ok][o]
+    # tied p (posteriors saturate at 1) form one point: otherwise blocks at the same p make the map ill-defined
+    x, inv, cnt = np.unique(p[ok], return_inverse=True, return_counts=True)
+    ysum = np.bincount(inv, weights=y[ok], minlength=x.size)
     vals, wts, sums = [], [], []
-    for xi, yi in zip(x, y):
-        vals.append(yi), wts.append(1.0), sums.append(xi)
+    for xi, ys, ci in zip(x, ysum, cnt):
+        vals.append(ys / ci), wts.append(float(ci)), sums.append(xi * ci)
         while len(vals) > 1 and vals[-2] >= vals[-1]:
             w = wts[-2] + wts[-1]
             v = (vals[-2] * wts[-2] + vals[-1] * wts[-1]) / w
@@ -372,6 +410,241 @@ def fit_isotonic(p, correct) -> dict:
     centers = [sm / w for sm, w in zip(sums, wts)]
     return {"p": [float(c) for c in centers], "p_cal": [float(v) for v in vals], "n_block": [int(w) for w in wts],
             "n": int(ok.sum())}
+
+
+# ----------------------------------------------------------------------------- grades: demotions + per-field calibration
+def _col(t, name, default, dtype=float):
+    if name not in t.colnames:
+        return np.full(len(t), default, dtype=dtype)
+    c = t[name]
+    if hasattr(c, "filled"):
+        c = c.filled(default)
+    return np.asarray(c).astype(dtype)
+
+
+def grade_flags(t, cfg: dict | None = None, line_flags: dict | None = None, nexp: dict | None = None) -> np.ndarray:
+    """Comma-separated demotion flags per row of a ``redshifts_best`` table (module docstring): ``conflict``,
+    ``oii_highz``, the rank-1 line flags (``line_flags``: {ID: [column, ...]} from :func:`grade_inputs`), ``few_exp``
+    (``nexp``: {ID: extracted exposures}; sources without an entry are not flagged)."""
+
+    c = {**ZBEST_DEFAULTS, **(cfg or {})}
+    ids = _col(t, "ID", -1, int)
+    flags = [[] for _ in ids]
+    if c["demote_conflict"]:
+        for k in np.flatnonzero(_col(t, "z_conflict", False, bool)):
+            flags[k].append("conflict")
+    zmin = c["demote_oii_zmin"]
+    if zmin is not None and np.isfinite(float(zmin)):
+        oii = ((_col(t, "anchor_best", "", str) == "OII3727") & (_col(t, "n_lines_best", 0, int) <= 1)
+               & (_col(t, "z_best", np.nan) > float(zmin)))
+        for k in np.flatnonzero(oii):
+            flags[k].append("oii_highz")
+    if line_flags:
+        for k, i in enumerate(ids):
+            flags[k].extend(line_flags.get(int(i), []))
+    if nexp and int(c["min_exp_A"] or 0) > 0:
+        for k, i in enumerate(ids):
+            n = nexp.get(int(i))
+            if n is not None and n < int(c["min_exp_A"]):
+                flags[k].append("few_exp")
+    return np.array([",".join(f) for f in flags], dtype="U160")
+
+
+def _read_table(path):
+    from astropy.table import Table
+
+    p = str(path)
+    return Table.read(p, format="ascii.ecsv") if p.endswith(".ecsv") else Table.read(p, hdu=1) if p.endswith((".fits", ".fit")) else Table.read(p)
+
+
+def match_references(refs_cfg, catalog=None):
+    """Spectroscopic references of a field -> Table ``ID``, ``z_ref``, ``ref`` (name), ``purity``; one row per ID, the
+    earlier entry of ``refs_cfg`` winning.  Each entry: ``path`` (ecsv / fits); ``name``; ``purity`` (fraction of the
+    reference redshifts that are right, default 1); ``z_col`` (default ``z_ref``); either an ``ID`` column (``id_col``)
+    or sky positions (``ra_col`` / ``dec_col``, default RA/DEC, matched to ``catalog`` within ``radius_arcsec``, default
+    0.4); ``where``: {column: [lo, hi]} inclusive ranges (e.g. Euclid SPE ``spe_rank: [0, 0]``, ``spe_z_prob: [0.99, 1]``)."""
+
+    from astropy.table import Table
+
+    rows = {}
+    for e in refs_cfg or []:
+        e = dict(e)
+        r = _read_table(e["path"])
+        keep = np.ones(len(r), bool)
+        for col, (lo, hi) in (e.get("where") or {}).items():
+            v = np.asarray(r[col], float)
+            keep &= (v >= float(lo)) & (v <= float(hi))
+        r = r[keep]
+        z = np.asarray(r[e.get("z_col", "z_ref")], float)
+        idc = e.get("id_col", "ID")
+        if idc in r.colnames and not e.get("ra_col"):
+            ids = np.asarray(r[idc], int)
+            ok = np.ones(len(r), bool)
+        else:
+            if catalog is None:
+                raise ValueError(f"reference {e.get('name', e['path'])}: no ID column and no catalog to match positions")
+            from astropy.coordinates import SkyCoord
+            import astropy.units as u
+
+            cc = SkyCoord(np.asarray(catalog["RA"], float) * u.deg, np.asarray(catalog["DEC"], float) * u.deg)
+            rc = SkyCoord(np.asarray(r[e.get("ra_col", "RA")], float) * u.deg, np.asarray(r[e.get("dec_col", "DEC")], float) * u.deg)
+            i, s, _ = rc.match_to_catalog_sky(cc)
+            ok = s.arcsec < float(e.get("radius_arcsec", 0.4))
+            ids = np.asarray(catalog["ID"], int)[i]
+        name, pur = str(e.get("name", Path(e["path"]).stem)), float(e.get("purity", 1.0))
+        for sid, zz, good in zip(ids, z, ok):
+            if good and np.isfinite(zz) and int(sid) not in rows:
+                rows[int(sid)] = (int(sid), float(zz), name, pur)
+    v = list(rows.values())
+    return Table(rows=v or None, names=("ID", "z_ref", "ref", "purity"), dtype=(int, float, "U32", float))
+
+
+def field_calibration(t, refs, cfg: dict | None = None, flags=None, transfer: dict | None = None,
+                      transfer_name: str = "") -> tuple[dict | None, str]:
+    """``(calib, calibration_source)``: the field's own isotonic P(correct | p_best) fitted on the line-ID sources with
+    a reference (``refs``: :func:`match_references`) that no demotion sends to C (``flags``: :func:`grade_flags`), when
+    there are at least ``calib_min_ref`` of them -- an agreement with a reference of purity pi counts 1/pi, the map is
+    capped at 1; else the ``transfer`` map (``transfer:<name>``), else none."""
+
+    c = {**ZBEST_DEFAULTS, **(cfg or {})}
+    n_use = 0
+    if refs is not None and len(refs):
+        rd = {int(i): (float(z), float(p), str(n)) for i, z, p, n in zip(refs["ID"], refs["z_ref"], refs["purity"], refs["ref"])}
+        ids = _col(t, "ID", -1, int)
+        fl = flags if flags is not None else grade_flags(t, c)
+        demote = set(DEMOTE_TO_C) | set(c["demote_columns"] or [])
+        hard = np.array([any(f in demote for f in s.split(",")) for s in fl])
+        use = ((_col(t, "z_best_src", "", str) == "lineid") & np.isfinite(_col(t, "p_best", np.nan)) & ~hard
+               & np.array([int(i) in rd for i in ids]))
+        n_use = int(use.sum())
+        if n_use >= int(c["calib_min_ref"]):
+            zr = np.array([rd[int(i)][0] for i in ids[use]])
+            pur = np.array([rd[int(i)][1] for i in ids[use]])
+            ok = np.abs(_col(t, "z_best", np.nan)[use] - zr) / (1 + zr) < float(c["calib_tol"])
+            cal = fit_isotonic(_col(t, "p_best", np.nan)[use], ok / np.clip(pur, 1e-3, 1.0))
+            cal["p_cal"] = [min(1.0, v) for v in cal["p_cal"]]
+            names = sorted({rd[int(i)][2] for i in ids[use]})
+            cal.update(source="field", refs=names, n_ref=n_use, tol=float(c["calib_tol"]),
+                       raw_correct_frac=float(np.mean(ok)))
+            return cal, f"field:{'+'.join(names)}({n_use})"
+    if transfer:
+        return transfer, f"transfer:{transfer_name or 'calib'}"
+    return None, "none"
+
+
+def assign_grades(t, cfg: dict | None = None, calib: dict | None = None, calibration_source: str = "none",
+                  line_flags: dict | None = None, nexp: dict | None = None, flags=None):
+    """Add ``p_cal``, ``z_grade_raw``, ``grade_flags``, ``z_grade``, ``calibration_source`` (and ``n_exp`` when ``nexp``
+    is given) to a ``redshifts_best`` table, in place (module docstring)."""
+
+    c = {**ZBEST_DEFAULTS, **(cfg or {})}
+    fl = flags if flags is not None else grade_flags(t, c, line_flags, nexp)
+    if nexp is not None:
+        t["n_exp"] = np.array([nexp.get(int(i), -1) for i in t["ID"]], int)
+    t["p_cal"] = calibrate(_col(t, "p_best", np.nan), calib)
+    pg = np.where(np.isfinite(t["p_cal"]), t["p_cal"], _col(t, "p_best", np.nan))
+    raw = np.array([grade(p, cf, c["grade_p"], float(c["max_contam"])) if s == "lineid" else "C"
+                    for p, cf, s in zip(pg, _col(t, "contam_frac", np.nan), _col(t, "z_best_src", "", str))], dtype="U1")
+    transfer_cap = calibration_source.startswith("transfer") and str(c["transfer_max_grade"]).upper() == "B"
+    g = raw.copy()
+    fl = [s for s in fl]
+    demote = set(DEMOTE_TO_C) | set(c["demote_columns"] or [])
+    for k, s in enumerate(fl):
+        f = s.split(",") if s else []
+        if any(x in demote for x in f):
+            g[k] = "C"
+        elif g[k] == "A" and "few_exp" in f:
+            g[k] = "B"
+        if transfer_cap and raw[k] == "A":
+            fl[k] = ",".join(f + ["transfer"])
+            if g[k] == "A":
+                g[k] = "B"
+    t["z_grade_raw"] = raw
+    t["grade_flags"] = np.array(fl, dtype="U160")
+    t["z_grade"] = g
+    t["calibration_source"] = np.full(len(t), calibration_source, dtype=f"U{max(8, len(calibration_source))}")
+    t.meta["z_grade"] = (f"A: p >= {c['grade_p'][0]}, B: p >= {c['grade_p'][1]} (p_cal if calibrated, else p_best), contam_frac <= "
+                         f"{c['max_contam']}; line_search fallback: C; then demotions (grade_flags): "
+                         f"{'conflict, ' if c['demote_conflict'] else ''}oii_highz (single-line [OII] z > {c['demote_oii_zmin']}), "
+                         f"{', '.join(c['demote_columns'] or [])} -> C; few_exp (< {c['min_exp_A']} exposures) A -> B; "
+                         f"recorded only: {', '.join(c['flag_columns'] or [])}"
+                         + ("; transfer: A -> B" if transfer_cap else ""))
+    t.meta["calibration_source"] = calibration_source
+    return t
+
+
+def grade_inputs(root, cfg: dict | None = None, best=None) -> tuple[dict, dict | None]:
+    """``(line_flags, nexp)`` for :func:`grade_flags` from a group: ``line_flags`` {ID: [column, ...]}, the
+    ``demote_columns`` / ``flag_columns`` set on the source's line-search rank-1 line (``best``: the rank-1 rows, read
+    from the line candidates if None); ``nexp`` {ID: n} from
+    ``nexp_table`` or ``<root>/grism/extract2d/roll_check.ecsv`` (None if absent)."""
+
+    from astropy.table import Table
+
+    c = {**ZBEST_DEFAULTS, **(cfg or {})}
+    root = Path(root)
+    if best is None:
+        lc = root / "grism" / "line_search" / "line_candidates.ecsv"
+        if lc.exists():
+            from ..grism.line_search import best_per_source
+
+            best = best_per_source(Table.read(lc, format="ascii.ecsv"))
+    line_flags = {}
+    cols = [k for k in list(c["demote_columns"] or []) + list(c["flag_columns"] or []) if best is not None and k in best.colnames]
+    for k in cols:
+        for i in np.asarray(best["ID"], int)[_col(best, k, False, bool)]:
+            line_flags.setdefault(int(i), []).append(k)
+    p = Path(c["nexp_table"]) if c["nexp_table"] else root / "grism" / "extract2d" / "roll_check.ecsv"
+    nexp = None
+    if p.exists():
+        n = _read_table(p)
+        col = "n_frames" if "n_frames" in n.colnames else "n_exp"
+        nexp = {int(i): int(v) for i, v in zip(n["ID"], n[col])}
+    return line_flags, nexp
+
+
+def _calibrate_field(t, root, c, flags, catalog=None):
+    """The calibration of a ``redshifts_best`` table (:func:`field_calibration`) from the config; writes the field's
+    own map to ``calib_out`` when one is fitted."""
+
+    transfer = json.loads(Path(c["calib"]).read_text()) if c["calib"] and Path(c["calib"]).exists() else None
+    refs = None
+    if c["calib_refs"]:
+        if catalog is None and any(not dict(e).get("id_col") and "ID" not in _read_table(dict(e)["path"]).colnames
+                                   for e in c["calib_refs"]):
+            from astropy.table import Table
+
+            catalog = Table.read(c["catalog"] or Path(root) / "imaging" / "catalogs" / "direct_catalog.ecsv", format="ascii.ecsv")
+        refs = match_references(c["calib_refs"], catalog)
+    return field_calibration(t, refs, c, flags, transfer, Path(c["calib"]).name if c["calib"] else "")
+
+
+def regrade(root, post_dir, cfg: dict | None = None, out=None) -> Path:
+    """Re-grade an existing ``<post_dir>/redshifts_best.ecsv`` (z_best unchanged): demotions and the per-field
+    calibration of :func:`assign_grades`; written to ``out`` (default: in place) with the field map next to it
+    (``calib_zbest_field.json``) when one is fitted.  Inputs are only read."""
+
+    from astropy.table import Table
+
+    c = {**ZBEST_DEFAULTS, **(cfg or {})}
+    post_dir = Path(post_dir)
+    t = Table.read(post_dir / "redshifts_best.ecsv", format="ascii.ecsv")
+    for k in ("z_grade", "p_cal"):
+        if k in t.colnames and f"{k}_prev" not in t.colnames:
+            t[f"{k}_prev"] = t[k]
+    for k in ("z_grade", "p_cal", "z_grade_raw", "grade_flags", "calibration_source", "n_exp"):
+        if k in t.colnames:
+            t.remove_column(k)
+    line_flags, nexp = grade_inputs(root, c)
+    flags = grade_flags(t, c, line_flags, nexp)
+    calib, src = _calibrate_field(t, root, c, flags)
+    assign_grades(t, c, calib, src, line_flags, nexp, flags)
+    out = Path(out) if out else post_dir / "redshifts_best.ecsv"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    if calib is not None and src.startswith("field"):
+        (out.parent / "calib_zbest_field.json").write_text(json.dumps(calib, indent=1))
+    t.write(out, format="ascii.ecsv", overwrite=True)
+    return out
 
 
 def run_zbest(root, post_dir, cfg: dict | None = None, pz_path=None) -> Path:
@@ -386,6 +659,7 @@ def run_zbest(root, post_dir, cfg: dict | None = None, pz_path=None) -> Path:
     modes = modes_by_id(Table.read(post_dir / "redshifts_lineid_modes.ecsv", format="ascii.ecsv"))
     lc_path = root / "grism" / "line_search" / "line_candidates.ecsv"
     ls = {}
+    best = None
     if lc_path.exists():
         best = best_per_source(Table.read(lc_path, format="ascii.ecsv"))
         for r in best:
@@ -412,7 +686,6 @@ def run_zbest(root, post_dir, cfg: dict | None = None, pz_path=None) -> Path:
         elif pzs:
             msp = MagSizePrior.build(pzs, mag, r50)
             msp.save(post_dir / "zprior_magsize.npz")
-    calib = json.loads(Path(c["calib"]).read_text()) if c["calib"] and Path(c["calib"]).exists() else None
     rows = []
     for sid in sorted(set(modes) | set(ls)):
         r = adopt(modes.get(sid), ls.get(sid), pzs.get(sid), (msp, mag.get(sid, np.nan), r50.get(sid, np.nan)) if msp else None,
@@ -435,10 +708,12 @@ def run_zbest(root, post_dir, cfg: dict | None = None, pz_path=None) -> Path:
                      float, float, float, int, bool, float])
     if art is not None:              # direct-image artefact flag (1 dot, 2 string, 4 streak): a flag, never a cut
         t["artifact_flag"] = np.array([art.get(int(i), 0) for i in t["ID"]], int)
-    t["p_cal"] = calibrate(t["p_best"], calib)
-    pg = np.where(np.isfinite(t["p_cal"]), t["p_cal"], t["p_best"])
-    t["z_grade"] = [grade(p, cf, c["grade_p"], float(c["max_contam"])) if s == "lineid" else "C"
-                    for p, cf, s in zip(pg, t["contam_frac"], t["z_best_src"])]
+    line_flags, nexp = grade_inputs(root, c, best)
+    flags = grade_flags(t, c, line_flags, nexp)
+    calib, calib_src = _calibrate_field(t, root, c, flags, cat)
+    assign_grades(t, c, calib, calib_src, line_flags, nexp, flags)
+    if calib is not None and calib_src.startswith("field"):
+        (post_dir / "calib_zbest_field.json").write_text(json.dumps(calib, indent=1))
     t.meta.update({
         "description": "adopted redshift per source (romanxyz.post.zbest): line-ID modes x photo-z^w_pz x p(z|mag,r50)^w_ms "
                        "x exp(ls_bonus) if the mode is the line-search rank-1 z; line-search z where the line ID has none",
@@ -448,8 +723,6 @@ def run_zbest(root, post_dir, cfg: dict | None = None, pz_path=None) -> Path:
         "require_peaks_snr": float(c["require_peaks_snr"]), "require_peaks_dln": float(c["require_peaks_dln"]),
         "conflict_tol": float(c["conflict_tol"]),
         "calib": str(c["calib"] or ""),
-        "z_grade": f"A: p >= {c['grade_p'][0]}, B: p >= {c['grade_p'][1]} (p_cal if calibrated, else p_best), "
-                   f"contam_frac <= {c['max_contam']}; line_search fallback: C",
     })
     path = post_dir / "redshifts_best.ecsv"
     t.write(path, format="ascii.ecsv", overwrite=True)
@@ -508,8 +781,11 @@ def apply_zbest(t, zb: dict | None, warn=print):
                 cols["p_zbest"][k], cols["p_cal"][k] = float(r["p_best"]), float(r["p_cal"])
                 cols["anchor_zbest"][k] = str(r["anchor_best"])
             cols["z_conflict"][k] = bool(abs(z[k] - t["z_ls"][k]) / (1 + t["z_ls"][k]) > 0.02)
-            if "artifact_flag" in (r.colnames if hasattr(r, "colnames") else r):
+            keys = r.colnames if hasattr(r, "colnames") else r
+            if "artifact_flag" in keys:
                 cols.setdefault("artifact_flag", np.zeros(n, int))[k] = int(r["artifact_flag"])
+            if "grade_flags" in keys:       # demotions of z_grade (assign_grades)
+                cols.setdefault("grade_flags", np.full(n, "", "U160"))[k] = ("" if np.ma.is_masked(r["grade_flags"]) else str(r["grade_flags"])) if src == "lineid" else ""
     t["z"], t["anchor"] = z, anchor
     for c, v in cols.items():
         t[c] = v

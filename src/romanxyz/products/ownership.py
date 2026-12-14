@@ -26,6 +26,8 @@ from astropy.io import fits
 from astropy.table import Table
 
 from ..grism.extract2d import frame_count, frame_hdu, frame_header, frame_indices
+from ..grism.spec2d import open_2d
+from ..grism.store import exists_1d
 from ..post.lines import REST_LINES
 
 #: anchor -> partners checked at the redshift the line implies (REST_LINES names)
@@ -61,7 +63,7 @@ def candidate_owners(spec2d_path, center_A: float, index: dict, radius_pix: floa
 
     found = {}
     n_exp = 0
-    with fits.open(spec2d_path, memmap=True, lazy_load_hdus=True) as h:   # only the headers and WAVE-k tables are read
+    with open_2d(spec2d_path) as h:   # only the headers and WAVE-k tables are read
         for k in range(frame_count(h)):
             wave = frame_hdu(h, "WAVE", k)
             if wave is None:
@@ -137,7 +139,7 @@ def _assess(task):
         best = (-1, None, np.nan)
         for c, lam_c in plausible:
             p = ext1d / spec1d.name.replace(f"_ID{sid}_", f"_ID{c}_")
-            n, anchor, z = partner_score(p, lam_c) if p.exists() else (-1, "", np.nan)
+            n, anchor, z = partner_score(p, lam_c) if exists_1d(p) else (-1, "", np.nan)
             if n > best[0]:
                 best = (n, c, z)
         if best[0] >= cfg["min_score"] and best[0] > cfg["margin"] * max(s_self, 0.0):
@@ -165,7 +167,7 @@ def line_ownership(group: Path, emitters: Table, trace_cfg: dict, catalog: Table
         return t
     frames = set()
     for r in t:
-        with fits.open(spec2d_of(group, r["file"]), memmap=True, lazy_load_hdus=True) as h:
+        with open_2d(spec2d_of(group, r["file"])) as h:
             frames |= {frame_header(h, k).get("DATAPATH") for k in frame_indices(h) if frame_header(h, k) is not None}
     lists = [p for p in sorted((group / "grism/source_lists").glob("*_sources.ecsv"))
              if p.name.replace("_sources.ecsv", "_prep.fits") in frames]

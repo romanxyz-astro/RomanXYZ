@@ -16,9 +16,15 @@ Steps, each resumable:
                 source lists (several bands: detected in one, photometry of all).
 ``mosaic``      one north-up mosaic per band at the native pixel scale from
                 every exposure of the group (:mod:`.mosaic`); the source of the
-                direct-image cut-outs in the 2-D products and plots.
+                direct-image cut-outs in the 2-D products and plots.  ``mosaic.zp``:
+                per-exposure zero-point normalisation + measured terms (:mod:`.zpterms`).
+``deepcat``     (next round, ``imaging.deep_catalog``) the group catalogue from one deep
+                multi-band detection stack on the mosaic grid with forced photometry in
+                every band (:mod:`.deepcat`); with ``replace_direct`` it writes
+                ``direct_catalog.ecsv`` + thumbnails, and step ``all`` then skips the
+                single-exposure ``catalog`` / ``catalog-mosaic`` steps.
 
-Detection runs on the single exposures (merged on the sky), not on the mosaics.
+Without ``deep_catalog``, detection runs on the single exposures (merged on the sky), not on the mosaics.
 """
 
 from __future__ import annotations
@@ -32,7 +38,7 @@ from ..io import read_exposure, write_exposure
 from ..parallel import map_workers
 from ..status import error_note, status_row, write_status
 
-VALID_STEPS = ["prepare", "astrometry", "catalog", "mosaic", "catalog-mosaic", "all"]
+VALID_STEPS = ["prepare", "astrometry", "catalog", "mosaic", "catalog-mosaic", "deepcat", "all"]
 
 
 def truth_path(value) -> str:
@@ -133,7 +139,9 @@ def run_imaging_group(group_manifest, output_root, config: dict, step: str = "al
             rows.append(status_row("astrometry", out["input"], offsets_path, out["status"], out["notes"]))
 
     catalog_path = dirs["catalogs"] / "direct_catalog.ecsv"
-    if step in ("catalog", "all"):
+    deep_cfg = dict(cfg.get("deep_catalog", {}))
+    deep_replaces = bool(deep_cfg.get("enabled", False)) and bool(deep_cfg.get("replace_direct", True))
+    if step == "catalog" or (step == "all" and not deep_replaces):
         for out in map_workers(_catalog_worker, tasks, n_workers):
             rows.append(status_row("catalog", out["input"], out["output"], out["status"], out["notes"]))
         from .confirm import covered, detection_frames, repeat_detections
@@ -188,14 +196,15 @@ def run_imaging_group(group_manifest, output_root, config: dict, step: str = "al
                                   meta={"group": group_id}, combine=str(mos_cfg.get("combine", "mean")),
                                   clip={"min_n": mos_cfg.get("clip_min_n", 5), "nsig": mos_cfg.get("clip_sigma", 3.0),
                                         "frac": mos_cfg.get("clip_frac", 0.1), "tile": mos_cfg.get("clip_tile", 1024),
-                                        "cache_dir": mos_cfg.get("cache_dir")})
+                                        "cache_dir": mos_cfg.get("cache_dir")},
+                                  zp=dict(mos_cfg.get("zp") or {}))
             rows.append(status_row("mosaic", f"{len(prepared)} prepared exposures", dirs["mosaics"], "completed",
                                    f"bands {', '.join(paths)}"))
         except Exception as exc:  # noqa: BLE001
             rows.append(status_row("mosaic", f"{len(prepared)} prepared exposures", dirs["mosaics"], "error", error_note(exc)))
 
     cm_cfg = dict(cfg.get("catalog_mosaic", {}))
-    if step == "catalog-mosaic" or (step == "all" and cm_cfg.get("enabled", False)):
+    if step == "catalog-mosaic" or (step == "all" and cm_cfg.get("enabled", False) and not deep_replaces):
         # v0.4: positions of bright/saturated sources and forced photometry from the band mosaics (.mosaic_phot)
         from .mosaic_phot import refine_catalog
 
@@ -205,6 +214,18 @@ def run_imaging_group(group_manifest, output_root, config: dict, step: str = "al
             rows.append(status_row("catalog-mosaic", str(dirs["mosaics"]), catalog_path, "completed", note))
         except Exception as exc:  # noqa: BLE001
             rows.append(status_row("catalog-mosaic", str(dirs["mosaics"]), catalog_path, "error", error_note(exc)))
+
+    if step == "deepcat" or (step == "all" and deep_cfg.get("enabled", False)):
+        from .deepcat import build_deep_catalog
+
+        try:
+            res = build_deep_catalog([dirs["mosaics"]], dirs["catalogs"], deep_cfg,
+                                     n_workers=int(deep_cfg.get("n_workers") or n_workers))
+            rows.append(status_row("deepcat", str(dirs["mosaics"]), res["catalog"], "completed",
+                                   f"{res['n']} sources ({res['n_detected']} detected), field {res['field_tag']}, "
+                                   f"aperture corrections {', '.join(f'{b} {v:.3f}' for b, v in res['apcor'].items())}"))
+        except Exception as exc:  # noqa: BLE001
+            rows.append(status_row("deepcat", str(dirs["mosaics"]), str(dirs["catalogs"]), "error", error_note(exc)))
 
     write_status(rows, dirs["status"] / "imaging_status.ecsv")
     return {"group_id": group_id, "dirs": dirs, "catalog": catalog_path, "offsets": offsets_path, "status": rows}

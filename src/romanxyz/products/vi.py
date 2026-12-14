@@ -107,7 +107,10 @@ def vi_page(group, entries, out, direct_group=None, zoom: float = 0.0, dpi: int 
     D = Path(direct_group) if direct_group else G
     cat = catalog if catalog is not None else Table.read(G / "imaging" / "catalogs" / "direct_catalog.ecsv", format="ascii.ecsv")
     row_of = {int(r["ID"]): r for r in cat}
-    entries = [e for e in entries if next((G / "grism" / "extract2d").glob(f"spec_2d_*_ID{int(e['ID'])}_comb.fits"), None)]
+    from ..grism.store import list_2d
+
+    by_id = {int(p.name.split("_ID")[1].split("_")[0]): p for p in list_2d(G / "grism" / "extract2d")}
+    entries = [e for e in entries if int(e["ID"]) in by_id]
     if not entries:
         return None
     n = len(entries)
@@ -115,7 +118,7 @@ def vi_page(group, entries, out, direct_group=None, zoom: float = 0.0, dpi: int 
     outer = GridSpec(n, 1, figure=fig, hspace=0.35)
     for k, ent in enumerate(entries):
         sid = int(ent["ID"])
-        f2 = str(next((G / "grism" / "extract2d").glob(f"spec_2d_*_ID{sid}_comb.fits")))
+        f2 = str(by_id[sid])
         lam_line = float(ent["center_A"]) / 1e4 if ent.get("center_A") is not None and np.isfinite(ent.get("center_A")) else None
         z = float(ent["z"]) if ent.get("z") is not None and np.isfinite(ent.get("z")) else None
         h = open_2d(f2)
