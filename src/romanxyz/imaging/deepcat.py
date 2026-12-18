@@ -1,4 +1,4 @@
-"""Deep multi-band detection catalogue (next round v1.0p, NEXT_ROUND_TODO item 28; imaging step ``deepcat``).
+"""Deep multi-band detection catalogue (imaging step ``deepcat``).
 
 The group catalogue is built from ONE deep detection image instead of single-exposure detections merged on the sky
 (:mod:`.catalog` + :func:`.workflow.merge_catalogs` + :mod:`.confirm`), on the field's common mosaic grid:
@@ -23,10 +23,10 @@ The group catalogue is built from ONE deep detection image instead of single-exp
    radius ``kron_rc = sqrt(A B)``) and the half-light radius ``flux_radius``.
 4. **Forced photometry** in every band on that segmentation, at the windowed centroid:
    ``f_ap_<B>`` (``r_ap`` px = 0.32" circular aperture, corrected to total with the band's point-source curve of growth
-   measured to ``r_total`` px = 3.2" with a segmentation-masked local sky annulus: item 13), ``f_kron_<B>`` (Kron
+   measured to ``r_total`` px = 3.2" with a segmentation-masked local sky annulus), ``f_kron_<B>`` (Kron
    ellipse, other segments masked), ``f_tot_<B>`` = ``f_kron x c_B(kron_rc)`` with ``c_B(r) = COG(r_total) / COG(r)``
-   (the point-source Kron-to-total correction of scratch/final_photz, which pins it to the aperture correction at
-   3 px and to 1 at the total radius; Skelton+14).  Errors from blank-sky random apertures of several radii
+   (the point-source Kron-to-total correction, which pins it to the aperture correction at 3 px and to 1 at the
+   total radius; Skelton+14).  Errors from blank-sky random apertures of several radii
    (correlated noise included), scaled by the local weight.  All fluxes in uJy.
 5. **Flags.** ``snr`` (= ``snr_stack``: Kron S/N on the detection stack), ``n_bands`` (bands covering),
    ``n_bands_det`` (bands with ``f_ap`` S/N >= ``single_band_snr``), ``single_band`` (significant in exactly one band
@@ -39,10 +39,10 @@ The group catalogue is built from ONE deep detection image instead of single-exp
    ``repeat_confirmed`` is written as the same column, so the grism selection (``require_repeat``) runs unchanged.
 6. **IDs.** Sorted by Dec, then RA; ``ID`` 1..N, carried over from ``previous_catalog`` where a source is matched
    (stable across reruns; new sources numbered after the previous maximum).  Public ``name``:
-   ``<id_prefix>-J<RA>p<Dec>-<ID>`` with the field centre's RA and Dec ROUNDED to integers (EDF-N
-   ``RomanXYZ-J269p65-12900``; ``m`` for southern fields).  ``crossmatch``: nearest previous-release source
+   ``<id_prefix>-J<RA>p<Dec>-<ID>`` with the field centre's RA and Dec ROUNDED to integers (EDF-N:
+   ``RomanXYZ-J269p65-<ID>``; ``m`` for southern fields).  ``crossmatch``: nearest previous-release source
    (``id_<tag>``, ``sep_<tag>``, ``n_<tag>`` = previous sources merged into this one) and the old -> new table
-   ``id_crossmatch_<tag>.ecsv``; ``aliases`` (``{LRD1: 12900}``: old IDs) -> ``alias`` column + ``aliases.ecsv``.
+   ``id_crossmatch_<tag>.ecsv``; ``aliases`` (``{<alias>: <old ID>}``) -> ``alias`` column + ``aliases.ecsv``.
 
 Grism interface (``direct_catalog.ecsv`` with ``replace_direct``): ``ID``, ``RA``, ``DEC``, ``x``, ``y`` (mosaic grid
 px, 0-based; ``meta.xy_frame = mosaic``), ``a``, ``b``, ``theta``, ``kron_radius``, ``flux_radius`` (mosaic px,
@@ -93,9 +93,9 @@ DEFAULTS = {
     "tile": 4096,
     "margin": 256,
     "region": None,                   # [x0, x1, y0, y1] grid px (default: the whole grid)
-    "threshold_sigma": 3.0,           # nominal (SEP matched filter); 2026-12-13 EDF-N scan: <1% negative-image detections at S/N 5
+    "threshold_sigma": 3.0,           # nominal (SEP matched filter); EDF-N commissioning field: <1% negative-image detections at S/N 5
     "npixels": 5,
-    "kernel_fwhm": 1.5,               # px; 2.0 merges close pairs (v1.2.0.1 n_det>=4 recovery 83% -> 94%)
+    "kernel_fwhm": 1.5,               # px; 2.0 merges close pairs (recovery of sources seen in >= 4 single exposures 83% -> 94%)
     "kernel_size": 7,
     "deblend_nthresh": 32,
     "deblend_cont": 0.0003,
@@ -127,7 +127,7 @@ DEFAULTS = {
     "field_tag": None,                # e.g. J269p65 (default: the grid centre, rounded)
     "previous_catalog": None,         # carry IDs over from a previous deep catalogue (ECSV / FITS with ID, RA, DEC)
     "previous_match_arcsec": 0.3,
-    "crossmatch": None,               # {catalog, tag: v1201, prefix: COMT2, radius_arcsec: 0.5, r50_scale: 1.0}
+    "crossmatch": None,               # {catalog, tag, prefix, radius_arcsec: 0.5, r50_scale: 1.0}: old IDs <prefix>-<ID>
     "aliases": {},                    # {alias: old ID in the crossmatch catalogue}
     "save_detection": True,           # deep_detection.asdf (stack + noise) beside the catalogue
     "n_workers": None,

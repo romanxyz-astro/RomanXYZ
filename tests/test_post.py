@@ -38,7 +38,6 @@ def test_lineid_step_writes_common_table_and_uses_photz(tmp_path):
     row = {int(r["ID"]): r for r in t}
     assert row[5]["z"] == pytest.approx(0.9, abs=0.002) and row[5]["label"] == "Ha" and "photz" in row[5]["prior_terms"]
     assert row[6]["label"] == "Ha" and row[6]["prior_terms"] == "lines"        # no p(z) for ID 6
-    assert "RESTRICT" not in t.meta
 
 
 def test_single_template_photz_on_toy_grid():

@@ -178,7 +178,8 @@ columns.
 
 | backend | source | use with |
 |---|---|---|
-| `optical_model` | `roman_disperser` optical model (field-dependent, per SCA, orders 0/1/2; order 1 used) | roman_disperser simulations; real data until an in-flight model exists |
+| `optical_model` | `roman_disperser` optical model (pre-flight; field-dependent, per SCA, orders 0/1/2; order 1 used) | the default; roman_disperser simulations |
+| `gdps` | official in-flight WFI grism optical model of the Roman SSC grism pipeline (`roman_gdps_optical_model`, optional; orders 0/1/2) | flight data (`configs/flight.yaml`) |
 | `axe_conf` | aXe `Roman.det<N>.*.conf` polynomials | the Wang et al. 2022 aXeSIM simulations |
 
 `axe_conf` mapping (fitted on 65 stars in the Wang sims, 0.045 px rms): field
@@ -187,6 +188,36 @@ polynomials are evaluated at the 1-indexed pixel `(x+1, y+1)`; `dy = −dx_aXe` 
 
 `grism.trace.model_path` may contain `{sca}` (one roman_disperser model file per SCA, e.g. an in-flight
 rebuild fitted SCA by SCA); each SCA's trace is then evaluated with its own file.
+
+`gdps` evaluates the [GDPS optical model](https://github.com/RomanSpaceTelescope/GDPS_optical_model)
+(pinned commit `7a5de6c`; install with `pixi install -e gdps`, or `pip install -e ".[gdps]"`). Its
+default `model_path` is the model shipped with the package, `roman_wfi_grism_optmodel_20261214.yaml`
+(the first in-flight calibration, from programs 1012 and 1014, including per-SCA chip distortion); a newer
+`optmodel` YAML can be given instead. CRDS (https://roman-crds.stsci.edu/) holds the authoritative model
+files; the GitHub repository is a fork that the official pipeline supersedes.
+
+GDPS places a source from its sky position and the exposure's pointing, not from its detector pixel, so
+the backend works per exposure: `for_frame(path)` (or `bind_pointing(path)`) binds the grism exposure,
+whose prepared frame carries the L2 pointing keywords (`RG_V1RA`, `RG_V1DEC`, `RG_V3PA`, `RG_TAPER`,
+`RG_TRA`, `RG_TDEC`, `RG_PAAP`, `RG_VASC`, `RG_CALV`, copied by `prepare`) and the frame WCS. The WFI_CEN
+pointing is taken as GDPS prescribes: the target keywords when the target aperture is `WFI_CEN`, else
+`wfi_cen_pointing` of the V1 keywords (calibration programs use other apertures); the velocity-aberration
+scale is `meta.velocity_aberration.scale_factor` (1 for romancal 1.0.x). A source at `(x0, y0)` goes to
+RA, Dec through the frame WCS, then sky → FPA (`calculate_fpa_pos`), trace reference point,
+inverse-dispersion and curvature polynomials, and back to SCA with the chip distortion, vectorised over
+sources (equal to GDPS `_get_beam_trace` to < 10⁻⁵ px). An unbound model raises; frames prepared
+before the pointing keywords were recorded need `prepare` re-run. Feeding the L2 pixel through GDPS's
+`convert_sca_to_fpa` instead puts the traces 20–320 px off on the EDF-N commissioning data.
+
+GDPS SCA pixels are 0-indexed NumPy positions with `x` = column, as in RomanXYZ (the package's demo
+overlays its traces on the L2 array with pixel centres at 0 … 4087; confirmed on EDF-N stars, where a
+1-px shift would add +1 px across), so they are used unchanged; roman_disperser positions are 1-indexed
+and shifted by 1. Measured on EDF-N commissioning stars, the official model with per-exposure
+self-calibration is good to ~0.15 px across and ~1.25 px (~13 Å) along the dispersion per star, with
+per-SCA wavelength zero points within ~6.5 Å rms of the internal in-flight model; per-exposure pointing
+offsets of up to ~3 px need `tracecal` with any model. The sensitivity stays on the `optical_model`
+curves (or an in-flight set in the same layout): the GDPS absolute-flux file is in DN (it needs each
+SCA's gain) and is still provisional.
 
 A `TraceOffsets` table (from `tracecal`) adds a per-SCA linear field correction
 `c0 + cx·x/4088 + cy·y/4088` to `dx` and `dy` when
@@ -733,7 +764,7 @@ One file per target; `romanxyz/stamp_reader.py` (numpy + astropy only) reads it.
 
 | ext | type | content |
 |---|---|---|
-| `PRIMARY` | header | `PRODUCT = 'LINE_STAMPS'`, `ID, RA0, DEC0, Z, Z_SRC` (`targets` or `line-search`), `N_STAMP, LINES, STAMPSZ, PIXSCALE, BUNIT`, `PIPELINE, PIPEVER`, `RESTRICT` (§7), the catalog row |
+| `PRIMARY` | header | `PRODUCT = 'LINE_STAMPS'`, `ID, RA0, DEC0, Z, Z_SRC` (`targets` or `line-search`), `N_STAMP, LINES, STAMPSZ, PIXSCALE, BUNIT`, `PIPELINE, PIPEVER`, the catalog row |
 | `SCI, VAR, DQ, CONTAM, CONTAMERR, CONT, CONTVAR` | cube (n_stamp × 51 × 51) | §3.10; stamp k pixel `[j, i]` is detector pixel `(x_orig + i, y_orig + j)` |
 | `PSF` | cube (n_stamp × 105 × 105) | header `OVERSAMP` |
 | `STAMPS` | table, one row per stamp | `stamp, line, lam_rest_A, lam_obs_um, exposure, roll, roll_index, sca, file, x0, y0, xline, yline, x_orig, y_orig, pa_disp, jac11..22, t11..22, m11..22, dxdlam, dydlam, sens, valid_frac` |
@@ -747,8 +778,8 @@ planes is about 4 MB.
 
 ### 4.4 `linemaps/linemap_<group>_ID<id>.fits` (emission-line maps)
 
-The primary header holds `ID, RA0, DEC0, Z, Z_SRC, PIPELINE, PIPEVER, PRODUCT = 'LINE_MAPS', PIXSCALE, BUNIT`
-(and `RESTRICT`). Each line has three images, `<LINE>` (e.g. `HALPHA`, `OIII5008`), `<LINE>_ERR` and
+The primary header holds `ID, RA0, DEC0, Z, Z_SRC, PIPELINE, PIPEVER, PRODUCT = 'LINE_MAPS', PIXSCALE, BUNIT`.
+Each line has three images, `<LINE>` (e.g. `HALPHA`, `OIII5008`), `<LINE>_ERR` and
 `<LINE>_NEXP`, in 10⁻¹⁷ erg s⁻¹ cm⁻² per map pixel. They carry a TAN WCS centred on the source and
 the header keys `LINE, LAMOBS, NEXPTOT, LAPER, LFLUX, LFLUXERR`.
 
@@ -863,7 +894,8 @@ file are resolved against that file's directory.
 | `simulation.wcs_from_truth` | `true` | fit a TAN-SIP WCS to the Wang MOT tables |
 | `imaging.astrometry.reference_catalog` | `null` | ECSV/FITS with `ra, dec`, or `truth` |
 | `imaging.source_detection.*` | see file | SEP settings and zero point |
-| `grism.trace.backend` | `optical_model` | `optical_model` or `axe_conf` (+ `conf_dir`) |
+| `grism.trace.backend` | `optical_model` | `optical_model`, `gdps` (flight data) or `axe_conf` (+ `conf_dir`) |
+| `grism.trace.model_path` | `null` | model file; `null` = roman_disperser's pinned delivery (`optical_model`) or the model shipped with `roman_gdps_optical_model` (`gdps`) |
 | `grism.trace.apply_self_calibration` | `true` | apply `trace_offsets.ecsv` (SCAs that pass the gate) |
 | `grism.trace.sigma_dy_pix` | 1.0 | assumed trace zero-point error when `tracecal` did not run |
 | `grism.sensitivity.backend` | `optical_model` | or `axe` (+ `file`) |
@@ -899,7 +931,6 @@ file are resolved against that file's directory.
 | `grism.stamps.quicklook` | `true` | per-roll coadds |
 | `grism.plots.enabled`, `max` | `true`, 60 | diagnostics |
 | `asdf.gain_e_per_dn`, `asdf.crds_path` | `null` | L2 ASDF gain: the CRDS reference under `$CRDS_PATH` unless a value is given |
-| `restricted_root` | `$ROMANXYZ_RESTRICTED_ROOT` | directory of restricted calibration assets (see below) |
 | `post.enabled` | `false` | run post-processing within `reduce` |
 | `post.lineid.estimator`, `detect_snr` | `optimal`, 4 | spectrum searched; peak threshold (σ) |
 | `post.lineid.photz_weight`, `lyman_break` | 0.5, `true` | photo-z weight w; Lyman-break term |
@@ -908,21 +939,9 @@ file are resolved against that file's directory.
 | `post.tfit.poly_order`, `sys_frac`, `templates` | 10, 0.03, `blue_sfhz_13` | Legendre nuisance order; fractional error floor; eazy-py template set |
 | `post.emitters.snr`, `max_contam`, `exp_snr`, `fwhm` | 10, 0.2, 3, 15–250 Å | robust emitters (§3.13) |
 
-**Restricted calibration assets** (`romanxyz/restricted.py`). Trace or optical models
-calibrated on commissioning data, and model weights, may not leave the machine they
-are on. They are kept under one directory, `restricted_root` (or the environment
-variable `ROMANXYZ_RESTRICTED_ROOT`), and are never shipped or downloaded by RomanXYZ.
-When any configured path points into that directory:
-- the run must write its outputs under it too, or it stops with `RestrictedDataError`;
-- every 2-D, 1-D and stamp product gets `RESTRICT = T` in its primary header.
-
-This is because wavelengths, trace Jacobians and stamps describe the restricted
-model. `.gitignore` and `scripts/check_restricted.py` (a pre-commit check) keep such
-files out of the repository.
-
 ## 8. Known limitations
 
-- Only order 1 is extracted. Orders 0 and 2 enter only the contamination model, and only with the `optical_model` backend.
+- Only order 1 is extracted. Orders 0 and 2 enter only the contamination model, and only with the `optical_model` and `gdps` backends.
 - The contamination model disperses direct-image cutouts and refines bright sources'
   spectra frame by frame. Fainter sources keep a flat f_ν, and the spectra are not
   yet fitted jointly across exposures. In the brightest pixels (model > 100σ) the
@@ -942,3 +961,27 @@ files out of the repository.
   realigning its exposures. A flagged source's coadd still holds the split line.
 - Imaging uses one direct image per pointing. Mosaics, flats and cosmic rays are
   left to romancal.
+
+### Flight-data caveats
+
+RomanXYZ has been run on the public commissioning grism data (EDF-N). On flight data:
+
+- The pre-flight roman_disperser model (`optical_model`) is off by tens of pixels and
+  needs the trace self-calibration (`tracecal` with `coarse_align`). The in-flight `gdps`
+  model (§3.4) is much closer, but per-exposure pointing offsets (up to ~3 px) still need
+  `tracecal`.
+- The in-flight flux calibration is provisional.
+- The per-SCA median sky built from the science frames (`grism.background.median_min_frames`,
+  default 5) removes source flux when the dithers are small: with it disabled, measured line
+  fluxes rose by ×1.16 and bright continua by ×1.41. For small-dither data, set
+  `median_min_frames` above the number of exposures per SCA.
+- The circular floor of the imaging Kron aperture (`imaging/catalog.py`) tests the
+  dimensionless `kron_radius`, not the aperture size, so large galaxies can get the small
+  floor aperture.
+- `tracecal` returns no solution, silently, when its calibrator list is empty, and the
+  extraction does not check the calibration status. Check `trace_offsets.ecsv`.
+- The line search caps the line width at FWHM ≤ 8 resolution elements (~174 Å), so very
+  broad lines (e.g. broad Hα) are rejected.
+- The zeroth-order veto (`order0`) flags a line when any single exposure is hit.
+- Wavelength zero points can differ between fields at the ~0.001 (1 + z) level.
+- The 1-D errors underestimate the measured scatter by ~10–20 %.

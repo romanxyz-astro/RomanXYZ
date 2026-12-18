@@ -2,7 +2,7 @@
 
 The header is the in-flight WCS of an EDF-N SCA13 grism frame (r0101201002001001001_0001_wfi13, romancal 1.2.0;
 forward SIP order 5, inverse order 3).  A catalogue source 0.6 deg away projects through the inverse SIP onto the
-detector (x, y ~ 3983, 4236) although its true position is ~20,000 px off; v1.2.0 extracted it there.
+detector (x, y ~ 3983, 4236) although its true position is ~20,000 px off; unguarded, it was extracted there.
 """
 
 import numpy as np

@@ -1,4 +1,4 @@
-"""Next-round extraction checks (items 1, 7, 8, 9): stack line mask + in-painting, single-detector and contamination-blob
+"""Extraction checks: stack line mask + in-painting, single-detector and contamination-blob
 line checks, line-continuum centroid, zeroth-order map / footprint / external sources."""
 
 import copy

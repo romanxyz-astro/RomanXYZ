@@ -40,7 +40,7 @@ with timings per step.
 ## `romanxyz.cli`
 
 **`main(argv=None)`**: the `romanxyz` command. Subcommands `scan`, `reduce`,
-`run-imaging-group`, `run-grism-group` (see [quickstart.md](quickstart.md#3-run)).
+`run-imaging-group`, `run-grism-group` (see [quickstart.md](quickstart.md#4-run)).
 
 ## `romanxyz.io`
 
@@ -115,7 +115,7 @@ contamination, extract2d, extract1d, line-search, prune, stamps, linemaps, plots
 ## `romanxyz.grism.trace`
 
 **`build_trace_model(config: dict) -> TraceModel`**: constructs a trace model from the
-`grism.trace` config section. Keys: `backend` (`optical_model` | `axe_conf`),
+`grism.trace` config section. Keys: `backend` (`optical_model` | `gdps` | `axe_conf`),
 `wave_range_um`, `order`, `model_path`, `conf_dir`, `offsets_file`, `sigma_dy_pix`.
 
 **`class TraceModel(wave_range=(0.95, 1.95), offsets=None, sigma_dy_pix=1.0)`**: the
@@ -132,6 +132,17 @@ common interface.
 **`class OpticalModelTrace(model_path=None, order="1", wave_step=0.0005, **kw)`**: the
 roman_disperser backend. `model_path=None` uses the delivery pinned by roman_disperser.
 `curves(sca, x0, y0)` is vectorised over sources.
+
+**`class GdpsTrace(model_path=None, order="1", wave_step=0.0005, **kw)`**: the official in-flight
+GDPS optical model (optional `roman_gdps_optical_model`). `model_path=None` uses the model shipped
+with the package (`GDPS_DEFAULT_MODEL`). Same interface as `OpticalModelTrace`, but it must be bound
+to a grism exposure first: `for_frame(path)` / `bind_pointing(path)` (the prepared frame, or a per-frame
+product such as its source list) supply the exposure's WFI_CEN pointing (`gdps_pointing(header)`, from
+the `RG_*` pointing keywords) and the frame WCS; unbound calls raise `RuntimeError`.
+`curves(sca, x0, y0, wave=None)` (detector positions of the bound frame) and
+`sky_curves(sca, ra, dec, pointing, wave=None)` return absolute SCA positions, shape (N, n_wave),
+vectorised over sources; GDPS pixels are 0-indexed, `x` = column, used unchanged.
+`TraceModel.bind_pointing` is a no-op for the other backends.
 
 **`class AxeConfTrace(conf_dir, pattern="Roman.det{sca}.*.conf", step=0.25, **kw)`**:
 the aXe backend. `conf(sca)` returns the parsed beam-A keywords; `sensitivity_file(sca)`
@@ -372,14 +383,6 @@ per-channel row-stripe removal with sources masked, then optionally column strip
 (direct images only). Also **`channel_edges(nx, n_channels=32)`** (0, 124, 252, …, 4088
 for the Roman science array), **`stripe_mask(img, good=None, nsigma=3, npixels=10, dilate=2)`**,
 **`remove_channel_stripes(img, good, n_channels)`** and **`remove_column_stripes(img, good)`**.
-
-## `romanxyz.restricted`
-
-**`enforce(config) -> bool`** raises `RestrictedDataError` when the configuration uses
-files under the restricted root but writes outside it. It returns True when restricted
-assets are in use. Also: **`restricted_root(config=None)`**,
-**`restricted_inputs(config, root=None)`**, **`stamp_header(header, config)`**,
-**`is_under(path, root)`**, and `ENV_VAR = "ROMANXYZ_RESTRICTED_ROOT"`.
 
 ## `romanxyz.grism.extract1d`
 

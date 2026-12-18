@@ -48,10 +48,6 @@ def run_grism_group(group_manifest, output_root, config: dict, step: str = "all"
                     n_workers: int = 1, direct_catalog=None) -> dict:
     if step not in VALID_STEPS:
         raise ValueError(f"step must be one of {VALID_STEPS}")
-    from ..restricted import enforce
-
-    if enforce({**config, "output_root": str(output_root)}):
-        config["_restricted"] = True
     table = Table.read(group_manifest, format="ascii.ecsv") if not isinstance(group_manifest, Table) else group_manifest
     group_id = str(table["group_id"][0])
     root = Path(output_root) / group_id
@@ -59,7 +55,7 @@ def run_grism_group(group_manifest, output_root, config: dict, step: str = "all"
     for directory in dirs.values():
         directory.mkdir(parents=True, exist_ok=True)
     gcfg_raw = dict(config.get("grism", {}))
-    gcfg = build_grism_config({**gcfg_raw, "restricted": bool(config.get("_restricted", False))})
+    gcfg = build_grism_config(gcfg_raw)
     trace_cfg = dict(gcfg_raw.get("trace", {}))
     sens_cfg = dict(gcfg_raw.get("sensitivity", {}))
     offsets_file = dirs["tracecal"] / "trace_offsets.ecsv"
@@ -172,7 +168,7 @@ def run_grism_group(group_manifest, output_root, config: dict, step: str = "all"
                                    + ", ".join(f"{k} {v}" for k, v in m["n_kind"].items() if v)
                                    + f"; {m['n_extended']} with extended light; {_time.time() - t0:.0f} s"))
         orders = [str(o) for o in contam_cfg.get("orders", ["1"])]
-        if str(trace_cfg.get("backend", "optical_model")) != "optical_model":
+        if str(trace_cfg.get("backend", "optical_model")) not in ("optical_model", "gdps"):
             orders = ["1"]  # the aXe backend parses beam A (order 1) only
         tasks = [{"prepared": str(prepared[k]), "catalog": full, "trace_cfg": trace_cfg, "sens_cfg": sens_cfg,
                   "zeropoint": zeropoint, "mag_limit": float(contam_cfg.get("mag_limit", 27.0)),
@@ -285,13 +281,13 @@ def run_grism_group(group_manifest, output_root, config: dict, step: str = "all"
                 cand_t["clean"] &= ~np.isin(np.asarray(cand_t["roll_check"]), list(BAD))
         # ... and the line must not sit on another bright source's zeroth-order image (compact: it mimics a line)
         n_o0, o0_note = 0, ""
-        if ls_cfg.get("reject_order0", True) and len(cand_t) and str(trace_cfg.get("backend", "optical_model")) == "optical_model":
+        if ls_cfg.get("reject_order0", True) and len(cand_t) and str(trace_cfg.get("backend", "optical_model")) in ("optical_model", "gdps"):
             from .order0 import DEFAULTS as O0_DEFAULTS
 
             o0cfg = {**O0_DEFAULTS, "mag_limit": float(ls_cfg.get("order0_mag_limit", 22.0)),
                      "radius_pix": float(ls_cfg.get("order0_radius_pix", 5.0)), **(ls_cfg.get("order0_external") or {})}
             if o0cfg.get("enabled", True):
-                # item 7: + the rest of the catalogue and external stars (Legacy / Gaia / Euclid) beyond the source
+                # + the rest of the catalogue and external stars (Legacy / Gaia / Euclid) beyond the source
                 # lists (veto order0_ext), and culprits outside the imaging footprint (caution order0_unchecked)
                 from .order0 import imaging_outlines, order0_columns
 
@@ -381,7 +377,7 @@ def run_grism_group(group_manifest, output_root, config: dict, step: str = "all"
                 compact(dirs["extract2d"] / STORE_2D)
             n_chk = 0
             if todo and dict(gcfg_raw.get("line_check", {}) or {}).get("enabled", True):
-                # item 8: the line checks' per-exposure fallback (candidates the stack did not hold) needs the planes the
+                # the line checks' per-exposure fallback (candidates the stack did not hold) needs the planes the
                 # line search did not have yet
                 from .line_search import refresh_line_checks
 
@@ -433,8 +429,7 @@ def run_grism_group(group_manifest, output_root, config: dict, step: str = "all"
         kcfg = {**stamp_cfg, "trace_cfg": trace_cfg, "sens_cfg": sens_cfg, "continuum": dict(gcfg_raw.get("continuum", {})),
                 "zeropoint_ab": zeropoint, "sed_uncertainty": float(gcfg_raw.get("contamination", {}).get("sed_uncertainty", 0.2)),
                 "thumbnails": thumbnails_for(direct_catalog), "roll_tol_deg": stamp_cfg.get("roll_tol_deg", gcfg.roll_group_tol_deg),
-                "astrometry_sigma_pix": gcfg.astrometry_sigma_pix, "z_source": "targets" if stamp_cfg.get("targets") else "line-search",
-                "_restricted": bool(config.get("_restricted", False))}
+                "astrometry_sigma_pix": gcfg.astrometry_sigma_pix, "z_source": "targets" if stamp_cfg.get("targets") else "line-search"}
         results = make_stamp_products(targets, frames, full, dirs["stamps"], kcfg, target=group_id, overwrite=overwrite, n_workers=n_workers)
         counts = {}
         if stamp_cfg.get("embed_in_2d", False):     # off by default: a duplicate of stamps_*.fits that rewrites each 2-D file
@@ -458,7 +453,7 @@ def run_grism_group(group_manifest, output_root, config: dict, step: str = "all"
     if step == "linemaps" or (step == "all" and lm_cfg.get("enabled", False)):
         from .linemaps import make_line_maps
 
-        res = make_line_maps(dirs["stamps"], dirs["linemaps"], group_id, {**lm_cfg, "_restricted": bool(config.get("_restricted", False))},
+        res = make_line_maps(dirs["stamps"], dirs["linemaps"], group_id, lm_cfg,
                              overwrite=overwrite)
         counts = {}
         for r in res:
@@ -589,7 +584,8 @@ def _source_list_worker(task: dict) -> dict:
         with fits.open(task["prepared"], memmap=False) as hdul:
             header = hdul["SCI"].header
             sca = int(hdul[0].header["RG_SCA"])
-        path = build_grism_source_list(header, sca, task["catalog"], build_trace_model(task["trace_cfg"]), task["output"],
+        tm = build_trace_model(task["trace_cfg"]).bind_pointing(task["prepared"])      # gdps: the exposure's pointing
+        path = build_grism_source_list(header, sca, task["catalog"], tm, task["output"],
                                        min_coverage=task["min_coverage"], aperture=task["aperture"])
         n = len(Table.read(path, format="ascii.ecsv"))
         return {"input": task["prepared"], "output": str(path), "status": "completed", "notes": f"{n} sources with trace coverage"}
@@ -653,7 +649,7 @@ def _contam_worker(task: dict) -> dict:
 def uses_sources(contam_cfg: dict) -> bool:
     """Whether the contamination step builds per-source inputs (:mod:`contam_sources`): total-flux normalisation,
     template / photometric spectra or extended light.  ``normalisation: kron`` + ``sed.mode`` flat/colours + no
-    ``extended`` is the v1.2.0.1 model."""
+    ``extended`` is the simpler model (Kron normalisation, flat or colour spectra)."""
 
     c = dict(contam_cfg or {})
     sed = dict(c.get("sed", {}) or {})
@@ -662,7 +658,7 @@ def uses_sources(contam_cfg: dict) -> bool:
 
 
 def legacy_sed(sed_cfg):
-    """The v1.2.0.1 colour-multiplier settings (``sed.enabled`` or ``sed.mode: colours``) for build_contamination."""
+    """The colour-multiplier settings of the simpler model (``sed.enabled`` or ``sed.mode: colours``) for build_contamination."""
 
     sed = dict(sed_cfg or {})
     mode = str(sed.get("mode", "colours" if sed.get("enabled", False) else "flat")).lower()

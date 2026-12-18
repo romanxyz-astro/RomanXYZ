@@ -1,6 +1,6 @@
-"""Line-masked continuum filtering and per-line vetting at extraction time (next round, items 1 and 8).
+"""Line-masked continuum filtering and per-line vetting at extraction time.
 
-**Line mask (item 1).**  The per-exposure running-median continuum (:func:`romanxyz.grism.extract2d.trace_continuum`)
+**Line mask.**  The per-exposure running-median continuum (:func:`romanxyz.grism.extract2d.trace_continuum`)
 follows a line whose per-pixel S/N in one exposure is ~1: the 2-sigma flag misses it and the 51-px median rides up
 under it, so every line loses 10-30% of its flux (Halpha+[NII] x0.84, [OIII]5008 x0.87) and [OIII]4960, inside
 Hbeta's window, takes ~40% of Hbeta.  The fix finds the lines first where they are significant -- in the stack of
@@ -21,14 +21,14 @@ all exposures of the source -- and in-paints them before every exposure's median
 A wrongly masked window only replaces continuum by its interpolation, so masks err on the generous side (but at
 most ``stack_mask_max_frac`` of the band: predicted windows go first, then the weakest detections).
 
-**Per-line checks (item 8).**  For each line of the stack (:func:`line_checks`), on the exposures' own filtered
+**Per-line checks.**  For each line of the stack (:func:`line_checks`), on the exposures' own filtered
 ``LINE2D`` and ``CONTAM2D``:
 
 * *single detector*: the line flux per SCA group (inverse-variance mean of its exposures' box fluxes, noise from
   off-line boxes); ``single_sca`` when the other SCAs together see less than ``sca_ratio_min`` of the best SCA's
   flux and do not detect it themselves (S/N < ``sca_rest_max_snr``) -- or see less than ``sca_strong_ratio`` of it --
   at more than ``sca_nsig`` sigma below it, while they would have seen it at S/N >= ``sca_min_expected_snr`` (a
-  zeroth-order residual or a hot spot of one detector: 248163, SCA12 only).  ``n/a`` with one SCA.
+  zeroth-order residual or a hot spot of one detector).  ``n/a`` with one SCA.
 * *compact contamination blob*: in the exposures that carry the line (box S/N >= 2), a compact peak of the
   contamination model (half-maximum within ``blob_max_halfwidth_pix`` along the dispersion: a modelled zeroth
   order, never a first-order trace) at the line whose box flux is >= ``blob_frac`` of the exposure's line flux;
@@ -71,7 +71,7 @@ def inpaint_runs(data, mask, nside: int = 25) -> np.ndarray:
     through the medians of the ``nside`` nearest unmasked rows either side of each run, each placed at the middle of
     its rows (masked neighbouring runs are skipped; a constant with one side only; untouched if everything is
     masked).  ``data`` must be finite (fill NaNs first).  ``nside`` sets the noise the in-painted continuum adds to a
-    masked line: +35% / +14% / +6% on a +-100 A window for 5 / 25 / 50 (scratch/nr_extract/proto/noise_inpaint.py)."""
+    masked line: +35% / +14% / +6% on a +-100 A window for 5 / 25 / 50."""
 
     a = np.array(data, dtype=float)
     flat = a.ndim == 1

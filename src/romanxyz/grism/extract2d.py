@@ -926,7 +926,7 @@ def _extract_source_frames(source_id: str) -> dict:
         meta.append({"roll": float(roll), **sky_orientation(data["header"], frame["x0"], frame["y0"], _frame_wcs(data))})
     line_mask = None
     if deferred:
-        # item 1: find the lines in the stack of all exposures (where they are significant) and in-paint them before
+        # find the lines in the stack of all exposures (where they are significant) and in-paint them before
         # each exposure's running median
         line_mask = source_line_mask([fits_list[i] for i in deferred], cont_cfg, source_id)
         for i in deferred:
@@ -1222,8 +1222,6 @@ def _combine_2d_source(source_id, source_row, frames, config):
     hdu.header["PIPELINE"] = ("RomanXYZ", "reduction pipeline")
     hdu.header["PIPEVER"] = (__version__, "pipeline version")
     hdu.header["COMMENT"] = "RomanXYZ: Roman eXtraction by YZ"
-    if getattr(config, "restricted", False):
-        hdu.header["RESTRICT"] = (True, "restricted calibration: do not share")
     hdu.header["date"] = (time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime()), "UTC creation time")
     hdu.header["filter"] = ("GRISM", "Dispersing element")
     _copy_source_row_to_header(hdu.header, source_row, source_id)

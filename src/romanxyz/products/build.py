@@ -72,10 +72,7 @@ def make_products(group_dir, config: dict, manifest=None, n_workers: int = 1, lo
     from .mosaic import write_mosaic
     from .vi import vi_page
 
-    from ..restricted import enforce
-
     group = Path(group_dir)
-    restricted = enforce({**config, "output_root": str(group.parent)})   # restricted runs: products stay under restricted_root
     cfg = {**DEFAULTS, **(config.get("products") or {})}
     out = group.parent / f"products_{PRODUCT_VERSION}" / group.name
     if out.exists():
@@ -84,7 +81,7 @@ def make_products(group_dir, config: dict, manifest=None, n_workers: int = 1, lo
     for p in d.values():
         p.mkdir(parents=True, exist_ok=True)
     t0 = time.time()
-    notes = {"RESTRICTED": "derived from restricted data or calibration: do not share, commit or upload"} if restricted else {}
+    notes = {}
 
     # -- catalogs --------------------------------------------------------------
     cat_path = group / "imaging/catalogs/direct_catalog.ecsv"

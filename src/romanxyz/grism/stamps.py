@@ -360,7 +360,7 @@ def make_stamps(source_id: str, z: float, source_row: dict, frames: list[dict], 
             # per stamp row: trace centre, wavelength, Jacobian, wavelength errors, sensitivity
             on = (st_rows >= rows_all[0]) & (st_rows <= rows_all[-1])
             wl = np.interp(st_rows, rows_all, wavs)
-            jac_rows = trace_jacobian(trace_model, sca, x0, y0, wl)
+            jac_rows = trace_jacobian(trace_model.for_frame(frame["grism_file"]), sca, x0, y0, wl)   # gdps: bound exposure
             dldy = np.abs(np.gradient(wl)) * 1e4
             trace_tab = {"row": np.arange(st_rows.size), "y": st_rows, "on_trace": on, "wavelength": wl,
                          "x": np.interp(st_rows, rows_all, xs_all) - (xc - half), "dlam": dldy,
@@ -433,8 +433,6 @@ def write_stamp_product(path, source_id, z, source_row: dict, stamps: list[dict]
     from astropy.io import fits
     from astropy.table import Table
 
-    from ..restricted import stamp_header
-
     config = config or {}
     prim = fits.PrimaryHDU()
     h = prim.header
@@ -451,7 +449,6 @@ def write_stamp_product(path, source_id, z, source_row: dict, stamps: list[dict]
     h["PIXSCALE"] = (0.11, "native pixel scale [arcsec]")
     h["COMMENT"] = "Stamp k pixel [j, i] is detector pixel (x, y) = (X_ORIG + i, Y_ORIG + j), 0-based (STAMPS table)."
     h["COMMENT"] = "M = T J^-1 maps a sky offset (xi east, eta north) [arcsec] to a stamp-pixel offset [px]."
-    stamp_header(h, config)
     _copy_source_row_to_header(h, source_row, source_id)
     hdus = [prim]
     if stamps:

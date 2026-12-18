@@ -37,7 +37,7 @@ imaging:
     clip_frac: 0.1
     clip_tile: 1024
     cache_dir: null             # clip: per-exposure resampled planes (~140 MB each, removed per band); put it on an SSD
-    zp:                         # next round (items 12/14; imaging/zpterms.py): every exposure on the band's reference AB zp
+    zp:                         # imaging/zpterms.py: every exposure on the band's reference AB zp
       normalise: false          #   scale by 10^(0.4 (zp_ref - RG_ZP + dz)) before combining (per-SCA RG_ZP spread ~0.04 mag)
       terms: null               #   zpterms table (ECSV: band, kind epoch|sca|mosaic, key, dz): measured on the overlaps
       reference: {}             #   {band: AB zp} the mosaic refers to (default: median RG_ZP of the band)
@@ -116,9 +116,9 @@ imaging:
     min_cover: 3                # fewer covering frames: too little coverage to judge, kept
     min_fraction: 0.25          # else detected in >= 2 frames and >= this fraction of the covering ones
     edge_pix: 8.0
-  deep_catalog:                 # next round (item 28; step deepcat, after mosaic; imaging/deepcat.py): the group catalogue
-    enabled: true               #   from one deep multi-band detection stack + forced photometry in every band (v1.0p
-                                #   default, PI 2026-12-13; false = the v1.2.0.1 single-exposure catalogue)
+  deep_catalog:                 # step deepcat, after mosaic (imaging/deepcat.py): the group catalogue from one deep
+    enabled: true               #   multi-band detection stack + forced photometry in every band (false: the
+                                #   single-exposure catalogue of step catalog)
     replace_direct: true        #   write direct_catalog.ecsv + thumbnails (step all then skips catalog / catalog-mosaic)
     mosaic_dirs: []             #   extra mosaic directories on the same grid (extra programs: F158_extra etc.)
     bands: null                 #   bands used (default all; F146 = detection + contamination normalisation only)
@@ -150,7 +150,7 @@ imaging:
     single_band_snr: 3.0        #   ... (significant, f_ap S/N >= this, in only one of >= 2 covering bands)
     single_band_keep_snr: null  #   ... unless the stack S/N is at least this (null: never; bright single-band = artefacts)
     r_ap: 3.0                   #   px (0.32"): forced aperture, corrected to total with the curve of growth ...
-    r_total: 30.0               #   ... measured out to this radius (3.2"; item 13), sky annulus cog_sky
+    r_total: 30.0               #   ... measured out to this radius (3.2"), sky annulus cog_sky
     cog_sky: [35.0, 50.0]
     cog_min_stars: 20          #   fewer stars: that band's curve of growth from cog_file (a previous deep_photometry.json)
     cog_file: null
@@ -161,8 +161,8 @@ imaging:
     id_prefix: RomanXYZ         #   public name <id_prefix>-J<RA>p<Dec>-<ID> (field centre rounded; field_tag overrides)
     field_tag: null
     previous_catalog: null      #   carry IDs over (stable IDs across reruns)
-    crossmatch: null            #   {catalog: <previous direct_catalog>, tag: v1201, prefix: COMT2, radius_arcsec: 0.5}
-    aliases: {}                 #   {LRD1: 12900}: alias -> previous-release ID
+    crossmatch: null            #   {catalog: <previous direct_catalog>, tag: <old>, prefix: <old prefix>, radius_arcsec: 0.5}
+    aliases: {}                 #   {<alias>: <old ID>}: alias -> previous-release ID
     save_detection: true        #   deep_detection.asdf (stack + noise)
   catalog_mosaic:               # step catalog-mosaic (after mosaic; imaging/mosaic_phot.py)
     enabled: false
@@ -174,8 +174,9 @@ imaging:
 
 grism:
   trace:
-    backend: optical_model      # optical_model | axe_conf
-    model_path: null            # null = the delivery pinned in roman_disperser's data-versions.lock
+    backend: optical_model      # optical_model (roman_disperser, pre-flight) | gdps (official in-flight; flight.yaml) | axe_conf
+    model_path: null            # null = optical_model: the delivery pinned in roman_disperser's data-versions.lock;
+                                #   gdps: the model shipped with roman_gdps_optical_model (or a CRDS optmodel YAML)
     order: "1"
     wave_range_um: [0.95, 1.95]
     self_calibrate: true        # step tracecal: measure trace offsets on bright stars in the grism data
@@ -185,9 +186,9 @@ grism:
     backend: optical_model      # optical_model (per-SCA roman_disperser curves) | axe
     order: "1"
     epochs: []                  # in-flight sets by exposure start MJD: [{directory, mjd_min, mjd_max}] ([min, max), null =
-                                #   open; first match; else `directory`), e.g. fluxcal_v2 nov08 < 61364 <= dec01
+                                #   open; first match; else `directory`)
     mjd_table: null             # exposure MJDs for frames prepared without RG_MJD (visit-dates json or ecsv exposure, mjd)
-    position_term: null         # per-SCA (1 + p(x, y)) table (sca, gx, gy), e.g. fluxcal_v2/position_term_v2.ecsv
+    position_term: null         # per-SCA (1 + p(x, y)) table (ECSV: sca, gx, gy)
   background:
     median_min_frames: 5        # build a per-SCA median sky when at least this many exposures exist
     box_size: [128, 128]
@@ -224,18 +225,18 @@ grism:
       poly_order: 2             # Legendre order of the multiplier of the flat-f_nu spectrum
       iterations: 1
       sed_uncertainty: 0.05     # residual SED error of a refined source
-    # per-source inputs (grism/contam_sources.py; built once per run into prepared/contam_sources/).  v1.2.0.1 model:
+    # per-source inputs (grism/contam_sources.py; built once per run into prepared/contam_sources/).  Simpler model:
     # normalisation kron, sed.mode flat (or colours), extended.enabled false.
     normalisation: total        # total: f_tot_<band> (uJy, deep catalogue Kron x c(r)) of the first measured norm_bands;
-    norm_bands: [F146, F158, F129, F106, F184, F087, F062, F213]   # kron: the detection-band Kron flux (v1.2.0.1)
+    norm_bands: [F146, F158, F129, F106, F184, F087, F062, F213]   # kron: the detection-band Kron flux
     sed:                        # each source's spectrum (a multiplier of flat f_nu, normalised over its norm band):
       mode: template            #   template: best photo-z template at the source's photo-z fitted to its f_tot colours
       bands: [F062, F087, F106, F129, F158, F184, F213]   # -> photometry: log-linear interpolation of the f_tot colours
-      min_snr: 3.0              #   between the band pivots -> flat.  colours: the v1.2.0.1 Legendre fit to mag_<band>.
+      min_snr: 3.0              #   between the band pivots -> flat.  colours: a Legendre fit to mag_<band>.
       min_bands: 2              # never F146 (no colour: it spans the grism band)
       template_min_bands: 3
       templates: null           # eazy .param or a directory of template FITS; null = eazy-py's sfhz/blue_sfhz_13 if installed
-      photz: {}                 # {z_column: z_phot} (catalogue) or {file: photz.fits, id_column: id_v1201, file_id_column: ID}
+      photz: {}                 # {z_column: z_phot} (catalogue) or {file: photz.fits, id_column: <ID column>, file_id_column: ID}
       interp_floor: 0.08        # shape error of the interpolated spectrum between pivots (in quadrature)
       template_floor: 0.05
       max_err: 0.5
@@ -243,7 +244,7 @@ grism:
       sed_floor: 0.05           # (colours mode) shape error between the band pivots, in quadrature
       reference_band: null      # (colours mode) e.g. F158: catalog_mosaic's forced mosaic colours (mag_<band>_ap)
     extended:                   # light outside the segmentation-masked cut-out of bright sources: empirical WFI PSF wings
-      enabled: true             #   (stacked EDF-N stars, to ~10" + power law) and a PSF-convolved Sersic beyond the segment
+      enabled: true             #   (stacked stars, to ~10" + power law) and a PSF-convolved Sersic beyond the segment
       mag_limit: 23.0           # (n of sersic_n that best fits the segment's outer pixels, scaled to the segment's flux)
       sersic_n: [1.0, 4.0]
       point_re_px: 0.3          # intrinsic half-light radius below which a source is a point source (PSF only)
@@ -309,15 +310,15 @@ grism:
     sidecar_compression: GZIP_2 # lossless; none = larger but ~20x faster full per-exposure reads
     storage: zarr               # zarr: one Zarr store per group (extract2d/spec2d.zarr) + Parquet 1-D spectra
                                 #   (extract1d/spec1d.parquet); fits: per-source files.  Readers take either; per-object
-                                #   FITS on demand: `romanxyz export-objects` (--format 1 for RomanXYZ_portal; products/build
-                                #   exports itself).  PI 2026-12-13
+                                #   FITS on demand: `romanxyz export-objects` (--format 1: one file per source; products/build
+                                #   exports itself)
     store_block_mb: 512         # zarr: each worker writes its buffered sources as one block (no locking) at this size
     frame_planes: candidates    # per-exposure planes: candidates = none at extraction (except the two keys below); the
                                 #   line candidates at S/N >= prune.min_line_snr are re-extracted with theirs right after
                                 #   the line search (or --step frame-planes).  all = every source
     frame_planes_max_mag: null  # also keep them at extraction for sources brighter than this (Kron mag) or listed in
     frame_planes_ids_file: ""   #   this file (one ID per line or a table with ID)
-    frame_plane_dtype: float32  # PI 2026-12-13: ALL per-exposure planes float32 (float16 SPEC2D / CONTAM2D / LINE2D move
+    frame_plane_dtype: float32  # all per-exposure planes float32 (float16 SPEC2D / CONTAM2D / LINE2D move
                                 #   per-exposure line S/N by up to 0.30 / 0.30 / 0.012). float16: the planes listed in
     frame_plane_float16: []     #   frame_plane_float16; quantized: SPEC2D / LINE2D / CONTAM2D / CONTAMERR2D as int32
     frame_plane_quantize: 1000  #   multiples of WHT^-1/2 / Q (Q 1000: pixels within 0.0005 sigma, line S/N within 0.003)
@@ -413,7 +414,7 @@ grism:
     reject_order0: true         # clean=False when the line sits on another source's zeroth-order image (column order0):
     order0_mag_limit: 22.0      #   sources brighter than this; their order-0 images are compact and mimic lines
     order0_radius_pix: 5.0
-    order0_external:            # item 7 (grism/order0.py): order-0 images of sources beyond the frame's source list
+    order0_external:            # grism/order0.py: order-0 images of sources beyond the frame's source list
       enabled: true
       legacy: null              # Legacy DR10 table (ra, dec, flux_z, flux_w1, gaia_phot_g_mean_mag, brick_primary)
       euclid: null              # Euclid MER table (ra, dec, flux_y_templfit, flux_h_templfit)
@@ -447,8 +448,9 @@ grism:
     max_xcen_pix: 2.0           # line centroid this far off the trace centre: "offtrace" (a neighbour's line)
     missing_ratio: 0.3          # S/N below this fraction of the expected in another exposure: "missing"
     reference: coadd            # the line = strongest peak of the coadd of all exposures; each roll combined and judged
-                                #   against it (single: the strongest single exposure, the pre-2026-12-13 rule: with tens of
-                                #   exposures that is mostly a noise / CR spike, and 296/303 deep EDF-N sources were flagged)
+                                #   against it (single: the strongest single exposure, the older rule: with tens of
+                                #   exposures that is mostly a noise / CR spike; on the deep EDF-N commissioning field
+                                #   296 of 303 sources were flagged)
     judge_snr: 4.0              # coadd mode: a roll must see the line at this S/N to be judged "shift" / "offtrace"
     missing_reference: others   # single mode: expected flux = the other exposures' mean (max: the strongest exposure)
     edge_A: 500.0               # band-edge zone ignored

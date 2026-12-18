@@ -2,8 +2,8 @@
 
 A frame WCS with SIP distortion (forward A/B order 5, inverse AP/BP order 3 for the Roman SCAs) is only valid near
 its detector.  ``world_to_pixel_values`` of a position far off the detector (another SCA, or 0.5 deg away) does not
-converge and returns a point ON the detector; RomanXYZ v1.2.0 put 1.4-3.8% of its grism source-list entries (and
-contamination models) there (scratch/sip_check).  :func:`project_to_frame` guards every catalogue -> frame
+converge and returns a point ON the detector; without a guard 1.4-3.8% of the grism source-list entries (and
+contamination models) of the commissioning fields landed there.  :func:`project_to_frame` guards every catalogue -> frame
 projection with
 
 1. a sky pre-cut: positions farther from the frame centre than the detector half-diagonal + ``margin_pix`` are not

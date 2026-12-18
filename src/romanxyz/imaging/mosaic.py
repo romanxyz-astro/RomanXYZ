@@ -17,7 +17,7 @@ residual spikes carried by a minority of the exposures); with fewer, the plain i
 is resampled once into ``cache_dir`` (an SSD directory; ~140 MB per exposure, removed per band) and the mosaic is
 combined in ``clip_tile``-px tiles.  ``weight`` is then the sum of the kept weights, ``nexp`` the overlapping count.
 
-``zp`` (next round, items 12 / 14): every exposure is scaled to the band's reference AB zero point
+``zp``: every exposure is scaled to the band's reference AB zero point
 (``10^(0.4 (zp_ref - RG_ZP + dz))``, ``dz`` the measured per-program/epoch + per-SCA terms of :mod:`.zpterms`) before the
 combine, so that the mosaic's e-/s refer to one zero point, ``meta.zeropoint_ab``.
 """
@@ -52,7 +52,7 @@ def _footprint_zp(path):
 
 def exposure_scales(files: list, zps: list, band: str, zp_cfg: dict | None) -> tuple[np.ndarray, float, list]:
     """``(scale, zp_ref, dz)``: per-exposure multiplicative factors that put each exposure on the band's reference AB
-    zero point (item 14).  ``zp_cfg``: ``normalise`` (scale by 10^(0.4 (zp_ref - RG_ZP)): the per-SCA photometric
+    zero point.  ``zp_cfg``: ``normalise`` (scale by 10^(0.4 (zp_ref - RG_ZP)): the per-SCA photometric
     keywords differ by ~0.04 mag rms), ``terms`` (a :mod:`.zpterms` table: measured per-program/epoch + per-SCA terms,
     ``RG_ZP - dz``), ``reference`` ({band: zp}; default the median RG_ZP of the band), ``epoch`` (term key
     granularity).  Without ``zp_cfg`` (or normalise false and no terms) every factor is 1 and ``zp_ref`` the median."""

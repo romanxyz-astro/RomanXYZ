@@ -1,5 +1,5 @@
 """Deep multi-band detection catalogue (imaging/deepcat.py), zero-point terms (imaging/zpterms.py) and the mosaic
-zero-point normalisation (next round, NEXT_ROUND_TODO items 12-14, 17, 28)."""
+zero-point normalisation."""
 
 import asdf
 import numpy as np
@@ -69,8 +69,8 @@ def deep(tmp_path_factory):
         old["RA"][k], old["DEC"][k] = w.all_pix2world(x, y, 0)
     old.write(d / "old.ecsv", format="ascii.ecsv")
     cfg = {"tile": 300, "margin": 64, "weight_smooth": 16, "background_box": 64, "detect_background_box": 32,
-           "crossmatch": {"catalog": str(d / "old.ecsv"), "tag": "v1201", "prefix": "COMT2", "radius_arcsec": 0.5},
-           "aliases": {"LRD1": 12900}, "random_radii": [1, 2, 3, 4, 6, 8, 12], "n_random": 300}
+           "crossmatch": {"catalog": str(d / "old.ecsv"), "tag": "prev", "prefix": "OLD", "radius_arcsec": 0.5},
+           "aliases": {"SRC1": 12900}, "random_radii": [1, 2, 3, 4, 6, 8, 12], "n_random": 300}
     res = deepcat.build_deep_catalog([mos], d / "catalogs", cfg, n_workers=1)
     t = Table.read(res["catalog"], format="ascii.ecsv")
     return {"dir": d, "res": res, "t": t, "srcs": srcs, "wcs": w}
@@ -107,7 +107,7 @@ def test_deep_catalog_interface_and_ids(deep):
     t, d = deep["t"], deep["dir"]
     for c in ("ID", "RA", "DEC", "mag_ab", "kron_flux", "kron_fluxerr", "a", "b", "theta", "flux_radius", "x", "y", "snr",
               "repeat_confirmed", "saturated", "sat_npix", "mag_f158_ap", "snr_f158_ap", "flux_f106_ap", "name", "deep_flag",
-              "single_band", "snr_stack", "theta_sky", "f_tot_F158", "id_v1201", "alias"):
+              "single_band", "snr_stack", "theta_sky", "f_tot_F158", "id_prev", "alias"):
         assert c in t.colnames, c
     assert t.meta["xy_frame"] == "mosaic"
     assert np.all(np.diff(np.asarray(t["ID"])) > 0)
@@ -118,13 +118,13 @@ def test_deep_catalog_interface_and_ids(deep):
     assert np.allclose(zp, ZP, atol=1e-4)
     assert set(np.asarray(t["band"])[k]) <= {"F146"}
     # crossmatch + alias: the old 12900 sat on the star at (370, 370)
-    xm = Table.read(d / "catalogs" / "id_crossmatch_v1201.ecsv", format="ascii.ecsv")
-    new = int(xm["ID"][xm["ID_v1201"] == 12900][0])
+    xm = Table.read(d / "catalogs" / "id_crossmatch_prev.ecsv", format="ascii.ecsv")
+    new = int(xm["ID"][xm["ID_prev"] == 12900][0])
     row = t[np.asarray(t["ID"]) == new][0]
     assert np.hypot(row["x"] - 370, row["y"] - 370) < 0.6
     al = Table.read(d / "catalogs" / "aliases.ecsv", format="ascii.ecsv")
-    assert al["alias"][0] == "RomanXYZ-J269p65-LRD1" and int(al["ID"][0]) == new
-    assert row["alias"] == "RomanXYZ-J269p65-LRD1"
+    assert al["alias"][0] == "RomanXYZ-J269p65-SRC1" and int(al["ID"][0]) == new
+    assert row["alias"] == "RomanXYZ-J269p65-SRC1"
     # direct_catalog + thumbnails (grism interface) and the segmentation map
     dc = Table.read(d / "catalogs" / "direct_catalog.ecsv", format="ascii.ecsv")
     assert len(dc) == len(t)

@@ -36,8 +36,8 @@ pandas = ">=2.3.3,<3"
 romanxyz = { path = ".", editable = true }
 # Optical model for spectral traces and sensitivities, pinned to the 0.15.0 release commit.
 roman_disperser = { git = "https://github.com/roman-grs-pit/roman_disperser.git", rev = "be89b07b28a39cac711f32a5d8ea0f0b840b34f8" }
-# Readers for romancal L2 ASDF products.
-roman_datamodels = "*"
+# Readers for romancal L2 ASDF products (MAST serves romancal 1.2 products, which need roman_datamodels >= 1.2).
+roman_datamodels = ">=1.2"
 
 # Optional post-processing environment (`pixi run -e post ...`): EAZY photometric
 # redshifts and the placeholder spectral model.  Not needed for the reduction.
@@ -51,5 +51,13 @@ eazy = "*"
 # eazy-py's templates and filter curves (~220 MB; includes the Roman WFI filters).
 fetch-eazy = "python -c 'import eazy; eazy.fetch_eazy_photoz()'"
 
+# Optional environment for flight data (`pixi run -e gdps ...`): the official in-flight WFI grism
+# optical model of the SSC GDPS pipeline (trace backend `gdps`, configs/flight.yaml).  The repository
+# has no tags; pinned to a commit.  CRDS (https://roman-crds.stsci.edu/) holds the authoritative model files.
+[feature.gdps.pypi-dependencies]
+roman-gdps-optical-model = { git = "https://github.com/RomanSpaceTelescope/GDPS_optical_model.git", rev = "7a5de6cacdc901854ad1e4aa601d0d63d72af7ee" }
+
 [environments]
+default = { solve-group = "default" }
 post = ["post"]
+gdps = { features = ["gdps"], solve-group = "default" }

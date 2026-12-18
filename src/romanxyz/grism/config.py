@@ -44,12 +44,12 @@ class GrismConfig:
     frame_planes_max_mag: float | None = None
     frame_planes_ids_file: str = ""
     # zarr, per-exposure planes: "float32"; "float16" for the planes in frame_plane_float16 (|x| < 6e4, else float32;
-    # relative rounding 5e-4; the 2026-12-13 check allows only CONTAMERR2D: float16 SPEC2D / CONTAM2D / LINE2D move
+    # relative rounding 5e-4; acceptable only for CONTAMERR2D: float16 SPEC2D / CONTAM2D / LINE2D move
     # per-exposure line S/N by up to 0.30 / 0.012); "quantized": SPEC2D / LINE2D / CONTAM2D / CONTAMERR2D as int32
     # multiples of sigma / frame_plane_quantize (sigma = WHT2D^-1/2 per pixel; Q = 1000: every pixel within 0.0005 sigma,
     # per-exposure line S/N within 0.003).  WHT2D, COVX2D, DQ2D, WAVE and all coadds are stored exactly.
     frame_plane_dtype: str = "float32"
-    frame_plane_float16: tuple = ()          # PI 2026-12-13: every per-exposure plane float32
+    frame_plane_float16: tuple = ()          # default: every per-exposure plane float32
     frame_plane_quantize: float = 1000.0
     # Extended sources (direct-image half-light radius >= this, px; 0 = every source) keep everything: per-roll
     # coadds, all per-exposure planes, line stamps / maps (kinematics).  Compact sources keep the coadd and, per
@@ -80,8 +80,6 @@ class GrismConfig:
     # Flux unit of extracted spectra: f_lambda in units of 1e-17 erg/s/cm^2/A.
     flux_scale: float = 1e-17
     line_search: bool = True
-    # Set by the workflow when restricted calibration assets are in use (products get RESTRICT = T).
-    restricted: bool = False
     trace: dict = field(default_factory=dict)
     sensitivity: dict = field(default_factory=dict)
     # Do the exposures agree on the lines before they are coadded (grism/rollcheck.py)?

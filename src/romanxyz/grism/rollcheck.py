@@ -21,11 +21,11 @@ continuum-filtered ``LINE2D`` (flux-calibrated, native sampling):
 4. its S/N there is compared with what the line flux predicts for this
    exposure's noise; below ``missing_ratio`` of that is ``missing``.  The
    predicted flux is the inverse-variance mean of all the other exposures' fluxes
-   at the line (``missing_reference: others``, default since 2026-12-13): the
+   at the line (``missing_reference: others``, the default): the
    strongest single exposure (``max``, the old rule) is the maximum of N noisy
    measurements, biased high by ~sqrt(2 ln N) sigma, so with tens of exposures
    at per-exposure S/N of a few nearly every real line was ``missing`` (EDF-N
-   v1.2.0.1, S/N >= 10 lines: 8 % at 2-10 exposures, 58 % at 20-40, 67 % at >= 40);
+   commissioning field, S/N >= 10 lines: 8 % at 2-10 exposures, 58 % at 20-40, 67 % at >= 40);
 5. the line's centroid across the trace (all aperture rows) is measured in
    each exposure; more than ``max_xcen_pix`` from the centre is ``offtrace``;
 6. otherwise ``|shift| > max_shift_pix`` is ``shift``, else ``ok``.
@@ -137,10 +137,10 @@ def _combine(fv):
 
 
 def roll_consistency_coadd(fits_list, cfg: dict | None = None, groups=None):
-    """The roll check against the coadd (default since 2026-12-13).  The line is the strongest peak of the
+    """The roll check against the coadd (the default).  The line is the strongest peak of the
     inverse-variance coadd of all exposures (not of one exposure: with tens of exposures at per-exposure S/N of a few,
     the strongest single-exposure peak is mostly a noise / cosmic-ray residual, and the old test then called nearly every
-    deep line ``missing``, ``shift`` or ``offtrace``: EDF-N deep region 296 of 303 sources).  Each group (roll) is
+    deep line ``missing``, ``shift`` or ``offtrace``: 296 of 303 sources in the deep EDF-N commissioning region).  Each group (roll) is
     combined the same way and judged as a whole: its shift is the lag that best matches the coadd profile; ``missing``
     when its S/N at the line is below ``missing_ratio`` of what the other groups' mean flux predicts for its noise;
     ``shift`` / ``offtrace`` only when the group sees the line at S/N >= ``judge_snr`` (offtrace: its cross-trace
@@ -231,7 +231,7 @@ def roll_consistency_coadd(fits_list, cfg: dict | None = None, groups=None):
 
 
 def roll_consistency_single(fits_list, cfg: dict | None = None, groups=None):
-    """The pre-2026-12-13 check: the reference is the single exposure with the strongest peak.  Per-exposure ``[{line_shift_pix, line_snr, line_xcen_pix}]`` and a summary ``{status, max_shift_pix, ref, wave_A}``.
+    """The older check: the reference is the single exposure with the strongest peak.  Per-exposure ``[{line_shift_pix, line_snr, line_xcen_pix}]`` and a summary ``{status, max_shift_pix, ref, wave_A}``.
 
     ``groups``: exposure indices per roll (default: each exposure alone); ``missing`` and ``shift`` are judged per
     group (module docstring).  ``max_shift_pix`` is the largest |shift| of a group."""

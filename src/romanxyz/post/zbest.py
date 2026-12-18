@@ -41,10 +41,10 @@ at z_best: what the line the selections measure is), ``p_best`` (posterior of th
 p >= 0.8, B: p >= 0.5, both with contam_frac <= 0.3; C), ``z_ls``, ``anchor_ls``, ``z_lineid`` (the unweighted
 line-ID z), ``z_conflict`` (|z_best - z_ls| > conflict_tol (1 + z_ls)), ``ln_photz_best``, ``ln_magsize_best``.
 
-Grades (:func:`assign_grades`; next round, 2026-12-13).  ``z_grade_raw`` is the p-threshold grade; ``z_grade`` applies
+Grades (:func:`assign_grades`).  ``z_grade_raw`` is the p-threshold grade; ``z_grade`` applies
 the demotions, each recorded in ``grade_flags`` (comma-separated; flags, so nothing is thrown away):
 
-* ``conflict``: z_conflict -> C (the line ID and the line search disagree: ~55% pure in EDF-N grade A, 2% in FLO);
+* ``conflict``: z_conflict -> C (the line ID and the line search disagree: ~55% pure in EDF-N grade A, 2% in the First Look field);
 * ``oii_highz``: a single-line [OII] identification (anchor OII3727, <= 1 line) at z_best > ``demote_oii_zmin`` -> C
   (a lone line read as [OII] at z 3-3.8: 0/12 right against NIRSpec / DESI / Euclid);
 * line-search flags of the rank-1 line: each of ``demote_columns`` that is True -> C (the zeroth-order hits ``order0``

@@ -13,11 +13,15 @@ Conventions (everywhere in RomanXYZ):
   the SAPPHIRES GRISMC branch: one sample per detector row.
 * Wavelengths are microns.
 
-Two backends:
+Three backends:
 
 ``optical_model``
-    The roman_disperser optical model (SCA -> FPA -> MPA -> SCA).  Default for
-    real data and for anything simulated with roman_disperser.
+    The roman_disperser optical model (SCA -> FPA -> MPA -> SCA; pre-flight
+    delivery).  Default, and the model of the roman_disperser simulations.
+``gdps``
+    The official in-flight WFI grism optical model of the Roman SSC GDPS
+    pipeline (``roman_gdps_optical_model``; optional dependency).  Used for
+    flight data (``configs/flight.yaml``).
 ``axe_conf``
     aXe ``.conf`` trace/dispersion polynomials, needed for the Wang et al. 2022
     HLSS simulations, which were made with aXeSIM.  aXeSIM disperses along x,
@@ -196,6 +200,12 @@ class TraceModel:
         out = copy.copy(self)
         out.offsets = self.offsets.for_frame(path)
         return out
+
+    def bind_pointing(self, path) -> "TraceModel":
+        """This model bound to the pointing of grism exposure ``path`` (backends that place traces from the sky
+        position, ``gdps``); the others are returned unchanged.  :meth:`for_frame` binds it too."""
+
+        return self
 
     def curve(self, sca: int, x0: float, y0: float) -> TraceCurve:  # pragma: no cover - abstract
         raise NotImplementedError
@@ -387,9 +397,12 @@ class OpticalModelTrace(TraceModel):
         dys = rows - y0
         return np.interp(dys - off_y, dy, dx) + tx, dys, np.interp(dys - off_y, dy, wave)
 
+    def _cache_tag(self):
+        return ""                      # curves depend on the bound exposure (gdps): part of the cache key
+
     def _order1_slope(self, sca: int, x0: float, y0: float) -> float:
         if getattr(self, "_order1", None) is None:
-            self._order1 = OpticalModelTrace(self.model_path, order="1", wave_range=(1.0, 1.9))
+            self._order1 = type(self)(self.model_path, order="1", wave_range=(1.0, 1.9))
         c = self._order1.curve(sca, x0, y0)
         if c.dy.size < 3:
             return 0.0
@@ -448,8 +461,8 @@ class OpticalModelTrace(TraceModel):
         # both taking the order-1 slope from their own order-1 model, the refinement pass), so the last CURVE_CACHE
         # curves are kept, keyed by model file, order and grid as well: every model instance of the same file shares
         # them.  A cached curve is the very result of the single-source call (a batched call differs at float32 rounding).
-        key = (str(self.model_path), self.order, len(self.wave_grid), float(self.wave_grid[1] - self.wave_grid[0]),
-               int(sca), type(x0), float(x0), type(y0), float(y0))
+        key = (self.name, self._cache_tag(), str(self.model_path), self.order, len(self.wave_grid),
+               float(self.wave_grid[1] - self.wave_grid[0]), int(sca), type(x0), float(x0), type(y0), float(y0))
         cache = _CURVES
         hit = cache.get(key)
         if hit is None:
@@ -469,6 +482,175 @@ class OpticalModelTrace(TraceModel):
         return xs[:, ib] + offs[:, 0], ys[:, ib] + offs[:, 1], xs[:, ir] + offs[:, 0], ys[:, ir] + offs[:, 1]
 
 
+# ---------------------------------------------------------------------------
+# GDPS (official in-flight) optical-model backend
+# ---------------------------------------------------------------------------
+
+
+#: The model file shipped with roman_gdps_optical_model (first in-flight calibration, programs 1012 + 1014).
+GDPS_DEFAULT_MODEL = "roman_wfi_grism_optmodel_20261214.yaml"
+
+_FRAME_GEOMETRY: dict = {}      # prepared grism frame -> (name, pointing, WCS), read once per process
+
+
+def gdps_pointing(header) -> dict:
+    """WFI_CEN pointing ``{ra, dec, pa, k}`` of an exposure for GDPS ``calculate_fpa_pos``, from the L2 pointing keywords
+    that prepare copies into the frame's primary header (``RG_V1RA`` ... :data:`romanxyz.io.POINTING_KEYS`).
+
+    As GDPS prescribes: the target keywords when the target aperture is ``WFI_CEN``, else ``wfi_cen_pointing`` of the
+    V1 keywords (calibration programs place targets on other apertures).  ``k`` is the velocity-aberration scale
+    (``meta.velocity_aberration.scale_factor``), 1 for romancal 1.0.x, whose V1 keywords are already de-aberrated."""
+
+    def get(key):
+        v = header.get(key)
+        if v is None:
+            raise KeyError(f"no {key} in the prepared frame: the gdps trace backend needs the L2 pointing keywords "
+                           "(romancal L2 inputs; re-run grism prepare with --overwrite)")
+        return v
+
+    k = 1.0 if str(header.get("RG_CALV", "")).startswith("1.0") else float(get("RG_VASC"))
+    if str(header.get("RG_TAPER", "")).strip().upper() == "WFI_CEN":
+        return {"ra": float(get("RG_TRA")), "dec": float(get("RG_TDEC")), "pa": float(get("RG_PAAP")), "k": k}
+    from roman_gdps_optical_model.calc_pointing import wfi_cen_pointing
+
+    p = wfi_cen_pointing(float(get("RG_V1RA")), float(get("RG_V1DEC")), float(get("RG_V3PA")), k)
+    return {"ra": p["target_ra"], "dec": p["target_dec"], "pa": p["pa_aperture"], "k": k}
+
+
+def prepared_frame(path) -> Path:
+    """The prepared grism frame of ``path``: itself (``*_prep.fits``) or, for a per-frame product (source list,
+    contamination model, ...), ``<grism dir>/prepared/<frame>_prep.fits``."""
+
+    p = Path(str(path))
+    if p.name.endswith("_prep.fits"):
+        return p
+    cand = p.parent.parent / "prepared" / f"{frame_key(p)}_prep.fits"
+    if cand.exists():
+        return cand
+    raise FileNotFoundError(f"no prepared grism frame for {path!r} (the gdps trace backend reads its pointing and WCS)")
+
+
+def frame_geometry(path):
+    """``(name, pointing, WCS)`` of the prepared grism frame of ``path`` (cached)."""
+
+    from astropy.io import fits
+    from astropy.wcs import WCS
+
+    p = prepared_frame(path)
+    key = str(p.resolve())
+    if key not in _FRAME_GEOMETRY:
+        with fits.open(p, memmap=False) as hdul:
+            pointing = gdps_pointing(hdul[0].header)
+            wcs = WCS(hdul["SCI"].header if "SCI" in hdul else hdul[1].header)
+        _FRAME_GEOMETRY[key] = (frame_key(p), pointing, wcs)
+    return _FRAME_GEOMETRY[key]
+
+
+class GdpsTrace(OpticalModelTrace):
+    """Trace from the GDPS optical model (``roman_gdps_optical_model``, the SSC grism pipeline's model).
+
+    ``model_path``: a GDPS optical-model YAML (e.g. a newer CRDS ``optmodel`` delivery); default
+    :data:`GDPS_DEFAULT_MODEL` from the installed package.  Orders ``1``, ``0``, ``2`` (and ``m1``) as defined
+    there; the order handling and caches are those of :class:`OpticalModelTrace`.
+
+    GDPS places a source from its sky position and the exposure's WFI_CEN pointing (sky -> FPA with
+    ``calculate_fpa_pos``), not from its detector pixel: the model must be bound to a grism exposure
+    (:meth:`for_frame` / :meth:`bind_pointing`), which supplies the pointing (:func:`gdps_pointing`) and the frame WCS
+    that turns the source's ``(x0, y0)`` back into RA, Dec.  Unbound calls raise.  (Feeding the pixel through
+    GDPS ``convert_sca_to_fpa`` instead puts the trace 20-320 px off on EDF-N commissioning data.)
+
+    Pixel convention: GDPS SCA pixels are 0-indexed NumPy positions with ``x`` = column, as in RomanXYZ (its demo
+    overlays the traces on the L2 array with pixel centres at 0 ... 4087; confirmed on EDF-N stars), so its trace
+    positions are used unchanged (roman_disperser instead is 1-indexed).  ``trace_sca_x/y`` include the in-flight
+    chip distortion.
+    """
+
+    name = "gdps"
+    _frame = None
+
+    def bind_pointing(self, path) -> "GdpsTrace":
+        out = copy.copy(self)
+        out._frame = frame_geometry(path)
+        out.__dict__.pop("_order1", None)          # bound to this exposure too (on first use)
+        return out
+
+    def for_frame(self, path) -> "GdpsTrace":
+        return super().for_frame(path).bind_pointing(path)
+
+    def _cache_tag(self):
+        return self._frame[0] if self._frame is not None else ""
+
+    def _load_model(self, sca: int | None = None):
+        path = str(self.model_path) if self.model_path else None
+        if path is None:
+            from importlib.resources import files
+
+            path = str(files("roman_gdps_optical_model") / "config" / GDPS_DEFAULT_MODEL)
+        if path not in self._model:
+            from roman_gdps_optical_model import RomanOpticalModel
+
+            self._model[path] = RomanOpticalModel(config_file=path)
+        return self._model[path]
+
+    def sky_curves(self, sca: int, ra, dec, pointing: dict, wave=None):
+        """Absolute trace positions on ``sca`` (0-indexed, shape (N, n_wave)) of sources at ``ra``, ``dec`` (deg) in an
+        exposure with ``pointing`` (:func:`gdps_pointing`).  The steps of GDPS ``calculate_fpa_pos`` +
+        ``_get_beam_trace`` (width 1), vectorised over sources: sky -> FPA, trace reference point (MPA), inverse
+        dispersion (offset along the trace vs wavelength) and curvature polynomials (Horner), back to SCA with the
+        chip distortion."""
+
+        import warnings
+
+        from numpy.polynomial.polynomial import polyval
+        from roman_gdps_optical_model.optical_model_utils import transform_wl
+
+        m = self._load_model()
+        ra = np.atleast_1d(np.asarray(ra, dtype=float))
+        dec = np.atleast_1d(np.asarray(dec, dtype=float))
+        wl = self.wave_grid if wave is None else np.atleast_1d(np.asarray(wave, dtype=float))
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")     # GDPS warns per call when an SCA has no distortion terms
+            xf, yf = m.coords.calculate_fpa_pos(ra=ra, dec=dec, pointing_ra=pointing["ra"], pointing_dec=pointing["dec"],
+                                                pointing_pa=pointing["pa"], va_scale_factor=pointing["k"])
+            xm, ym = m.get_map_coords(xf, yf, order=self.order)
+            crv, ids = m.get_trace_coeffs(xf, yf, order=self.order)
+            dely = polyval(transform_wl(wl, m.wl_reference, m.wl_transform.lower()), ids)      # (N, n_wave), mm
+            delx = polyval(dely, crv[:, :, None], tensor=False)
+            xs, ys = m.coords.convert_mpa_to_sca(xm[:, None] + delx, ym[:, None] + dely, int(sca))
+        return np.asarray(xs, float), np.asarray(ys, float)
+
+    def curves(self, sca: int, x0, y0, wave=None):
+        """Dispersed positions for many sources at detector ``(x0, y0)`` of the bound exposure, shape (N, n_wave)
+        (``wave``: default the model's grid): their RA, Dec from the frame WCS, then :meth:`sky_curves`."""
+
+        if self._frame is None:
+            raise RuntimeError("gdps trace model used without an exposure: GDPS places traces from the source's sky "
+                               "position and the exposure's pointing; bind it with trace_model.for_frame(<grism frame>)")
+        _, pointing, wcs = self._frame
+        x = np.atleast_1d(np.asarray(x0, dtype=float))
+        y = np.atleast_1d(np.asarray(y0, dtype=float))
+        ra, dec = wcs.all_pix2world(x, y, 0)
+        return self.sky_curves(sca, ra, dec, pointing, wave)
+
+    def _order1_slope(self, sca: int, x0: float, y0: float) -> float:
+        if getattr(self, "_order1", None) is None:
+            self._order1 = GdpsTrace(self.model_path, order="1", wave_range=(1.0, 1.9))
+            self._order1._frame = self._frame
+        return super()._order1_slope(sca, x0, y0)
+
+    def curve(self, sca: int, x0: float, y0: float) -> TraceCurve:
+        c = super().curve(sca, x0, y0)
+        ok = np.isfinite(c.dx) & np.isfinite(c.dy)      # GDPS leaves points > 1000 px off the SCA undefined (NaN)
+        return c if ok.all() else TraceCurve(dx=c.dx[ok], dy=c.dy[ok], wave=c.wave[ok])
+
+    def trace_extent(self, sca: int, x, y):
+        # Only the two end wavelengths (the same grid samples as the full curves): fast for whole catalogues.
+        keep = (self.wave_grid >= self.wave_range[0]) & (self.wave_grid <= self.wave_range[1])
+        xs, ys = self.curves(sca, x, y, wave=self.wave_grid[np.where(keep)[0][[0, -1]]])
+        offs = np.array([self.offsets.get(sca, xi, yi) for xi, yi in zip(np.atleast_1d(x), np.atleast_1d(y))]).reshape(-1, 2)
+        return xs[:, 0] + offs[:, 0], ys[:, 0] + offs[:, 1], xs[:, 1] + offs[:, 0], ys[:, 1] + offs[:, 1]
+
+
 def build_trace_model(config: dict) -> TraceModel:
     """Construct a backend from the ``grism.trace`` config section."""
 
@@ -481,7 +663,8 @@ def build_trace_model(config: dict) -> TraceModel:
     if backend == "axe_conf":
         extra = {k: config[k] for k in ("pattern", "step") if k in config}
         return AxeConfTrace(config["conf_dir"], offsets=offsets, wave_range=wave_range, sigma_dy_pix=sigma_dy, **extra)
-    if backend == "optical_model":
+    if backend in ("optical_model", "gdps"):
         extra = {k: config[k] for k in ("order", "wave_step") if k in config}
-        return OpticalModelTrace(config.get("model_path"), offsets=offsets, wave_range=wave_range, sigma_dy_pix=sigma_dy, **extra)
-    raise ValueError(f"Unknown trace backend {backend!r}; choose axe_conf or optical_model")
+        cls = GdpsTrace if backend == "gdps" else OpticalModelTrace
+        return cls(config.get("model_path"), offsets=offsets, wave_range=wave_range, sigma_dy_pix=sigma_dy, **extra)
+    raise ValueError(f"Unknown trace backend {backend!r}; choose axe_conf, optical_model or gdps")

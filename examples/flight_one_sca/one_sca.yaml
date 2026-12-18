@@ -1,0 +1,13 @@
+# One detector of public flight data (examples/flight_one_sca/README.md).  Layered on the flight overlay:
+#   pixi run -e gdps romanxyz reduce --config configs/flight.yaml --config examples/flight_one_sca/one_sca.yaml --n-workers 8
+# Relative paths are taken from this folder.  get_one_sca.py fills data/ (or links it to another disk).
+input_roots: [data]
+output_root: output               # --output-root DIR puts the outputs elsewhere
+asdf:
+  crds_path: data/crds            # the CRDS gain references get_one_sca.py downloads (DN/s -> e-/s)
+imaging:
+  astrometry:
+    enabled: false                # the L2 WCS of these files already matches Gaia DR3 to < 0.01" (README.md)
+post:
+  tfit:
+    enabled: false                # full-spectrum fits need the `post` environment (eazy-py); line-template redshifts run

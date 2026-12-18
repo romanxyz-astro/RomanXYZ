@@ -18,7 +18,7 @@ Steps, each resumable:
                 every exposure of the group (:mod:`.mosaic`); the source of the
                 direct-image cut-outs in the 2-D products and plots.  ``mosaic.zp``:
                 per-exposure zero-point normalisation + measured terms (:mod:`.zpterms`).
-``deepcat``     (next round, ``imaging.deep_catalog``) the group catalogue from one deep
+``deepcat``     (``imaging.deep_catalog``) the group catalogue from one deep
                 multi-band detection stack on the mosaic grid with forced photometry in
                 every band (:mod:`.deepcat`); with ``replace_direct`` it writes
                 ``direct_catalog.ecsv`` + thumbnails, and step ``all`` then skips the
@@ -58,9 +58,6 @@ def run_imaging_group(group_manifest, output_root, config: dict, step: str = "al
                       overwrite: bool = False, n_workers: int = 1) -> dict:
     if step not in VALID_STEPS:
         raise ValueError(f"step must be one of {VALID_STEPS}")
-    from ..restricted import enforce
-
-    enforce({**config, "output_root": str(output_root)})
     table = Table.read(group_manifest, format="ascii.ecsv") if not isinstance(group_manifest, Table) else group_manifest
     group_id = str(table["group_id"][0])
     output_dir = Path(output_root) / group_id / "imaging"
@@ -445,6 +442,8 @@ def mask_artifacts(exposure, art: dict, hot_mask_path=None) -> list[str]:
 def _reference_catalog(cfg: dict, direct: Table):
     from .astrometry import read_reference_coordinates, reference_from_truth
 
+    if not cfg.get("enabled", True):          # astrometry off: do not read (or require) the reference catalog
+        return None
     path = cfg.get("reference_catalog")
     if path and str(path) != "truth":
         return read_reference_coordinates(path)

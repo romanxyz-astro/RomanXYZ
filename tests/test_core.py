@@ -273,31 +273,12 @@ def test_truth_path_ignores_masked_manifest_cells(tmp_path):
     assert truth_path("--") == "" and truth_path(None) == ""
 
 
-def test_restricted_guard(tmp_path, monkeypatch):
-    """Restricted assets force outputs under the restricted root; public configurations are untouched."""
-
-    from romanxyz.restricted import RestrictedDataError, enforce, restricted_inputs
-
-    root = tmp_path / "restricted"
-    root.mkdir(mode=0o700)
-    (root / "model.yaml").write_text("x")
-    monkeypatch.setenv("ROMANXYZ_RESTRICTED_ROOT", str(root))
-    cfg = {"output_root": str(tmp_path / "work"), "grism": {"trace": {"model_path": str(root / "model.yaml")}}}
-    assert restricted_inputs(cfg) == [f"grism.trace.model_path: {root / 'model.yaml'}"]
-    with pytest.raises(RestrictedDataError):
-        enforce(dict(cfg))
-    inside = dict(cfg, output_root=str(root / "work"))
-    assert enforce(inside) and inside["_restricted"]
-    public = {"output_root": str(tmp_path / "work"), "grism": {"trace": {"model_path": str(tmp_path / "public.yaml")}}}
-    assert not enforce(public) and not public["_restricted"]
-
-
 def test_asdf_l2_reader(tmp_path):
     """romancal/I-Sim L2 ASDF: grism detection from meta, DN/s -> e-/s with the gain, DO_NOT_USE for bad pixels."""
 
     datamodels = pytest.importorskip("roman_datamodels.datamodels")
     from romanxyz.io import read_exposure
-    from romanxyz.metadata import read_rate_metadata
+    from romanxyz.metadata import MANIFEST_COLUMNS, read_rate_metadata, scan_rate_files
 
     m = datamodels.ImageModel.create_fake_data(shape=(16, 16))
     m.meta.instrument.optical_element = "GRISM"
@@ -316,13 +297,15 @@ def test_asdf_l2_reader(tmp_path):
     assert e.dq[3, 4] & 1 and not e.dq[0, 0] & 1
     row = read_rate_metadata(path)
     assert row["kind"] == "grism" and row["optical_element"] == "GRISM"
+    assert set(row) == set(MANIFEST_COLUMNS)              # asdf_labels' extra keys (mjd) stay out of the manifest
+    assert len(scan_rate_files([tmp_path], ["*_l2.asdf"], drop_unguided=False)) == 1
     with pytest.raises(ValueError):
         read_exposure(path, asdf_options={"crds_path": str(tmp_path)})  # no gain anywhere
 
 
 def test_asdf_l2_reader_scalar_gain(tmp_path):
     """Flat-fielded L2 rates take ONE gain per detector (the median of the CRDS gain map), not the per-pixel map: a
-    uniform sky stays uniform (the per-pixel map imprinted 5% channel stripes x sky, NEXT_ROUND_TODO item 24)."""
+    uniform sky stays uniform (the per-pixel map imprinted 5% channel stripes x sky)."""
 
     asdf = pytest.importorskip("asdf")
     datamodels = pytest.importorskip("roman_datamodels.datamodels")
@@ -776,7 +759,11 @@ def test_scattered_light_labels_lines(tmp_path):
     path = _synthetic_2d(tmp_path, scattered=True)
     assert scattered_light_at(path, 15000.0) == (True, 0.1)
     assert scattered_light_at(path, 12000.0)[0] is False
-    assert PRODUCT_VERSION == "v0.1"
+    import re
+
+    from romanxyz import __version__
+
+    assert re.fullmatch(r"v\d+\.\d+", PRODUCT_VERSION) and __version__.startswith(PRODUCT_VERSION[1:] + ".")
 
 
 def test_higher_orders_move_rigidly_with_the_order1_translation(monkeypatch):
@@ -1049,3 +1036,16 @@ def test_guide_flag_bits():
     assert guide_flag("grism", "WIM-TRACK") == GUIDE_WIM_ON_SPECTRAL
     assert guide_flag("grism", "unguided") == GUIDE_UNGUIDED
     assert guide_flag("direct", "") == 0
+
+
+def test_astrometry_disabled_skips_reference_catalog(tmp_path):
+    """imaging.astrometry.enabled: false must not read (or require) imaging.astrometry.reference_catalog."""
+
+    from astropy.table import Table
+
+    from romanxyz.imaging.workflow import _reference_catalog
+
+    missing = str(tmp_path / "missing_gaia.ecsv")
+    assert _reference_catalog({"enabled": False, "reference_catalog": missing}, Table()) is None
+    with pytest.raises(FileNotFoundError):
+        _reference_catalog({"enabled": True, "reference_catalog": missing}, Table())

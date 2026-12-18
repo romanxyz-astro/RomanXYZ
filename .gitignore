@@ -37,9 +37,7 @@ examples/*/output/
 *.pdf
 *.log
 
-# restricted calibration assets and model weights never enter the repository
-# (see src/romanxyz/restricted.py and scripts/check_restricted.py)
-*roman_restricted*/
+# calibration models and model weights never enter the repository
 *OpticalModel*.yaml
 *calibrated*model*
 *.joblib
@@ -51,7 +49,7 @@ examples/*/output/
 *.safetensors
 *.onnx
 
-# ad-hoc tables written into the repository root (shortlists, measurements of restricted data): keep them outside
+# ad-hoc tables written into the repository root (shortlists, measurements): keep them outside
 /*.ecsv
 /*.csv
 /bkg_diff.npy

@@ -16,7 +16,7 @@ subtraction in extract2d / stamps use exactly the same numbers.
 * **Extended light** (``extended``, sources brighter than ``extended.mag_limit``): the segmentation-masked direct
   image misses the PSF wings and the galaxy light beyond the segment.  Each such source gets a model
   ``A x (Sersic(n, r_e, q, theta) * PSF)`` outside its segment, with the empirical WFI PSF radial profile
-  (:class:`RadialPSF`, stacked EDF-N stars, to ~10" + a power-law tail), ``r_e`` from the catalogue half-light radius
+  (:class:`RadialPSF`, stacked stars of the EDF-N commissioning field, to ~10" + a power-law tail), ``r_e`` from the catalogue half-light radius
   minus the PSF's, ``n`` the better of ``sersic_n`` on the segment's outer pixels and ``A`` matching the model to the
   segment's flux; saturated / masked-core sources use the model everywhere.  The outer radius is where the light
   per detector column, ``F x 2 r I(r)``, falls below ``wing_floor_ujy``.
@@ -42,8 +42,8 @@ COLOUR_BANDS = ("F062", "F087", "F106", "F129", "F158", "F184", "F213")
 SED_KIND = {"flat": 0, "colours": 1, "photometry": 2, "template": 3}
 
 #: Empirical WFI PSF radial profile (F146, the thumbnail and grism-spanning band): median of 230 unsaturated isolated
-#: stars (16-19.5 mag) inside 12 px, 40 stars brighter than 16.5 mag beyond (scaled at 6-20 px), on the EDF-N
-#: gain-fixed mosaics (0.1075"/px; nr_detect region A; scratch/nr_contam/psf_profile.py).  log10 of the surface
+#: stars (16-19.5 mag) inside 12 px, 40 stars brighter than 16.5 mag beyond (scaled at 6-20 px), measured on the
+#: EDF-N commissioning-field mosaics (0.1075"/px).  log10 of the surface
 #: density per arcsec^2 of a unit-flux star; power law r^PSF_TAIL_BETA beyond the last point.  EE(0.32") 0.75,
 #: EE(1.1") 0.91, EE(3.2") 0.978, EE(10.8") 0.996.
 PSF_R_ARCSEC = np.array([0.0403, 0.1075, 0.1613, 0.2151, 0.2688, 0.336, 0.4301, 0.5377, 0.6721, 0.8603, 1.0754, 1.3173,
@@ -52,7 +52,7 @@ PSF_LOG10 = np.array([1.036, 0.76, 0.418, 0.109, -0.151, -0.523, -0.944, -1.179,
                       -2.558, -2.881, -3.23, -3.543, -3.797, -4.053, -4.303, -4.646, -5.011])
 PSF_TAIL_BETA = -3.34
 
-#: code defaults = the v1.2.0.1 model (configs/default.yaml switches the new inputs on)
+#: code defaults = the simpler model (Kron normalisation, flat spectra; configs/default.yaml switches the new inputs on)
 DEFAULTS = {
     "normalisation": "kron",                # total | kron (historical: detection-band Kron flux)
     "norm_bands": ["F146", "F158", "F129", "F106", "F184", "F087", "F062", "F213"],
@@ -273,7 +273,7 @@ def template_seds(catalog, z, bands, norm_band, templates, min_snr: float = 3.0,
 
 def photz_column(catalog, pz_cfg: dict) -> np.ndarray:
     """Each catalogue source's photo-z: ``z_column`` of the catalogue, or of ``file`` matched on the catalogue's
-    ``id_column`` (e.g. the deep catalogue's ``id_v1201`` against the v1.2.0.1 photo-z table)."""
+    ``id_column`` (e.g. the deep catalogue's carried-over ID column against an earlier photo-z table)."""
 
     n = len(catalog)
     pz_cfg = dict(pz_cfg or {})
@@ -315,8 +315,7 @@ class RadialPSF:
 
     @classmethod
     def from_file(cls, path):
-        """An ECSV with ``r_px`` and ``profile`` (per px^2) and meta ``pixscale_arcsec``, ``tail_beta``
-        (scratch/nr_contam/psf_profile.py output)."""
+        """An ECSV with ``r_px`` and ``profile`` (per px^2) and meta ``pixscale_arcsec``, ``tail_beta``."""
 
         from astropy.table import Table
 

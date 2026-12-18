@@ -1,8 +1,8 @@
-"""Per-program/epoch and per-SCA photometric zero-point terms (next round, NEXT_ROUND_TODO items 12 and 14).
+"""Per-program/epoch and per-SCA photometric zero-point terms.
 
 The prepared direct exposures carry the AB zero point of their own L2 photometry keywords (``RG_ZP``, per SCA); the
 band mosaics combine e-/s with one median zero point per band, and programs / epochs differ by up to ~0.14 mag
-(F146 Oct 14/18 vs Oct 30, item 12).  Here the terms are *measured on the overlaps*: the same bright, compact,
+(F146 commissioning epochs, October 14/18 vs October 30).  Here the terms are *measured on the overlaps*: the same bright, compact,
 unsaturated sources are measured in a fixed aperture in every exposure that covers them, and
 
     m(source, exposure) = m(source) + dz_epoch(band, epoch) + dz_sca(band, sca) + noise

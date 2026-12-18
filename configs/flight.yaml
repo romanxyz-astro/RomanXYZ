@@ -1,10 +1,8 @@
-# Overlay for real Roman WFI grism data (romancal L2 *_cal.asdf).  Copy, fill in the <...>, and run:
-#   pixi run romanxyz reduce --config configs/flight.yaml --n-workers 24
-# Data and everything derived from it stay under restricted_root (outputs are refused elsewhere when
-# a restricted calibration is used; keep commissioning data there regardless).
-restricted_root: <~/roman_restricted>
-input_roots: [<~/roman_restricted/commissioning/data/<visit>>]
-output_root: <~/roman_restricted/commissioning/work/<visit>>
+# Overlay for real Roman WFI grism data (romancal L2 *_cal.asdf).  Copy, fill in the <...>, and run
+# (the `gdps` environment carries the official in-flight optical model):
+#   pixi run -e gdps romanxyz reduce --config configs/flight.yaml --n-workers 24
+input_roots: [<path/to/L2 data>]
+output_root: <output dir>
 file_patterns: ["*_cal.asdf"]
 asdf:
   crds_path: null                 # null = $CRDS_PATH (gain references)
@@ -23,6 +21,8 @@ imaging:
                                   # or a number / {band: zp} (scripts/zeropoint_from_l2.py)
 grism:
   trace:
+    backend: gdps                 # official in-flight optical model (roman_gdps_optical_model); model_path: a newer
+                                  # GDPS optmodel YAML (CRDS), default the one shipped with the package
     self_calibrate: true
     apply_self_calibration: true  # the default; SCAs failing the tracecal gate stay uncorrected
   tracecal:

@@ -286,9 +286,9 @@ def asdf_scalar_gain(model, gain=None, crds_path=None) -> float:
     gain map (:func:`asdf_gain`), the same number the AB zero point uses (``meta["gain_median"]``).
 
     L2 rates are flat-fielded: a uniform sky is uniform in DN/s, and romancal's ``photom`` conversion applies to every
-    pixel alike.  Multiplying by the per-pixel gain map instead (romanxyz <= 2026-12-11) imprinted the map (5% MAD,
+    pixel alike.  Multiplying by the per-pixel gain map instead (earlier versions) imprinted the map (5% MAD,
     128-pixel amplifier-channel structure) times the sky on every frame: +41% pixel noise and 4x column stripes in
-    FLO F213 (scratch/flo_stripes, NEXT_ROUND_TODO item 24)."""
+    the First Look (program 1061) F213 frames."""
 
     return float(np.nanmedian(np.asarray(asdf_gain(model, gain, crds_path), dtype=np.float64)))
 
@@ -336,6 +336,7 @@ def _read_asdf(path: Path, meta: dict, gain=None, crds_path=None, smooth_poisson
             meta["zeropoint_ab"] = float(-2.5 * np.log10(conv)) if np.isfinite(conv) and conv > 0 else None
         except (AttributeError, TypeError, ValueError):
             meta["zeropoint_ab"] = None
+        meta.update(asdf_pointing(model))
         header = fits.Header()
         gwcs_obj = model.meta.wcs
         if gwcs_obj is not None:
@@ -346,6 +347,33 @@ def _read_asdf(path: Path, meta: dict, gain=None, crds_path=None, smooth_poisson
     dq = dq | np.where(bad, np.uint32(1), np.uint32(0))  # DO_NOT_USE
     sci = np.where(np.isfinite(sci), sci, np.nan).astype(np.float32)
     return Exposure(sci=sci, err=err, dq=dq, header=header, meta=meta, path=path)
+
+
+#: L2 pointing keywords copied to the prepared frames (header key, meta name): the gdps trace backend places each
+#: trace from the source's sky position and the exposure's WFI_CEN pointing (grism/trace.py ``gdps_pointing``).
+POINTING_KEYS = (("RG_V1RA", "ra_v1"), ("RG_V1DEC", "dec_v1"), ("RG_V3PA", "pa_v3"), ("RG_TAPER", "target_aperture"),
+                 ("RG_TRA", "target_ra"), ("RG_TDEC", "target_dec"), ("RG_PAAP", "pa_aperture"), ("RG_VASC", "va_scale"),
+                 ("RG_CALV", "cal_version"))
+
+
+def asdf_pointing(model) -> dict:
+    """``meta.pointing`` (V1 / target keywords), the velocity-aberration scale and the romancal version of an L2 image."""
+
+    meta = model.meta
+    p = getattr(meta, "pointing", None)
+    out = {}
+    for name in ("ra_v1", "dec_v1", "pa_v3", "target_ra", "target_dec", "pa_aperture"):
+        v = getattr(p, name, None) if p is not None else None
+        if _valid(v):
+            out[name] = float(v)
+    if p is not None and _valid(getattr(p, "target_aperture", None)):
+        out["target_aperture"] = str(p.target_aperture)
+    k = getattr(getattr(meta, "velocity_aberration", None), "scale_factor", None)
+    if _valid(k):
+        out["va_scale"] = float(k)
+    if _valid(getattr(meta, "calibration_software_version", None)):
+        out["cal_version"] = str(meta.calibration_software_version)
+    return out
 
 
 def _replace_wcs(header: fits.Header, wcs: WCS) -> fits.Header:
@@ -371,7 +399,7 @@ def write_exposure(exposure: Exposure, path: str | Path, history: list[str] | No
     meta = exposure.meta
     for key, name in [("RG_KIND", "kind"), ("RG_SCA", "sca"), ("RG_FIELD", "field"), ("RG_ROLL", "roll"),
                       ("RG_DITH", "dither"), ("RG_ELEM", "optical_element"), ("RG_FLAV", "flavour"), ("EXPTIME", "exptime"),
-                      ("RG_ZP", "zeropoint_ab"), ("RG_MJD", "mjd")]:
+                      ("RG_ZP", "zeropoint_ab"), ("RG_MJD", "mjd"), *POINTING_KEYS]:
         if meta.get(name) is not None and not (name == "mjd" and not np.isfinite(float(meta[name]))):
             primary.header[key] = meta[name]
     if exposure.path is not None:

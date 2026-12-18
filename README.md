@@ -27,20 +27,40 @@ images and produces:
 The step sequence, products and CLI follow the JWST/NIRCam WFSS reduction written for
 the SAPPHIRES survey. Spectral traces and sensitivities come from the
 [`roman_disperser`](https://github.com/roman-grs-pit/roman_disperser) optical model, or
-from aXe configuration files for the Wang et al. (2022) simulations.
+from aXe configuration files for the Wang et al. (2022) simulations. For flight data,
+traces come from the official in-flight WFI grism optical model of the Roman SSC
+([`GDPS_optical_model`](https://github.com/RomanSpaceTelescope/GDPS_optical_model);
+`pixi run -e gdps ...`, `configs/flight.yaml`); the CRDS deliveries
+(https://roman-crds.stsci.edu/) are the authoritative model files. Please contact the
+developers if you would like to test and run the code with our internal optical model.
 
-> **Status:** early development (v0.1), tested on simulations only. Interfaces and
-> product formats may still change.
+> **Status:** v0.2.0. Validated on simulations and used on the public Roman
+> commissioning grism data (EDF-N). Interfaces and product formats may still change.
+> See the [flight-data caveats](docs/implementation.md#flight-data-caveats).
 
 ## Documentation
 
-- [docs/quickstart.md](docs/quickstart.md): install, test data, running, reading products
+- [docs/quickstart.md](docs/quickstart.md): install, real and simulated test data, running, reading products
 - [docs/implementation.md](docs/implementation.md): algorithms, data products, noise model, wavelength uncertainties, configuration keys
 - [docs/api.md](docs/api.md): Python API
 - [docs/validation.md](docs/validation.md): results on the injection, roman_disperser and Wang et al. simulations
 - [docs/stamps.md](docs/stamps.md): the kinematic stamps, for kinematics pipelines
 
 ## Quick start
+
+Reduce one detector of public Roman grism data (EDF-N, ~2 GB from MAST):
+
+```bash
+pixi install -e gdps && pixi run -e gdps fetch-refdata
+pixi run -e gdps python examples/flight_one_sca/get_one_sca.py
+pixi run -e gdps romanxyz reduce --config configs/flight.yaml --config examples/flight_one_sca/one_sca.yaml --n-workers 8
+```
+
+[examples/flight_one_sca](examples/flight_one_sca/README.md) downloads three G150
+exposures of one detector and the F106/F158/F184 images over it, and the reduction
+writes the source catalogue, 2-D and 1-D spectra, emission lines and redshifts.
+
+Or on a simulated detector (~400 MB of roman_disperser catalog and PSFs):
 
 ```bash
 pixi install && pixi run fetch-refdata && pixi run test
@@ -67,12 +87,11 @@ plots)`. Every step writes an ECSV status table and is skipped on re-runs unless
 
 ```
 RomanXYZ/
-├── configs/          default.yaml + overlays (inject, rdsim, wang2022, kl)
+├── configs/          default.yaml + overlays (flight, inject, rdsim, wang2022, kl)
 ├── src/romanxyz/
 │   ├── cli.py, reduce.py, config.py
 │   ├── io.py                  rate-image readers (FITS, romancal / I-Sim L2 ASDF), WCS from truth tables
 │   ├── stamp_reader.py           standalone reader of the kinematic stamp products (numpy + astropy)
-│   ├── restricted.py          guard for restricted (commissioning-based) calibration assets
 │   ├── metadata.py, grouping.py, status.py, parallel.py, destripe.py
 │   ├── simulation.py          truth matching; roman_disperser → rate-image adapter
 │   ├── imaging/               background, astrometry, SEP catalog, mosaics, cut-outs
@@ -81,7 +100,7 @@ RomanXYZ/
 │   └── grism/                 trace, tracecal, sensitivity, background, continuum,
 │                              contamination, source_lists, extract2d, spec2d (2-D product files),
 │                              extract1d, line_search, stamps, linemaps, plots, workflow
-├── examples/         quickstart/: one-SCA end-to-end example (outputs git-ignored)
+├── examples/         flight_one_sca/: one detector of public flight data; quickstart/: one-SCA simulation (outputs git-ignored)
 ├── scripts/
 │   ├── prepare_rdsim.py       roman_disperser pointings → rate images + truth catalog
 │   ├── convert_2d_v2.py       2-D products to file format v2
@@ -97,6 +116,26 @@ RomanXYZ/
 - Pixel coordinates are 0-indexed NumPy positions (`x` = column). Roman disperses along +y.
 - Spectra are f_λ in units of 10⁻¹⁷ erg s⁻¹ cm⁻² Å⁻¹; wavelengths are in µm.
 - The 2-D extraction half-width is 10 px (1.1″). The 1-D boxcar is ±2 px around the re-centred trace; the optimal extraction uses the full 2-D aperture.
+
+## Roadmap
+
+- Official in-flight calibration: the GDPS optical model is the `gdps` trace backend; next, its
+  absolute flux calibration and new CRDS deliveries.
+- WISE and Spitzer/IRAC photometry.
+- STPSF point-spread functions for the mosaics.
+- Prism mode.
+- A joint contamination fit over all roll angles.
+- Fixes for the [flight-data caveats](docs/implementation.md#flight-data-caveats).
+
+## Acknowledging RomanXYZ
+
+If you use RomanXYZ or its data products, please cite the RomanXYZ pipeline paper (Zhu, Yue, Ding et al. 2026, [arXiv:2612.27364](https://arxiv.org/abs/2612.27364);
+see [CITATION.cff](CITATION.cff)) and consider including the following statement:
+
+> This work made use of RomanXYZ, a pipeline for Roman grism spectroscopy developed by Y. Zhu, M. Yue, J. Ding, et al.
+> We thank the RomanXYZ team for developing RomanXYZ and making it publicly available.
+
+Contributions to RomanXYZ are summarized in [CONTRIBUTIONS.md](CONTRIBUTIONS.md).
 
 ## License
 

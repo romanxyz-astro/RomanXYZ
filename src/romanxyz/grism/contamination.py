@@ -12,7 +12,7 @@ refined for bright sources by fitting a smooth multiplier to the frame
 the source along -y, as bright per row as a good part of the order-1 peak)
 and the faint order 2 are added when the trace backend provides them; an
 order-0 knot crossing another spectrum otherwise looks like an emission line.
-With the per-source inputs of :mod:`contam_sources` (next round), every source carries its total flux, its photo-z
+With the per-source inputs of :mod:`contam_sources`, every source carries its total flux, its photo-z
 template / multi-band spectrum and, if bright, its PSF wings and light beyond the segment; the refinement then acts
 on top of that spectrum.  The model is stored per grism frame (``*_contam.fits``) and cut out alongside
 each spectrum (``CONTAM2D``) after removing the source's own order-1 trace.
@@ -187,7 +187,7 @@ def morphology_kernel(thumb: dict, jac_grism) -> tuple:
 def trace_position(x0, y0, kernel=None):
     """Where :func:`source_model` evaluates the trace: the source, or the pixel of its morphology kernel nearest to it.
 
-    Every kernel pixel is dispersed with that trace, shifted by the pixel's (integer) offset.  Up to v1.2.0.1 the trace
+    Every kernel pixel is dispersed with that trace, shifted by the pixel's (integer) offset.  In earlier versions the trace
     was evaluated at the kernel's corner: the trace's x offset varies by ~0.018 px per px across an SCA, so cut-outs
     were displaced by ~0.4 px across the dispersion (1.5 px for the ~90-px boxes of bright sources with extended light),
     which the refinement then absorbed as a too-low amplitude."""

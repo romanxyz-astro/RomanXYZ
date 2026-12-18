@@ -60,9 +60,6 @@ def post_dirs(root: Path, sub: str = "post") -> dict[str, Path]:
 def run_post_group(group_manifest, output_root, config: dict, step: str = "all", overwrite: bool = False, n_workers: int = 1) -> dict:
     if step not in VALID_STEPS:
         raise ValueError(f"step must be one of {VALID_STEPS}")
-    from ..restricted import enforce
-
-    restricted = enforce({**config, "output_root": str(output_root)})
     table = Table.read(group_manifest, format="ascii.ecsv") if not isinstance(group_manifest, Table) else group_manifest
     group_id = str(table["group_id"][0])
     root = Path(output_root) / group_id
@@ -93,8 +90,7 @@ def run_post_group(group_manifest, output_root, config: dict, step: str = "all",
         _write(rows, path, {"method": "lineid", "photz_pz": pz or "", "photz_weight": float(li_cfg.get("photz_weight", 0.5)),
                             "morph_width": str({**LINEID_DEFAULTS, **li_cfg}["morph_width"]),
                             "peaks": "JSON [[wave_A, snr, contam_frac, contam_edge, ontrace (null: not measured)], ...]: the "
-                                     "seed peaks, strongest first (bit k of a mode's explains = peak k)",
-                            "restricted": restricted})
+                                     "seed peaks, strongest first (bit k of a mode's explains = peak k)"})
         out["lineid"] = str(path)
         modes = Table(rows=[m for _, ms in chunks for m in ms] or None, names=MODE_COLUMNS,
                       dtype=[int, int, float, str, float, float, float, float, int, np.int64])
@@ -135,8 +131,6 @@ def _write(rows, path, meta):
     t = Table(rows=rows) if rows else Table(names=COMMON_COLUMNS, dtype=[int, str, float, float, str, float, float, int, str])
     t = t[COMMON_COLUMNS + [c for c in t.colnames if c not in COMMON_COLUMNS]]
     t.meta.update(meta)
-    if meta.get("restricted"):
-        t.meta["RESTRICT"] = "restricted calibration or model: do not share"
     t.write(path, format="ascii.ecsv", overwrite=True)
 
 

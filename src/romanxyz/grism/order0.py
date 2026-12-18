@@ -1,4 +1,4 @@
-"""Zeroth-order images on line candidates (next round, item 7).
+"""Zeroth-order images on line candidates.
 
 The line search vetoes a line that falls on the zeroth-order image of a bright source of the frame's source list
 (``order0``, any exposure; :func:`romanxyz.grism.line_search.order0_index`).  That misses two kinds of culprit:
@@ -7,15 +7,15 @@ The line search vetoes a line that falls on the zeroth-order image of a bright s
   rest of the Roman catalogue -- and bright stars / galaxies the Roman catalogue lacks (outside the imaging, or
   saturated inside it): Legacy DR10 (with its Gaia stars) and Euclid sources, magnitudes converted to the
   catalogue's ``mag_ab`` scale (:func:`external_sources`).  A line on such an image in at least ``min_exp_frac``
-  of the exposures that cover it is vetoed (``order0_ext``; example J264-302964, a G = 14 star 120 px beyond the
-  SCA16 edge, outside the imaging);
+  of the exposures that cover it is vetoed (``order0_ext``; e.g. a G = 14 star 120 px beyond an SCA
+  edge, outside the imaging);
 * culprits nobody catalogued.  For every exposure the position whose zeroth order would land on the line is found
   (:class:`Order0Map`, the inverse of the sensitivity-weighted order-0 placement) and tested against the imaging
   footprint (inset by ``footprint_inset_arcsec``); ``order0_unchecked`` when it is outside the imaging in every
   exposure (geometric: ~95% of such lines are real, so a caution flag, never a cut).
 
 ``order0_nearby`` (caution) = an external / catalogue order-0 hit in any exposure short of the veto, or
-``order0_unchecked``.  Prototype and numbers: scratch/order0_f146/o0proto.py.
+``order0_unchecked``.
 """
 
 from __future__ import annotations
@@ -56,10 +56,13 @@ def order0_centre(tm0, se0, sca: int, x0: float, y0: float):
 
 
 def offset_grid(task):
-    """``(sca, dx, dy)``: the order-0 offset on the (GX, GY) grid of one SCA (base model)."""
+    """``(sca, dx, dy)``: the order-0 offset on the (GX, GY) grid of one SCA (base model; bound to the pointing of the
+    reference frame ``ref``, a source list of that SCA, for backends that need one).  ``task``: (trace_cfg, sca[, ref])."""
 
-    trace_cfg, sca = task
+    trace_cfg, sca, ref = (*task, None)[:3]
     tm0, se0 = _models(trace_cfg)
+    if ref is not None:
+        tm0 = tm0.bind_pointing(ref)
     dx = np.full((GX.size, GY.size), np.nan)
     dy = np.full_like(dx, np.nan)
     for i, x in enumerate(GX):
@@ -111,20 +114,22 @@ def build_order0_map(trace_cfg: dict, source_lists, n_workers: int = 1) -> Order
 
     from ..parallel import map_workers
 
-    scas = {}
+    scas, refs = {}, {}
     for p in source_lists:
-        scas[Path(p).name.replace("_sources.ecsv", "_prep.fits")] = int(Table.read(p, format="ascii.ecsv").meta["sca"])
-    grids = {s: (dx, dy) for s, dx, dy in map_workers(offset_grid, [(trace_cfg, s) for s in sorted(set(scas.values()))], n_workers)}
-    deltas = dict(map_workers(_frame_delta, [(trace_cfg, str(p), scas[Path(p).name.replace("_sources.ecsv", "_prep.fits")])
+        scas[Path(p).name.replace("_sources.ecsv", "_prep.fits")] = s = int(Table.read(p, format="ascii.ecsv").meta["sca"])
+        refs.setdefault(s, str(p))           # the reference frame of each SCA's grid
+    grids = {s: (dx, dy) for s, dx, dy in map_workers(offset_grid, [(trace_cfg, s, refs[s]) for s in sorted(refs)], n_workers)}
+    deltas = dict(map_workers(_frame_delta, [(trace_cfg, str(p), scas[Path(p).name.replace("_sources.ecsv", "_prep.fits")],
+                                              refs[scas[Path(p).name.replace("_sources.ecsv", "_prep.fits")]])
                                              for p in source_lists], n_workers))
     return Order0Map(grids, deltas, scas)
 
 
 def _frame_delta(task):
-    trace_cfg, srclist, sca = task
+    trace_cfg, srclist, sca, ref = (*task, None)[:4]
     tm0, se0 = _models(trace_cfg)
     a = order0_centre(tm0.for_frame(srclist), se0, sca, *REF_XY)
-    b = order0_centre(tm0, se0, sca, *REF_XY)
+    b = order0_centre(tm0.bind_pointing(ref) if ref is not None else tm0, se0, sca, *REF_XY)
     name = Path(srclist).name.replace("_sources.ecsv", "_prep.fits")
     return name, (a[0] - b[0], a[1] - b[1]) if np.all(np.isfinite(a + b)) else (0.0, 0.0)
 

@@ -671,7 +671,7 @@ def calibrate_traces(frames: dict[str, Path], source_lists: dict[str, Path], cat
     from ..parallel import map_workers
 
     config = config or {}
-    tasks = [{"frame": str(frame), "list": str(source_lists[key]), "catalog": catalog, "trace": trace_model,
+    tasks = [{"frame": str(frame), "list": str(source_lists[key]), "catalog": catalog, "trace": trace_model.bind_pointing(frame),
               "sens": sensitivity, "config": config} for key, frame in frames.items()]
     n_workers = int(config.get("n_workers", 1))
     per_frame = dict(zip(frames, map_workers(_calibrate_frame, tasks, n_workers)))

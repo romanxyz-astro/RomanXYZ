@@ -1,21 +1,25 @@
 """Grism sensitivity curves, in e-/s per (erg/s/cm^2/A).
 
-Backends match the trace models: the aXe ``SENSITIVITY_A`` file used by the
-Wang et al. 2022 simulations, or the roman_disperser per-SCA order-1 curves.
-Both tables are aXe-style (WAVELENGTH in A, SENSITIVITY).
+Backends: the aXe ``SENSITIVITY_A`` file used by the Wang et al. 2022
+simulations (``axe``), or per-SCA curves in roman_disperser's layout
+(``optical_model``: a directory with ``sensitivity_map.yaml``; default the
+roman_disperser pre-flight curves, or an in-flight set in the same layout).
+Both tables are aXe-style (WAVELENGTH in A, SENSITIVITY).  The ``gdps`` trace
+backend has no sensitivity counterpart yet: the GDPS absolute-flux file is in
+DN (per-SCA gain needed) and still provisional, so flight data use these curves.
 
-In-flight sets (next round, 2026-12-13):
+In-flight sets:
 
 * ``epochs``: a list of ``{directory, mjd_min, mjd_max}`` (half-open [mjd_min, mjd_max); None = open); an exposure
-  uses the first set whose range holds its start MJD (:meth:`Sensitivity.for_frame`; e.g. fluxcal_v2 nov08 before MJD
-  61364 = 2026-11-20, dec01 after).  The MJD comes from the prepared frame's ``RG_MJD`` (written by prepare from the L2
-  ``meta.exposure.start_time``) or, for frames prepared before that, from ``mjd_table`` (json ``{program: [[mjd, date,
-  exposure_id], ...]}`` as fluxcal_v2/grism_visit_dates.json, or a table with ``exposure`` + ``mjd``), keyed by the
-  exposure id (file name up to the first ``_``).  An exposure without an MJD, or outside every range, uses
-  ``directory`` (counted in :data:`EPOCH_FALLBACKS`).
+  uses the first set whose range holds its start MJD (:meth:`Sensitivity.for_frame`).  The MJD comes from the
+  prepared frame's ``RG_MJD`` (written by prepare from the L2 ``meta.exposure.start_time``) or, for frames prepared
+  before that, from ``mjd_table`` (json ``{program: [[mjd, date, exposure_id], ...]}``, or a table with ``exposure`` +
+  ``mjd``), keyed by the exposure id (file name up to the first ``_``).  An exposure without an MJD, or outside every
+  range, uses ``directory`` (counted in :data:`EPOCH_FALLBACKS`).
 * ``position_term``: per-SCA (1 + p(x, y)) factor, ``ln S(x, y) / S(centre) = gx u + gy v`` with u = (x0 - 2044) / 2044
-  of the source and v = (y_trace(lambda) - 2044) / 2044 (fluxcal_v2/position_term_v2.ecsv: ``sca, gx, gy``; ~1 % rms,
-  up to +-5 % in corners); applied where the caller passes the positions (``x``, ``y`` of :meth:`Sensitivity.__call__`).
+  of the source and v = (y_trace(lambda) - 2044) / 2044 (ECSV ``sca, gx, gy``; typically ~1 % rms, up to +-5 % in
+  corners); applied where the caller passes the positions (``x``, ``y`` of
+  :meth:`Sensitivity.__call__`).
 """
 
 from __future__ import annotations

@@ -11,8 +11,8 @@ grism:
     # The stars show a field-dependent along-dispersion offset against the conf
     # zero point (tens of px, 50-190 px across an SCA); tracecal corrects it.  The
     # same stars seen in both rolls agree to 5 px corrected instead of 19 px, and
-    # bright two-roll emitters to 1.1 px instead of 4.8 px rms (docs/validation.md).
-    # work_wang2022 was re-reduced with it on 2026-10-17.
+    # bright two-roll emitters to 1.1 px instead of 4.8 px rms (docs/validation.md),
+    # so the correction is applied.
     apply_self_calibration: true
   sensitivity:
     backend: axe

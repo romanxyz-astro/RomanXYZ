@@ -567,7 +567,7 @@ def line_trace_alignment(h, center_A: float, fwhm_A: float, src=None, band: str 
     mu, sig, mu_err = _gauss_profile(y, prof, err, ref, sig_s if np.isfinite(sig_s) else 1.2, half_rows)
     out.update(line_dy_pix=mu - ref if np.isfinite(mu) else np.nan, line_dy_err=mu_err, line_sigma_pix=sig,
                src_sigma_pix=sig_s, line_width_ratio=sig / sig_s if np.isfinite(sig) and np.isfinite(sig_s) and sig_s > 0 else np.nan)
-    # item 9: the line against the source's own grism continuum (a neighbour's line inside the aperture, or a blend,
+    # the line against the source's own grism continuum (a neighbour's line inside the aperture, or a blend,
     # sits off it even when the catalogue centroid is wrong); and the share of the line light on the outer rows
     pos = np.clip(np.nan_to_num(prof), 0, None)
     edge = np.abs(y) >= L.shape[0] // 2 - 2
@@ -665,7 +665,7 @@ def line_trace_flags(spec2d_path, cands, band: str = "F146", check_cfg: dict | N
         chk = read_linechk(h)
         has_chk = "LINECHK" in front_names_of(h)
     todo = []
-    for i, (o, c) in enumerate(zip(out, cands)):   # item 8: the extraction's per-line checks (LINECHK), matched by wavelength
+    for i, (o, c) in enumerate(zip(out, cands)):   # the extraction's per-line checks (LINECHK), matched by wavelength
         r = match_linechk(chk, float(c["center_A"]), float(c["fwhm_A"]))
         o.update({k: (r[k] if r is not None else CHECK_FILL[k]) for k in LINECHK_COLUMNS})
         if r is None and has_chk and float(c.get("snr", 0.0)) >= float(check_cfg.get("fallback_min_snr", 5.0)):
@@ -735,16 +735,16 @@ def add_trace_alignment(cand_t, extract2d_dir, cfg: dict | None = None, n_worker
     for k in TRACE_COLUMNS:
         cand_t[k] = vals[k]
     cand_t["line_ontrace"] = line_ontrace(vals["line_dy_pix"], vals["line_width_ratio"], vals["line_snr2d"], c, vals["src_sigma_pix"])
-    # item 9: line vs the source's grism continuum (caution flag)
+    # line vs the source's grism continuum (caution flag)
     cand_t["line_cont_offset"] = line_cont_offset(vals["line_cont_dy_pix"], vals["line_cont_dy_err"], vals["line_edge_frac"], c)
-    # item 8: single-detector residual / compact contamination blob (caution flags, from the 2-D product's LINECHK)
+    # single-detector residual / compact contamination blob (caution flags, from the 2-D product's LINECHK)
     for k in LINECHK_COLUMNS:
         cand_t[k] = np.asarray(vals[k], dtype=type(CHECK_FILL[k]) if not isinstance(CHECK_FILL[k], str) else str)
     return cand_t
 
 
 def refresh_line_checks(cand_t, extract2d_dir, ids, check_cfg: dict | None = None, n_workers: int = 1) -> int:
-    """Re-run the per-exposure fallback of :func:`line_trace_flags` (item 8 line checks) for the candidates of the
+    """Re-run the per-exposure fallback of :func:`line_trace_flags` (the per-line checks) for the candidates of the
     sources ``ids`` without a measured check (``sca_n`` -1: no LINECHK row, or 0: the fallback found no per-exposure
     planes, ``sca_check`` n/a) at S/N >= ``fallback_min_snr``, in place.
 
