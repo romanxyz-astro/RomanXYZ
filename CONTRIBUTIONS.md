@@ -11,7 +11,8 @@ Yongda Zhu, Minghao Yue, and Jiani Ding co-lead this effort.
 
 - **Yongda Zhu** led the overall design and development of RomanXYZ, including the pipeline architecture, imaging and
   grism reduction, optical calibration, spectral extraction, validation, and data products. YZ also developed the
-  associated calibration tools and data portal.
+  associated calibration tools and data portal. The development of this pipeline has benefited from the assistance of
+  Claude Code Opus-5.5 and Codex GPT-5.6 Sol. The production code has been reviewed and verified by Y.Z.
 - **Minghao Yue** contributed to design discussions and to methods for matched-filter emission-line detection, quality
   assessment, line ownership, and efficient spectral extraction.
 - **Jiani Ding** contributed to design discussions and to machine-learning approaches to emission-line identification
