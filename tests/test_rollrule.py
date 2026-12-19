@@ -6,7 +6,7 @@ import numpy as np
 def _multiroll_2d(tmp_path, amps=(2.0, 2.0, 2.0), covered=(True, True, True), contam=(0.0, 0.0, 0.0), name="s2d.fits"):
     """A 2-D product with one -ROLL<r> coadd per entry of ``amps``: a line at 1.5 um of that amplitude, a flat
     continuum of 1, and a contamination model of ``contam`` (a share of the continuum); a roll that is not
-    ``covered`` has no weight near the line."""
+    ``covered`` has no data near the line, one ``"part"`` covered none from the line's centre redward."""
 
     from astropy.io import fits
 
@@ -24,9 +24,10 @@ def _multiroll_2d(tmp_path, amps=(2.0, 2.0, 2.0), covered=(True, True, True), co
         line = rng.normal(0, 0.05, (nrow, nw))
         line[:, j - 2:j + 3] += a * prof
         w = np.full((nrow, nw), 1 / 0.05**2)
-        if not cov:
-            w[:, j - 40:j + 41] = 0.0
-            line[:, j - 40:j + 41] = np.nan
+        if cov is not True:
+            lo = j - 40 if cov is False else j
+            w[:, lo:j + 41] = 0.0
+            line[:, lo:j + 41] = np.nan
         model = c / max(1 - c, 1e-3) * prof * np.ones((1, nw))
         spec = line + prof + model                                        # SPEC2D holds the neighbours' light
         hdus += [fits.ImageHDU(np.float32(line), hdr, name=f"LINE2D-ROLL{r}"),
@@ -72,6 +73,26 @@ def test_contamination_is_judged_in_the_cleanest_covering_roll(tmp_path):
     d = roll_line_flags(_multiroll_2d(tmp_path, covered=(True, False, True), contam=(0.6, 0.1, 0.6), name="c.fits"),
                         [{"center_A": 15000.0}])[0]
     assert abs(d["roll_contam_frac"] - 0.6) < 0.03                              # the clean roll does not cover the line
+
+
+def test_a_one_roll_feature_beside_the_fitted_centre_fails(tmp_path):
+    from romanxyz.grism.rollcheck import roll_line_flags
+
+    wave = 0.9505 + 0.001 * np.arange(1000)                                     # as _multiroll_2d
+    edge = wave[int(np.argmin(np.abs(wave - 1.5))) + 2] * 1e4                   # the feature's reddest column (A)
+    path = _multiroll_2d(tmp_path, amps=(2.0, 0.0, 0.0))
+    cand = [{"center_A": edge + 25.0}]                                          # a weak line's centre can sit there
+    assert roll_line_flags(path, cand, {"half_A": 20.0})[0]["roll_consistent"]  # a +-20 A box misses the feature
+    d = roll_line_flags(path, cand)[0]
+    assert d["roll_n_line"] == 3 and not d["roll_consistent"]
+
+
+def test_no_covering_roll_takes_the_contamination_of_the_partly_covering_rolls(tmp_path):
+    from romanxyz.grism.rollcheck import roll_line_flags
+
+    d = roll_line_flags(_multiroll_2d(tmp_path, covered=("part",) * 3, contam=(0.6, 0.1, 0.6)), [{"center_A": 15000.0}])[0]
+    assert d["roll_n_line"] == 0 and d["roll_consistent"]
+    assert abs(d["roll_contam_frac"] - 0.1) < 0.03                              # columns without data left out
 
 
 def test_unreadable_product_is_not_tested(tmp_path):

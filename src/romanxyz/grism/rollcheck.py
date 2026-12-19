@@ -46,9 +46,11 @@ flags all of the source's lines, and with more exposures fewer sources reach
 coadds (``LINE2D-ROLL<r>``, ``WHT2D-ROLL<r>``):
 
 1. the line flux ``F_r`` in each roll is the sum of the continuum-filtered 2-D
-   spectrum over the central ``2 rows + 1`` rows and ``+-half_A``, with its
-   error ``s_r`` from the weights; a roll covers the line when ``min_cover`` of
-   those pixels have data (:func:`roll_line_fluxes`);
+   spectrum over the central ``2 rows + 1`` rows and ``+-half_A`` (30 A) about
+   the candidate's centre, with its error ``s_r`` from the weights; a roll
+   covers the line when ``min_cover`` of those pixels have data
+   (:func:`roll_line_fluxes`).  The fitted centre of a weak line can sit 20-30 A
+   from the feature, and a +-20 A box then measures beside it;
 2. the rolls must agree: ``chi2 = sum_r (F_r - F)^2 / (s_r^2 + (flux_floor F)^2)``
    about their inverse-variance mean ``F`` below its ``p`` point for
    ``n - 1`` degrees of freedom (:func:`roll_line_rule`; the floor allows for
@@ -58,12 +60,15 @@ coadds (``LINE2D-ROLL<r>``, ``WHT2D-ROLL<r>``):
 4. with ``per_roll_contam`` the contamination test (``max_contam_frac``) is
    passed by the cleanest covering roll (the contamination fraction on that
    roll's ``SPEC2D``/``CONTAM2D``) instead of the all-roll coadd, which carries
-   the neighbours of every roll.
+   the neighbours of every roll; when no roll covers the line, by the cleanest
+   roll with data in the box.
 
 On injected lines in a 2' COSMOS patch (program 1091, PA_V3 100/110/120, 20
 exposures) this kept 41/64/75 % of real lines at S/N 8/15/30 against 29/40/38 %
 with the source-level test, and 0 of 360 compact features put into one roll's
-exposures only (the source-level test: 1-13 %).
+exposures only (the source-level test: 1-13 %).  Those numbers were measured
+with a +-20 A box and the all-roll contamination test when no roll covers the
+line.
 """
 
 from __future__ import annotations
@@ -77,7 +82,7 @@ DEFAULTS = {"enabled": True, "rows": 3, "snr_min": 8.0, "window_pix": 15, "max_l
 ROLL_PLANES = ("SPEC2D", "WHT2D", "LINE2D", "CONTAM2D")
 
 #: The per-line roll rule (``line_search_quality.roll_line_rule``; module docstring).
-LINE_RULE = {"enabled": True, "rows": 3, "half_A": 20.0, "min_cover": 0.8, "flux_floor": 0.1, "p": 0.999,
+LINE_RULE = {"enabled": True, "rows": 3, "half_A": 30.0, "min_cover": 0.8, "flux_floor": 0.1, "p": 0.999,
              "per_roll_contam": True}
 
 #: Statuses for which the coadd's lines are not to be trusted.
@@ -196,11 +201,12 @@ def roll_consistency(fits_list, cfg: dict | None = None, groups=None):
     return per, summary
 
 
-def roll_line_fluxes(h, center_A: float, rows: int = 3, half_A: float = 20.0, min_cover: float = 0.8):
+def roll_line_fluxes(h, center_A: float, rows: int = 3, half_A: float = 30.0, min_cover: float = 0.8):
     """``[(flux, error, contam_frac)]`` of the line at ``center_A`` in each ``-ROLL<r>`` coadd of an open 2-D product
-    (step 1 of the per-line roll rule); NaNs for a roll that does not cover the line.  ``contam_frac`` is
+    (step 1 of the per-line roll rule); NaN flux and error for a roll that does not cover the line, and NaNs throughout
+    for a roll with no data in the box.  ``contam_frac`` is
     :func:`romanxyz.grism.line_search.contamination_fraction` on the roll's ``SPEC2D`` and ``CONTAM2D`` summed over the
-    same rows."""
+    same rows (columns without data left out)."""
 
     from .line_search import contamination_fraction
 
@@ -215,12 +221,16 @@ def roll_line_fluxes(h, center_A: float, rows: int = 3, half_A: float = 20.0, mi
         rs, near = slice(max(c - rows, 0), c + rows + 1), np.abs(wave - center_A) <= half_A
         Lw, Ww = L[rs][:, near], W[rs][:, near]
         good = (Ww > 0) & np.isfinite(Lw)
-        if Lw.size == 0 or good.sum() < min_cover * Lw.size:
+        if not good.any():
             out.append((np.nan, np.nan, np.nan))
             continue
-        S, M = (np.nansum(np.asarray(h[f"{p}-ROLL{r}"].data, float)[rs], axis=0) for p in ("SPEC2D", "CONTAM2D"))
-        out.append((float(np.sum(Lw[good])), float(np.sqrt(np.sum(1.0 / Ww[good]))),
-                    contamination_fraction(wave, S, M, center_A)))
+        S, M = (np.asarray(h[f"{p}-ROLL{r}"].data, float)[rs] for p in ("SPEC2D", "CONTAM2D"))
+        has = np.isfinite(S).any(axis=0)                     # columns with data (no-data columns are NaN, not 0)
+        cf = contamination_fraction(wave, *(np.where(has, np.nansum(x, axis=0), np.nan) for x in (S, M)), center_A)
+        if good.sum() < min_cover * Lw.size:
+            out.append((np.nan, np.nan, cf))                 # covers part of the line: its contamination only
+            continue
+        out.append((float(np.sum(Lw[good])), float(np.sqrt(np.sum(1.0 / Ww[good]))), cf))
     return out
 
 
@@ -261,7 +271,8 @@ def roll_line_flags(spec2d_path, cands, cfg: dict | None = None) -> list[dict]:
             for cand in cands:
                 fl = roll_line_fluxes(h, float(cand["center_A"]), int(c["rows"]), float(c["half_A"]), float(c["min_cover"]))
                 ok, n, c2 = roll_line_rule(fl, float(c["flux_floor"]), float(c["p"]))
-                cf = [x[2] for x in fl if np.isfinite(x[0]) and np.isfinite(x[2])]
+                cf = ([x[2] for x in fl if np.isfinite(x[0]) and np.isfinite(x[2])]
+                      or [x[2] for x in fl if np.isfinite(x[2])])           # no covering roll: the partly covering ones
                 out.append({"n_roll": n_roll, "roll_n_line": n, "roll_chi2": c2, "roll_consistent": ok,
                             "roll_contam_frac": min(cf) if cf else np.nan})
     except Exception:  # noqa: BLE001 - unreadable product: nothing tested

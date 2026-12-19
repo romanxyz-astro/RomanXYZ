@@ -250,7 +250,8 @@ def run_grism_group(group_manifest, output_root, config: dict, step: str = "all"
                 roll_ok = ~np.isin(np.asarray(cand_t["roll_check"]), list(BAD))
         # ... for a source seen at two or more roll angles, per line on the per-roll coadds instead (rollcheck.py,
         # per-line roll rule): the rolls that cover the line must agree on its flux, and with per_roll_contam the
-        # cleanest covering roll takes the contamination test (the all-roll coadd carries every roll's neighbours).
+        # cleanest covering roll (none: the cleanest with data at the line) takes the contamination test (the all-roll
+        # coadd carries every roll's neighbours).
         lr_cfg = ls_cfg.get("roll_line_rule", {})
         lr_cfg = {"enabled": bool(lr_cfg)} if not isinstance(lr_cfg, dict) else lr_cfg
         if lr_cfg.get("enabled", True) and len(cand_t):

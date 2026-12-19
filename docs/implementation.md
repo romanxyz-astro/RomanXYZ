@@ -405,8 +405,10 @@ exposure. For these sources the line search tests each candidate line on the per
 coadds (`LINE2D-ROLL<r>`, `WHT2D-ROLL<r>`) instead:
 
 1. **Flux per roll**: `F_r` is the continuum-filtered 2-D spectrum summed over the
-   central 7 rows and ±20 Å, with its error `σ_r` from the weights. A roll covers the
-   line when 80 % of those pixels have data.
+   central 7 rows and ±30 Å about the candidate's centre, with its error `σ_r` from
+   the weights. A roll covers the line when 80 % of those pixels have data. The
+   fitted centre of a weak line can sit 20–30 Å from the feature; a ±20 Å box then
+   measures beside it.
 2. **Agreement**: `χ² = Σ_r (F_r − F̄)² / (σ_r² + (0.1 F̄)²)` about the inverse-variance
    mean `F̄` must be below its 99.9 % point for (rolls − 1) degrees of freedom. The
    10 % floor allows for calibration differences between detectors.
@@ -414,14 +416,16 @@ coadds (`LINE2D-ROLL<r>`, `WHT2D-ROLL<r>`) instead:
    flags it.
 4. **Contamination per roll** (`per_roll_contam`): `contam_frac` < 0.3 must hold in at
    least one covering roll (on that roll's `SPEC2D`/`CONTAM2D`, central 7 rows), not in
-   the all-roll coadd, which carries the neighbours of every roll.
+   the all-roll coadd, which carries the neighbours of every roll. When no roll covers
+   the line, in at least one roll with data in the box.
 
 Columns: `n_roll, roll_n_line, roll_chi2, roll_consistent, roll_contam_frac`. To make
 the test possible, compact sources at two or more roll angles keep
 `SPEC2D/WHT2D/LINE2D/CONTAM2D-ROLL<r>` (about 0.35 MB per roll).
 
 Tested on a 2′ × 2′ COSMOS patch (program 1091, PA_V3 100/110/120, 20 exposures, 216
-targets, one injected feature per target, nominal S/N 8/15/30):
+targets, one injected feature per target, nominal S/N 8/15/30; measured with a ±20 Å
+box and the all-roll contamination test when no roll covers the line):
 
 | kept (clean and `line_ontrace`) | source-level check | per-line rule |
 |---|---|---|

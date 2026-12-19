@@ -289,8 +289,9 @@ grism:
       flux_floor: 0.1           # the rolls' line fluxes agree: chi2 (each error + flux_floor x mean in quadrature) below
       p: 0.999                  #   its p point for (rolls covering the line - 1) dof; a line one roll covers passes
                                 #   (roll_n_line = 1 flags it)
-      per_roll_contam: true     # contam_frac < max_contam_frac in at least one covering roll's coadd, not the all-roll
-                                #   coadd (which carries every roll's neighbours); false = purity over completeness
+      per_roll_contam: true     # contam_frac < max_contam_frac in at least one covering roll's coadd (no covering roll:
+                                #   one with data at the line), not the all-roll coadd (which carries every roll's
+                                #   neighbours); false = purity over completeness
     reject_order0: true         # clean=False when the line sits on another source's zeroth-order image (column order0):
     order0_mag_limit: 22.0      #   sources brighter than this; their order-0 images are compact and mimic lines
     order0_radius_pix: 5.0
