@@ -62,8 +62,8 @@ from astropy.table import Table
 from ..grism.extract2d import frame_count, frame_hdu
 from ..grism.line_search import LINES, _snr_at, best_per_source, ontrace_mask, read_1d_spectrum
 from ..grism.spec2d import open_2d
-from ..grism.store import exists_1d, exists_2d
-from ..parallel import worker_pool_initializer
+from ..grism.store import exists_1d, exists_2d, store_1d
+from ..parallel import pool_context, worker_pool_initializer
 from .zbest import apply_zbest, load_zbest
 
 NOT_USABLE = ("star", "artifact")    # star_class values that are not sources
@@ -110,8 +110,14 @@ def _norm_spectrum(path, wave=None):
     """``(wave_um, f / running-median continuum - 1, err / continuum)`` of a 1-D product (boxcar total flux)."""
     from scipy.ndimage import median_filter
 
-    t = np.loadtxt(path)
-    w, f, e = t[:, 0], t[:, 1], t[:, 2]
+    if Path(path).exists():
+        t = np.loadtxt(path)
+        w, f, e = t[:, 0], t[:, 1], t[:, 2]
+    else:                                    # 1-D run store (Parquet), as read_1d_spectrum
+        from ..grism.extract1d import read_1d_spectrum as _read1d
+
+        tt = _read1d(path)
+        w, f, e = (np.asarray(tt[c], float) for c in tt.colnames[:3])
     if wave is not None and (len(w) != len(wave) or not np.allclose(w, wave)):
         f = np.interp(wave, w, f, left=np.nan, right=np.nan)
         e = np.interp(wave, w, e, left=np.nan, right=np.nan)
@@ -133,6 +139,10 @@ def star_template(group: Path, cat: Table, n_max: int = 500, seed: int = 2):
         return None
     rng = np.random.default_rng(seed)
     files = [files[i] for i in rng.choice(len(files), min(n_max, len(files)), replace=False)]
+    st = store_1d(d1)
+    if st is not None:                       # 1-D run store: read in part / row order (median: order-independent)
+        loc = st._scan()
+        files.sort(key=lambda f: (str(loc.get(f.name, ("", 0))[0]), loc.get(f.name, ("", 0))[1]))
     wave, rows = None, []
     for f in files:
         w, y, _, c = _norm_spectrum(f, wave)
@@ -158,7 +168,13 @@ def star_veto(group: Path, t: Table, r50_max: float = 1.35, mag_max: float = 21.
         near = np.zeros(len(wave), bool)
         for d in STAR_DIPS_UM:
             near |= np.abs(wave - d) < 0.008
-        for i, r in enumerate(t):
+        order = range(len(t))
+        st = store_1d(group / "grism/extract1d")
+        if st is not None:                   # 1-D run store: visit rows in part / row order (each part decoded once)
+            loc = st._scan()
+            order = sorted(order, key=lambda j: (str(loc.get(str(t["file"][j]), ("", 0))[0]), loc.get(str(t["file"][j]), ("", 0))[1]))
+        for i in order:
+            r = t[i]
             if not (mag[i] < tmpl_mag_max):
                 continue
             try:
@@ -338,7 +354,7 @@ def select_robust(group: Path, cfg: dict | None = None, out: Path | None = None,
     tasks = [(group, str(r["file"]), float(r["center_A"]), float(r["z"]), float(c["exp_snr"]), int(c["max_each"]),
               float(c["pair_snr"])) for r in t]
     if n_workers > 1 and len(tasks) > 1:
-        with ProcessPoolExecutor(max(1, n_workers), initializer=worker_pool_initializer) as ex:
+        with ProcessPoolExecutor(max(1, n_workers), initializer=worker_pool_initializer, mp_context=pool_context()) as ex:
             res = list(ex.map(_check_one, tasks, chunksize=8))
     else:
         res = [_check_one(task) for task in tasks]
@@ -444,7 +460,7 @@ def add_tilt_flags(group: Path, t: Table, n_workers: int = 8) -> Table:
     if n_workers > 1 and len(tasks) > 1:
         from concurrent.futures import ProcessPoolExecutor
 
-        with ProcessPoolExecutor(n_workers, initializer=worker_pool_initializer) as ex:
+        with ProcessPoolExecutor(n_workers, initializer=worker_pool_initializer, mp_context=pool_context()) as ex:
             res = list(ex.map(_tilt_measure, tasks, chunksize=16))
     else:
         res = [_tilt_measure(task) for task in tasks]

@@ -90,6 +90,9 @@ DEFAULTS = {
     "hot_min_axis_ratio": 0.4,        #   ... b/a >= this (spike pieces are elongated) ...
     "hot_mirror_max": 0.5,            #   ... and the light at the point-mirrored position < this x its own (0: off)
     "hot_confirm_snr": 10.0,          #   hot-mode sources are 'confirmed' only above this stack S/N (halo structure)
+    "hot_star_catalog": None,         #   optional (nr_fields 2026-12-13): table of bright stars (ra, dec [+ mag column]); a
+    "hot_star_mag_column": None,      #   giant whose segment holds one is a star giant whatever its concentration (stars with
+    "hot_star_max_mag": None,         #   long diffraction spikes linking many neighbours, e.g. FLO: peak / flux << 0.06)
     "tile": 4096,
     "margin": 256,
     "region": None,                   # [x0, x1, y0, y1] grid px (default: the whole grid)
@@ -371,7 +374,7 @@ def random_aperture_sigma(img, ok, radii, n, rng, sig_pix):
     return out, int(len(xs))
 
 
-def _hot_mode(sep, O: dict, seg, det, meas, data, weight, noise, cov, bad, kernel, cfg):
+def _hot_mode(sep, O: dict, seg, det, meas, data, weight, noise, cov, bad, kernel, cfg, star_xy=None):
     """Second ("hot") detection pass inside giant segments (bright-star halos / spikes, large envelopes), whose compact
     neighbours the cold pass keeps in one segment.  Giant = isophotal area >= ``hot_min_area`` px.  The detection image
     minus a fine background (``hot_box`` px mesh; the other segments and the giants' cores masked) is extracted again
@@ -387,7 +390,14 @@ def _hot_mode(sep, O: dict, seg, det, meas, data, weight, noise, cov, bad, kerne
     with np.errstate(invalid="ignore", divide="ignore"):
         conc = O["peak"] / O["flux"]
     holec = np.asarray(sep.sum_circle(np.ascontiguousarray(bad.astype(np.float32)), O["x"], O["y"], 3.0, subpix=1)[0]) > 0
-    giant = (O["npix"] >= float(cfg.get("hot_min_area", 1500))) & ((conc >= float(cfg.get("hot_min_concentration", 0.06))) | holec)
+    starg = np.zeros(len(O["x"]), bool)
+    if star_xy is not None and len(star_xy):      # giants holding a listed bright star (hot_star_catalog)
+        sx, sy = np.round(star_xy[:, 0]).astype(int), np.round(star_xy[:, 1]).astype(int)
+        inn = (sx >= 0) & (sy >= 0) & (sx < seg.shape[1]) & (sy < seg.shape[0])
+        lab = seg[sy[inn], sx[inn]]
+        lab = lab[(lab > 0) & (lab <= len(starg))]
+        starg[lab - 1] = True
+    giant = (O["npix"] >= float(cfg.get("hot_min_area", 1500))) & ((conc >= float(cfg.get("hot_min_concentration", 0.06))) | holec | starg)
     if not giant.any():
         return O, seg, None
     n = len(O["x"])
@@ -561,7 +571,10 @@ def _tile_worker(task: dict) -> dict:
     measc = np.ascontiguousarray(meas, dtype=np.float32)
     hot_imgs = None
     if int(cfg.get("hot_box") or 0) > 0 and noise is not None:
-        O, seg, hot_imgs = _hot_mode(sep, O, seg, detc, measc, data, weight, noise, cov, bad, kernel, cfg)
+        sxy = None
+        if cfg.get("_hot_star_xy") is not None:
+            sxy = np.asarray(cfg["_hot_star_xy"], float).reshape(-1, 2) - np.array([xa, ya], float)
+        O, seg, hot_imgs = _hot_mode(sep, O, seg, detc, measc, data, weight, noise, cov, bad, kernel, cfg, star_xy=sxy)
     n = len(O["x"])
     hot = O.get("hot", np.zeros(n, bool))
     ids = np.arange(1, n + 1, dtype=np.int32)
@@ -905,6 +918,21 @@ def build_deep_catalog(mosaic_dirs, out_dir, config: dict | None = None, n_worke
     ref = next(iter(bands.values()))[0]
     header, shape = ref["header"], ref["shape"]
     tiles = _tiles(shape, int(cfg["tile"]), int(cfg["margin"]), cfg.get("region"))
+    if cfg.get("hot_star_catalog"):            # bright stars -> mosaic pixels (giants holding one = star giants, _hot_mode)
+        from astropy.table import Table as _T
+        from astropy.io import fits as _F
+        from astropy.wcs import WCS as _W
+
+        st = _T.read(cfg["hot_star_catalog"])
+        ra_c = "ra" if "ra" in st.colnames else "RA"
+        de_c = "dec" if "dec" in st.colnames else "DEC"
+        keep_s = np.ones(len(st), bool)
+        if cfg.get("hot_star_mag_column") and cfg.get("hot_star_max_mag") is not None:
+            mg = np.ma.filled(np.ma.asarray(st[cfg["hot_star_mag_column"]]).astype(float), np.nan)
+            keep_s = np.isfinite(mg) & (mg <= float(cfg["hot_star_max_mag"]))
+        sx_, sy_ = _W(_F.Header(header)).all_world2pix(np.asarray(st[ra_c], float)[keep_s], np.asarray(st[de_c], float)[keep_s], 0)
+        ins = (sx_ > -1) & (sy_ > -1) & (sx_ < shape[1]) & (sy_ < shape[0])
+        cfg["_hot_star_xy"] = np.c_[sx_[ins], sy_[ins]].tolist()
     seg_path, det_path = out_dir / ".deep_seg.npy", out_dir / ".deep_det.npy"
     # new memory maps are sparse zero files: no explicit initialisation (a 7-14 GB write of dirty pages otherwise)
     if len(tiles) >= (1 << 11):
@@ -1116,7 +1144,7 @@ def build_deep_catalog(mosaic_dirs, out_dir, config: dict | None = None, n_worke
         "threshold_sigma": cfg["threshold_sigma"], "npixels": cfg["npixels"], "kernel_fwhm": cfg["kernel_fwhm"],
         "deblend_nthresh": cfg["deblend_nthresh"], "deblend_cont": cfg["deblend_cont"], "min_snr": cfg["min_snr"],
         "r_ap_px": r_ap, "r_total_px": r_tot, "apcor": {b: cogs[b]["apcor"] for b in pbands},
-        "norm_band": nb, "zeropoint_ab": zp_norm, "field_tag": tag,
+        "norm_band": nb, "zeropoint_ab": zp_norm, "field_tag": tag, "hot_star_catalog": str(cfg.get("hot_star_catalog") or ""),
         "F146": "detection stack and contamination normalisation only; never for colours"}
     t.meta["xy_frame"] = "mosaic"
     t.meta["detection_band"] = "STACK"

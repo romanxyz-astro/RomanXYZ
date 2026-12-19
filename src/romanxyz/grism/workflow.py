@@ -27,7 +27,7 @@ import numpy as np
 from astropy.table import Table
 
 from ..io import read_exposure, write_exposure
-from ..parallel import map_workers, worker_pool_initializer
+from ..parallel import map_workers, pool_context, worker_pool_initializer
 from ..status import error_note, status_row, write_status
 from .config import build_grism_config
 
@@ -111,7 +111,10 @@ def run_grism_group(group_manifest, output_root, config: dict, step: str = "all"
                                                   require_repeat=gcfg.source_require_repeat, ids_file=gcfg.source_ids_file)
         rows.append(status_row("source-selection", direct_catalog, "", "completed", note))
     if _enabled("source-lists", step):
-        tasks = [{"prepared": str(prepared[k]), "output": str(lists[k]), "catalog": catalog, "trace_cfg": trace_cfg,
+        # the list builder reads ID / RA / DEC only: pickling the whole catalogue (deep catalogue: 1e5-1e6 rows x ~140
+        # columns) into every task costs GBs per worker
+        slim = catalog[["ID", "RA", "DEC"]]
+        tasks = [{"prepared": str(prepared[k]), "output": str(lists[k]), "catalog": slim, "trace_cfg": trace_cfg,
                   "min_coverage": gcfg.source_min_coverage, "aperture": gcfg.trace_aperture_pix} for k in prepared]
         for out in map_workers(_source_list_worker, tasks, n_workers):
             rows.append(status_row("source-lists", out["input"], out["output"], out["status"], out["notes"]))
@@ -539,7 +542,7 @@ def _median_skies(grism: Table, out_dir: Path, min_frames: int, config: dict, n_
     if n == 1:
         results = [_median_sky_one(t) for t in tasks]
     else:
-        with ProcessPoolExecutor(max_workers=n, initializer=worker_pool_initializer) as ex:
+        with ProcessPoolExecutor(max_workers=n, initializer=worker_pool_initializer, mp_context=pool_context()) as ex:
             results = list(ex.map(_median_sky_one, tasks))
     skies.update({t["sca"]: r for t, r in zip(tasks, results)})
     return {k: fits.getdata(v) for k, v in skies.items()}

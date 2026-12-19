@@ -144,8 +144,14 @@ def pool_context():
     """
 
     import multiprocessing
+    import os
     import sys
 
+    forced = os.environ.get("ROMANXYZ_POOL_CONTEXT", "").strip().lower()
+    if forced in ("fork", "forkserver", "spawn"):
+        # forkserver / spawn: workers do not inherit the parent's heap (a 1e6-row catalogue read in the parent grows every
+        # forked worker by GBs through copy-on-write: 2.5 GB private per tracecal worker on the v1.0p deep catalogue)
+        return multiprocessing.get_context(forced)
     if "jax" in sys.modules:
         try:
             from jax._src import xla_bridge

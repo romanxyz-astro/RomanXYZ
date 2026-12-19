@@ -20,6 +20,8 @@ each spectrum (``CONTAM2D``) after removing the source's own order-1 trace.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+
 import numpy as np
 
 C_ANGSTROM = 2.99792458e18
@@ -386,8 +388,89 @@ def load_thumbnails(path) -> dict:
     key = (str(Path(path).resolve()), st.st_mtime_ns, st.st_size)
     if key not in _THUMBS:
         _THUMBS.clear()
-        _THUMBS[key] = _read_thumbnails(path)
+        cache = ensure_thumb_cache(path)
+        _THUMBS[key] = MmapThumbnails(cache) if cache is not None else _read_thumbnails(path)
     return _THUMBS[key]
+
+
+def ensure_thumb_cache(path):
+    """Memory-mappable copy of a thumbnails npz (``<stem>.mmap/``: the npz arrays as .npy), built once (atomic rename).
+    Every worker then maps the same pages instead of holding its own ~2 GB dictionary of a 1e6-source catalogue.
+    Returns the directory, or None when it cannot be written (callers fall back to the in-memory dictionary)."""
+
+    import os
+    import shutil
+    from pathlib import Path
+
+    path = Path(path)
+    out = path.with_suffix(".mmap")
+    if (out / "done").exists() and (out / "done").stat().st_mtime >= path.stat().st_mtime:
+        return out
+    tmp = path.with_name(f".{path.stem}.mmap.{os.getpid()}")
+    try:
+        tmp.mkdir(parents=True, exist_ok=True)
+        with np.load(path) as f:
+            for name in f.files:
+                np.save(tmp / f"{name}.npy", f[name])
+        (tmp / "done").touch()
+        if out.exists():
+            if (out / "done").exists() and (out / "done").stat().st_mtime >= path.stat().st_mtime:
+                shutil.rmtree(tmp, ignore_errors=True)        # another process finished first
+                return out
+            shutil.rmtree(out, ignore_errors=True)
+        os.replace(tmp, out)
+        return out
+    except OSError:
+        shutil.rmtree(tmp, ignore_errors=True)
+        return out if (out / "done").exists() else None
+
+
+class MmapThumbnails(Mapping):
+    """Read-only ``{ID: thumb}`` mapping over :func:`ensure_thumb_cache` arrays (same entries as :func:`_read_thumbnails`;
+    each access returns a fresh dict with a copied image)."""
+
+    def __init__(self, directory):
+        from pathlib import Path
+
+        d = Path(directory)
+        ids = np.asarray(np.load(d / "ids.npy"), np.int64)
+        self._order = np.argsort(ids, kind="stable")
+        self._sorted = ids[self._order]
+        self._shape = np.load(d / "shape.npy")
+        self._offset = np.load(d / "offset.npy")
+        self._box = np.load(d / "box.npy")
+        self._center = np.load(d / "center.npy")
+        self._jac = np.load(d / "jac.npy")
+        self._data = np.load(d / "data.npy", mmap_mode="r")
+
+    def _index(self, sid):
+        try:
+            sid = int(sid)
+        except (TypeError, ValueError):
+            return None
+        j = int(np.searchsorted(self._sorted, sid))
+        if j < len(self._sorted) and self._sorted[j] == sid:
+            return int(self._order[j])
+        return None
+
+    def __getitem__(self, sid):
+        k = self._index(sid)
+        if k is None:
+            raise KeyError(sid)
+        ny, nx = (int(v) for v in self._shape[k])
+        a = int(self._offset[k])
+        return {"img": np.array(self._data[a:a + ny * nx]).reshape(ny, nx), "bx": float(self._box[k, 0]),
+                "by": float(self._box[k, 1]), "xc": float(self._center[k, 0]), "yc": float(self._center[k, 1]),
+                "jac": self._jac[k]}
+
+    def __contains__(self, sid):
+        return self._index(sid) is not None
+
+    def __iter__(self):
+        return (int(i) for i in np.asarray(self._sorted)[np.argsort(self._order, kind="stable")])
+
+    def __len__(self):
+        return len(self._sorted)
 
 
 def _read_thumbnails(path) -> dict:

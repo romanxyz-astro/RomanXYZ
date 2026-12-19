@@ -297,6 +297,9 @@ def _calibrate_frame(task: dict) -> list[tuple]:
     config = task["config"]
     sl = Table.read(task["list"], format="ascii.ecsv")
     sca = int(sl.meta["sca"])
+    # select_calibrators / coarse_alignment look up only the frame's own source-list IDs: the catalogue rows of this
+    # list are enough (row loops over a 1e6-row deep catalogue cost minutes per frame); meta (xy_frame) is kept
+    task = {**task, "catalog": task["catalog"][np.isin(np.asarray(task["catalog"]["ID"], np.int64), np.asarray(sl["ID"], np.int64))]}
     cals = select_calibrators(sl, task["catalog"], max_n=int(config.get("max_sources", 60)), min_snr=float(config.get("min_snr", 50.0)))
     if len(cals) == 0:
         return []
@@ -671,6 +674,11 @@ def calibrate_traces(frames: dict[str, Path], source_lists: dict[str, Path], cat
     from ..parallel import map_workers
 
     config = config or {}
+    # every task gets its own pickled copy of the catalogue: keep only the columns tracecal reads (the deep catalogue has
+    # ~140; 4 GB per worker otherwise).  Table column selection keeps the meta (xy_frame).
+    keep = [c for c in ("ID", "RA", "DEC", "x", "y", "a", "b", "theta", "kron_flux", "snr", "flux_radius", "saturated",
+                        "sat_npix") if c in catalog.colnames]
+    catalog = catalog[keep]
     tasks = [{"frame": str(frame), "list": str(source_lists[key]), "catalog": catalog, "trace": trace_model,
               "sens": sensitivity, "config": config} for key, frame in frames.items()]
     n_workers = int(config.get("n_workers", 1))

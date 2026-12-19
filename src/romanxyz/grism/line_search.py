@@ -54,6 +54,14 @@ LOWZ_LINES = ("[SIII]9071", "[SIII]9533", "HeI10833", "Pagamma", "[FeII]12570", 
 LOWZ_MIN_PARTNERS, LOWZ_PARTNER_SNR = 2, 3.0
 #: Roman grism resolution R = 460 lambda/um, i.e. a constant ~21.7 A FWHM.
 RESOLUTION_FWHM_A = 1e4 / 460.0
+#: widest accepted line (FWHM, A).  v1.0p (PI 2026-12-15): 16x the resolution (~350 A, ~6,500 km/s at 1.6 um); the
+#: earlier 8x (174 A) dropped broad-line AGN once the line-masked continuum filter kept their full Halpha profile.
+MAX_FWHM_FACTOR = 16.0
+#: lines whose first fit is broader than this (A) are refitted over a wider window (BROAD_HALF_WIDTH pixels).
+BROAD_REFIT_FWHM_A = 8 * RESOLUTION_FWHM_A   # only lines the old cap rejected: accepted lines are unchanged
+BROAD_HALF_WIDTH = 36
+#: lines wider than the old cap (8x resolution) need this S/N (measured over their fitted width).
+MIN_SNR_BROAD = 15.0
 
 
 def gaussian(x, amp, cen, wid):
@@ -86,8 +94,10 @@ def window_sigma(error, cov, sl) -> float:
     return float(np.sqrt(var)) if var > 0 else 0.0
 
 
-def process_spectrum(wave, flux, error, min_snr: float = 5.0, cov=None):
-    """Detected lines as ``(centre_A, fwhm_A, snr, flux)``; flux in spectrum units x A."""
+def process_spectrum(wave, flux, error, min_snr: float = 5.0, cov=None, broad: bool = False):
+    """Detected lines as ``(centre_A, fwhm_A, snr, flux)``; flux in spectrum units x A.  ``broad`` (default off: the
+    v1.0p science run): also accept lines up to MAX_FWHM_FACTOR x the resolution (refit over a wider window, S/N >= MIN_SNR_BROAD
+    over the fitted width) - used only for the broad-line AGN supplement; the pipeline cap is 8x."""
 
     lines = []
     for peak in find_peaks(wave, flux, error):
@@ -96,13 +106,39 @@ def process_spectrum(wave, flux, error, min_snr: float = 5.0, cov=None):
         except Exception:  # noqa: BLE001 - failed fits are just not lines
             continue
         fwhm = 2.355 * abs(wid)
+        if broad and fwhm > BROAD_REFIT_FWHM_A:    # broad: the +-12 px window clips the wings -> refit wider
+            try:
+                amp, cen, wid = fit_gaussian(wave, flux, peak, half_width=BROAD_HALF_WIDTH)
+                fwhm = 2.355 * abs(wid)
+            except Exception:  # noqa: BLE001 - keep the first fit
+                pass
         line_flux = amp * abs(wid) * np.sqrt(2 * np.pi)
         dlam = np.nanmedian(np.diff(wave))
         flux_err = window_sigma(error, cov, slice(max(peak - 2, 0), peak + 3)) * dlam
         snr = line_flux / flux_err if flux_err > 0 else 0.0
-        if snr >= min_snr and 0.5 * RESOLUTION_FWHM_A <= fwhm <= 8 * RESOLUTION_FWHM_A and wave[0] < cen < wave[-1]:
+        if broad and fwhm > 8 * RESOLUTION_FWHM_A and np.isfinite(cen) and dlam > 0:   # broad lines: S/N over the fitted width
+            j = int(np.clip(np.searchsorted(wave, cen), 0, len(wave) - 1)); hw = max(2, int(round(0.75 * fwhm / dlam)))
+            bw = slice(max(j - hw, 0), j + hw + 1)
+            berr = window_sigma(error, cov, bw) * dlam
+            bflux = float(np.nansum(flux[bw]) * dlam)
+            snr = min(snr, bflux / berr) if berr > 0 else 0.0
+        need = max(min_snr, MIN_SNR_BROAD) if fwhm > 8 * RESOLUTION_FWHM_A else min_snr
+        cap = MAX_FWHM_FACTOR if broad else 8.0
+        if snr >= need and 0.5 * RESOLUTION_FWHM_A <= fwhm <= cap * RESOLUTION_FWHM_A and wave[0] < cen < wave[-1]:
             lines.append((float(cen), float(fwhm), float(snr), float(line_flux)))
-    return lines
+    return _dedup_broad(lines) if broad else lines
+
+
+def _dedup_broad(lines):
+    """v1.0p: several peaks of one broad line refit to the same broad Gaussian; keep the strongest of any group of
+    broad lines (both FWHM > BROAD_REFIT_FWHM_A) within half a FWHM of each other.  Narrow-only lines untouched."""
+    broad = BROAD_REFIT_FWHM_A          # refitted (wide-window) lines
+    keep = []
+    for ln in sorted(lines, key=lambda x: -x[2]):
+        if any(ln[1] > broad and k[1] > broad and abs(ln[0] - k[0]) < 0.5 * max(ln[1], k[1]) for k in keep):
+            continue
+        keep.append(ln)
+    return sorted(keep, key=lambda x: x[0])
 
 
 def _snr_at(wave, flux, error, center, half: int = 2, cov=None):

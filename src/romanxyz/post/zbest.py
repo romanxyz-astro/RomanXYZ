@@ -783,9 +783,13 @@ def apply_zbest(t, zb: dict | None, warn=print):
             cols["z_conflict"][k] = bool(abs(z[k] - t["z_ls"][k]) / (1 + t["z_ls"][k]) > 0.02)
             keys = r.colnames if hasattr(r, "colnames") else r
             if "artifact_flag" in keys:
-                cols.setdefault("artifact_flag", np.zeros(n, int))[k] = int(r["artifact_flag"])
+                if "artifact_flag" not in cols:     # allocate once (setdefault's default was built on every row: O(n^2))
+                    cols["artifact_flag"] = np.zeros(n, int)
+                cols["artifact_flag"][k] = int(r["artifact_flag"])
             if "grade_flags" in keys:       # demotions of z_grade (assign_grades)
-                cols.setdefault("grade_flags", np.full(n, "", "U160"))[k] = ("" if np.ma.is_masked(r["grade_flags"]) else str(r["grade_flags"])) if src == "lineid" else ""
+                if "grade_flags" not in cols:
+                    cols["grade_flags"] = np.full(n, "", "U160")
+                cols["grade_flags"][k] = ("" if np.ma.is_masked(r["grade_flags"]) else str(r["grade_flags"])) if src == "lineid" else ""
     t["z"], t["anchor"] = z, anchor
     for c, v in cols.items():
         t[c] = v
