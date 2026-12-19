@@ -234,10 +234,15 @@ def test_per_roll_coadds():
     fl = [_frame(rng) for _ in range(3)]
     meta = [{"roll": 0.1}, {"roll": 359.8}, {"roll": 170.0}]
     frames = {"fits": fl, "paths": ["a", "b", "c"], "scas": [1, 1, 1], "meta": meta}
-    # a compact source (r50 below extended_min_flux_radius): coadd + light per-exposure planes, no per-roll coadds
+    # a compact source (r50 below extended_min_flux_radius): coadd + light per-exposure planes; at two roll angles
+    # only the per-roll planes the per-line roll rule reads (rollcheck.ROLL_PLANES)
     small = extract2d._combine_2d_source("1", {"RA": 0.0, "DEC": 0.0, "flux_radius": 1.2}, frames, cfg)
     names = {h.name for h in small}
-    assert small[0].header["EXTENDED"] is False and "SPEC2D-ROLL0" not in names and "SPEC2D-0" not in names
+    assert small[0].header["EXTENDED"] is False and "SPEC2D-0" not in names
+    assert {n for n in names if "-ROLL" in n} == {f"{p}-ROLL{r}" for p in ("SPEC2D", "WHT2D", "LINE2D", "CONTAM2D") for r in (0, 1)}
+    one_roll = {**frames, "meta": [{"roll": 0.1}, {"roll": 359.8}, {"roll": 0.5}]}
+    assert not any("-ROLL" in h.name for h in extract2d._combine_2d_source("1", {"RA": 0.0, "DEC": 0.0, "flux_radius": 1.2},
+                                                                           one_roll, cfg))
     assert {"LINE2D-0", "WHT2D-0", "DQ2D-0", "WAVE-0"} <= names and "CONTAM2D-0" not in names
     assert extract2d.frame_header(small, 0)["DATAPATH"] == "a" and extract2d.frame_indices(small) == [0, 1, 2]
     comb = extract2d._combine_2d_source("1", {"RA": 0.0, "DEC": 0.0, "flux_radius": 3.0}, frames, cfg)

@@ -1067,10 +1067,16 @@ def _combine_2d_source(source_id, source_row, frames, config):
     save_frames = bool(getattr(config, "save_frames", True))
     hdu.header["NFRAMEHD"] = (n_frames if save_frames else 0, "exposures with per-exposure HDUs (WAVE-k, k=0..n-1)")
     hdu.header["HDUORDER"] = ("META_FIRST", "WAVE-k (+ exposure metadata), DQ2D-k before the planes")
+    from .rollcheck import ROLL_PLANES
+
     roll_hdus = []
-    for r, members in enumerate(groups if extended else []):
+    # compact sources seen at two or more roll angles keep the per-roll planes the line search's per-line roll rule
+    # reads (rollcheck.ROLL_PLANES: about 0.35 MB per roll for a 3-roll source, against 0.8 MB for every plane)
+    for r, members in enumerate(groups if extended or len(groups) > 1 else []):
         planes, Wr, cov_r, cx_r, cl_r, _ = _coadd([frames["fits"][i] for i in members], wave_sample)
         part = coadd_hdus(planes, Wr, cov_r, cx_r, cl_r, suffix=f"-ROLL{r}", what=f"roll {r}")
+        if not extended:
+            part = [h for h in part if h.name.split("-ROLL")[0] in ROLL_PLANES]
         pa = np.array([angles[i] for i in members], float)
         for h in part:
             h.header["ROLL"] = (_card_value(rolls[members[0]]), "roll angle of this coadd's first frame [deg]")

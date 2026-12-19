@@ -397,6 +397,42 @@ The order of precedence is `missing`, `offtrace`, `shift`. Results:
 
 `line-search` sets `clean = False` for `shift`, `missing` and `offtrace`.
 
+**Per-line roll rule** (sources seen at two or more roll angles, `N_ROLL` ≥ 2;
+`grism.line_search_quality.roll_line_rule`). The check above judges a whole source from
+its strongest feature in single exposures. One feature missing in one roll then flags
+every line of the source, and with more exposures fewer sources reach S/N 8 in one
+exposure. For these sources the line search tests each candidate line on the per-roll
+coadds (`LINE2D-ROLL<r>`, `WHT2D-ROLL<r>`) instead:
+
+1. **Flux per roll**: `F_r` is the continuum-filtered 2-D spectrum summed over the
+   central 7 rows and ±20 Å, with its error `σ_r` from the weights. A roll covers the
+   line when 80 % of those pixels have data.
+2. **Agreement**: `χ² = Σ_r (F_r − F̄)² / (σ_r² + (0.1 F̄)²)` about the inverse-variance
+   mean `F̄` must be below its 99.9 % point for (rolls − 1) degrees of freedom. The
+   10 % floor allows for calibration differences between detectors.
+3. **One covering roll**: the line cannot be tested; it passes, and `roll_n_line` = 1
+   flags it.
+4. **Contamination per roll** (`per_roll_contam`): `contam_frac` < 0.3 must hold in at
+   least one covering roll (on that roll's `SPEC2D`/`CONTAM2D`, central 7 rows), not in
+   the all-roll coadd, which carries the neighbours of every roll.
+
+Columns: `n_roll, roll_n_line, roll_chi2, roll_consistent, roll_contam_frac`. To make
+the test possible, compact sources at two or more roll angles keep
+`SPEC2D/WHT2D/LINE2D/CONTAM2D-ROLL<r>` (about 0.35 MB per roll).
+
+Tested on a 2′ × 2′ COSMOS patch (program 1091, PA_V3 100/110/120, 20 exposures, 216
+targets, one injected feature per target, nominal S/N 8/15/30):
+
+| kept (clean and `line_ontrace`) | source-level check | per-line rule |
+|---|---|---|
+| real lines in every exposure (349/349/180) | 29/40/38 % | 41/64/75 % |
+| compact features in one roll's exposures only (120 each) | 2/13/1 % | 0/0/0 % |
+| lines of a target away from its own injected feature (per 648/648/432 spectra) | 15/44/22 | 28/36/18 |
+
+Without `per_roll_contam` the rule keeps 29/44/54 % of the real lines and 12/14/13
+lines away from the targets' own features: purity over completeness. Sources with one
+roll angle are unchanged.
+
 On RDSIM (exact traces, rolls 0° and 170°) no true emitter is flagged. Every flag
 falls on a star (135) or a wrong-redshift galaxy (4), the false lines the check
 is for. On Wang+22 the sources flagged `shift` drop from 14 to 4 of 150 once
@@ -473,7 +509,9 @@ This is SAPPHIRES's peak finder and Gaussian fit, run on `line_flux_opt` (or
 4. `contam_frac` is the share of the continuum within ±100 Å that the contamination
    model attributes to neighbours.
 5. `clean = contam_frac < 0.3 and fwhm < 100 Å`, and the roll check (§3.7) is not
-   `shift`, `missing` or `offtrace` (`require_roll_consistency`).
+   `shift`, `missing` or `offtrace` (`require_roll_consistency`). For sources at two or
+   more roll angles the per-line roll rule (§3.7) replaces the roll check, and the
+   cleanest covering roll's `contam_frac` replaces the coadd's (`roll_line_rule`).
 
 Peaks within `edge_A` (500 Å) of either end of a spectrum's usable range are not
 lines. There the continuum filter and the falling sensitivity leave residuals: on
@@ -482,7 +520,7 @@ ends. This is the same 0.05 µm zone that `post.lineid` rejects.
 
 Output: `line_candidates.ecsv` with `ID, file, z, anchor, center_A, fwhm_A, snr,
 line_flux, n_lines, partners, score, contam_frac, mag_ab, flux_radius, snr_direct,
-clean, roll_check, roll_shift_pix`. Line flux is in 10⁻¹⁷ erg s⁻¹ cm⁻².
+clean, roll_check, roll_shift_pix, n_roll, roll_n_line, roll_chi2, roll_consistent, roll_contam_frac`. Line flux is in 10⁻¹⁷ erg s⁻¹ cm⁻².
 
 **`prune`** (optional; `grism.prune.enabled`, or `--step prune`). The per-exposure planes are most of a 2-D
 product. After the line search, sources without a line candidate at S/N ≥ `grism.prune.min_line_snr` (5) lose them
@@ -892,6 +930,7 @@ file are resolved against that file's directory.
 | `grism.line_search_quality.max_contam_frac`, `max_fwhm_A` | 0.3, 100 | `clean` flag |
 | `grism.line_search_quality.edge_A`, `require_roll_consistency` | 500, `true` | band-edge zone without lines; `clean` needs the roll check |
 | `grism.roll_check.*` | rows 3, snr_min 8, window 15, max_lag 30, max_shift 5, max_xcen 2, missing_ratio 0.3, edge 500 Å | §3.7 |
+| `grism.line_search_quality.roll_line_rule.*` | enabled `true`, flux_floor 0.1, p 0.999, per_roll_contam `true` | per-line roll rule for ≥ 2 roll angles (§3.7) |
 | `grism.stamps.enabled` | `false` | run `stamps` within `all` |
 | `grism.stamps.targets` | `null` | table with `ID, z`; `null` = clean line-search candidates |
 | `grism.stamps.lines`, `size_pix`, `min_valid_frac` | see file, 51, 0.5 | stamp lines, size and coverage |
@@ -940,5 +979,8 @@ files out of the repository.
   (2–3 px) as their error, which overstates the error of an exact model.
 - The roll check (§3.7) tests the strongest line only, and flags a source rather than
   realigning its exposures. A flagged source's coadd still holds the split line.
+- The per-line roll rule (§3.7) is tested on one 2′ COSMOS patch with injected features
+  only. It cannot test a line that one roll covers, nor a neighbour so close that its
+  light falls on the target's trace in every roll.
 - Imaging uses one direct image per pointing. Mosaics, flats and cosmic rays are
   left to romancal.

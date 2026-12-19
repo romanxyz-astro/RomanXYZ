@@ -229,13 +229,15 @@ def run_grism_group(group_manifest, output_root, config: dict, step: str = "all"
             cand_t[name] = [props.get(int(v), (np.nan,) * 3)[i] for v in cand_t["ID"]]
         # Quality flag: neighbours' spectra (often stars with deep absorption bands) are the main
         # source of false lines; on the self-consistent simulation these two cuts remove nearly all of them.
-        cand_t["clean"] = (np.nan_to_num(np.asarray(cand_t["contam_frac"], float), nan=1.0) < float(ls_cfg.get("max_contam_frac", 0.3))) & \
-                          (np.asarray(cand_t["fwhm_A"], float) < float(ls_cfg.get("max_fwhm_A", 100.0)))
+        max_cf = float(ls_cfg.get("max_contam_frac", 0.3))
+        contam_ok = np.nan_to_num(np.asarray(cand_t["contam_frac"], float), nan=1.0) < max_cf
+        cand_t["clean"] = np.asarray(cand_t["fwhm_A"], float) < float(ls_cfg.get("max_fwhm_A", 100.0))
         # ... and the line must not sit on a sharp edge of (or under much more) contamination
         if ls_cfg.get("contam_edge", True):
             cand_t["clean"] &= ~np.asarray(cand_t["contam_edge"], bool)
         # ... and the exposures must agree on the lines (a split line fakes a doublet; a neighbour's
         # line shows up in one exposure only, or off the trace).
+        roll_ok = np.ones(len(cand_t), bool)
         roll_path = dirs["extract2d"] / "roll_check.ecsv"
         if roll_path.exists():
             from .rollcheck import BAD
@@ -245,7 +247,23 @@ def run_grism_group(group_manifest, output_root, config: dict, step: str = "all"
             cand_t["roll_check"] = [by_id.get(int(v), ("", np.nan))[0] for v in cand_t["ID"]]
             cand_t["roll_shift_pix"] = [by_id.get(int(v), ("", np.nan))[1] for v in cand_t["ID"]]
             if ls_cfg.get("require_roll_consistency", True):
-                cand_t["clean"] &= ~np.isin(np.asarray(cand_t["roll_check"]), list(BAD))
+                roll_ok = ~np.isin(np.asarray(cand_t["roll_check"]), list(BAD))
+        # ... for a source seen at two or more roll angles, per line on the per-roll coadds instead (rollcheck.py,
+        # per-line roll rule): the rolls that cover the line must agree on its flux, and with per_roll_contam the
+        # cleanest covering roll takes the contamination test (the all-roll coadd carries every roll's neighbours).
+        lr_cfg = ls_cfg.get("roll_line_rule", {})
+        lr_cfg = {"enabled": bool(lr_cfg)} if not isinstance(lr_cfg, dict) else lr_cfg
+        if lr_cfg.get("enabled", True) and len(cand_t):
+            from .rollcheck import LINE_RULE, add_roll_line_rule
+
+            lr_cfg = {**LINE_RULE, **lr_cfg}
+            add_roll_line_rule(cand_t, dirs["extract2d"], lr_cfg, n_workers)
+            multi = np.asarray(cand_t["n_roll"]) >= 2
+            roll_ok = np.where(multi, np.asarray(cand_t["roll_consistent"], bool), roll_ok)
+            if lr_cfg["per_roll_contam"]:
+                rcf = np.asarray(cand_t["roll_contam_frac"], float)
+                contam_ok = np.where(multi & np.isfinite(rcf), np.nan_to_num(rcf, nan=1.0) < max_cf, contam_ok)
+        cand_t["clean"] &= contam_ok & roll_ok
         # ... and the line must not sit on another bright source's zeroth-order image (compact: it mimics a line)
         n_o0 = 0
         if ls_cfg.get("reject_order0", True) and len(cand_t) and str(trace_cfg.get("backend", "optical_model")) == "optical_model":

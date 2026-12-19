@@ -200,7 +200,8 @@ grism:
                                 #   planes); 1: one file with every <PLANE>-<k> extension
     sidecar_compression: GZIP_2 # lossless; none = larger but ~20x faster full per-exposure reads
     extended_min_flux_radius: 1.8   # px (r50); extended sources keep per-roll coadds, all per-exposure planes and
-                                    # stamps / line maps (kinematics); 0 = treat every source as extended
+                                    # stamps / line maps (kinematics); 0 = treat every source as extended; compact
+                                    # sources at >= 2 roll angles keep SPEC2D/WHT2D/LINE2D/CONTAM2D per roll (roll_line_rule)
     compact_frame_planes: [LINE2D, WHT2D, DQ2D]   # per-exposure planes kept for compact sources (+ WAVE-i)
     plane_cache: true           # extract2d: write each frame's planes transposed first (fast strip reads; ~0.3 GB/frame)
     keep_plane_cache: false     # remove that cache after the extraction
@@ -282,6 +283,14 @@ grism:
     max_fwhm_A: 100.0
     edge_A: 500.0               # peaks this close to either end of the usable range are not lines (band-edge residuals)
     require_roll_consistency: true   # clean=False when the exposures disagree on the line (roll_check shift/missing/offtrace)
+    roll_line_rule:             # sources seen at >= 2 roll angles (N_ROLL): per line, on the -ROLL<r> coadds, instead of the
+                                #   source-level roll check above (grism/rollcheck.py, per-line roll rule)
+      enabled: true
+      flux_floor: 0.1           # the rolls' line fluxes agree: chi2 (each error + flux_floor x mean in quadrature) below
+      p: 0.999                  #   its p point for (rolls covering the line - 1) dof; a line one roll covers passes
+                                #   (roll_n_line = 1 flags it)
+      per_roll_contam: true     # contam_frac < max_contam_frac in at least one covering roll's coadd, not the all-roll
+                                #   coadd (which carries every roll's neighbours); false = purity over completeness
     reject_order0: true         # clean=False when the line sits on another source's zeroth-order image (column order0):
     order0_mag_limit: 22.0      #   sources brighter than this; their order-0 images are compact and mimic lines
     order0_radius_pix: 5.0
