@@ -267,7 +267,10 @@ def broad_line_candidates(group: Path, candidates: Table, min_snr: float = 15.0,
     if "order0" in t.colnames:
         sel &= ~np.asarray(t["order0"], bool)
     if "roll_check" in t.colnames:
-        sel &= ~np.isin(np.asarray(t["roll_check"]), ["shift", "offtrace", "missing"])
+        bad = np.isin(np.asarray(t["roll_check"]), ["shift", "offtrace", "missing"])
+        if "roll_consistent" in t.colnames:                     # >= 2 roll angles: the per-line roll rule instead
+            bad = np.where(np.asarray(t["n_roll"]) >= 2, ~np.asarray(t["roll_consistent"], bool), bad)
+        sel &= ~bad
     if "flux_radius" in t.colnames:
         sel &= np.asarray(t["flux_radius"], float) <= max_radius
     t = t[sel]
