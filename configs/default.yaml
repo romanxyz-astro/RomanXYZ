@@ -274,13 +274,16 @@ grism:
     max: 60
   line_search_quality:
     estimator: optimal          # 1-D spectrum searched: optimal | boxcar
-    max_contam_frac: 0.3        # candidates above are flagged clean=False (and ranked last, demote_contaminated)
+    max_contam_frac: 1.01       # candidates above are flagged clean=False (and ranked last, demote_contaminated); 1.01
+                                #   (a fraction is at most 1) = no contamination-fraction test, also not per roll (was 0.3;
+                                #   docs/implementation.md, "Line-search criteria on COSMOS")
     n_candidates: 3             # redshift candidates kept per source in line_candidates.ecsv (rank 1 = best)
     contam_penalty: true        # rank by score_eff = score x (1 - contam_frac): contaminated features rarely win
     demote_contaminated: true   # lines with contam_frac > max_contam_frac or on a contamination edge rank after the rest
     contam_edge: true           # flag (contam_edge) and clean=False: the line sits on a sharp edge of the contamination
                                 #   model (a neighbour's trace starting / ending) or under contamination > 3x its peak
-    max_fwhm_A: 100.0
+    max_fwhm_A: 10000.0         # no line-width cut (was 100 A: it rejected real broad lines, e.g. a z = 0.9 QSO's H-alpha); the
+                                #   line finder itself still only detects lines 11-174 A wide
     edge_A: 500.0               # peaks this close to either end of the usable range are not lines (band-edge residuals)
     require_roll_consistency: true   # clean=False when the exposures disagree on the line (roll_check shift/missing/offtrace)
     roll_line_rule:             # sources seen at >= 2 roll angles (N_ROLL): per line, on the -ROLL<r> coadds, instead of the
@@ -300,7 +303,7 @@ grism:
                                 #   src_sigma_pix, line_ontrace; select_emitters / quick-look lists require line_ontrace
                                 #   (--no-ontrace there to switch off); thresholds chosen by cross-validation on spectroscopic truth
       enabled: true
-      max_dy_pix: 1.2           # line centroid within max(max_dy_pix, dy_size_frac x source sigma) of the source's
+      max_dy_pix: 1.5           # line centroid within max(max_dy_pix, dy_size_frac x source sigma) of the source's (was 1.2)
       dy_size_frac: 0.5
       width_ratio: [0.3, 3.0]   # line spatial sigma / source sigma (direct image ALIGN_<band>)
       min_snr: 3.0              # line S/N in the 5 central rows of the 2-D coadd

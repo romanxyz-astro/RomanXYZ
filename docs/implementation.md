@@ -512,10 +512,43 @@ This is SAPPHIRES's peak finder and Gaussian fit, run on `line_flux_opt` (or
    toward Hα. The highest score wins.
 4. `contam_frac` is the share of the continuum within ±100 Å that the contamination
    model attributes to neighbours.
-5. `clean = contam_frac < 0.3 and fwhm < 100 Å`, and the roll check (§3.7) is not
+5. `clean = contam_frac < max_contam_frac and fwhm < max_fwhm_A`, and the roll check (§3.7) is not
    `shift`, `missing` or `offtrace` (`require_roll_consistency`). For sources at two or
    more roll angles the per-line roll rule (§3.7) replaces the roll check, and the
    cleanest covering roll's `contam_frac` replaces the coadd's (`roll_line_rule`).
+   The defaults no longer apply the contamination-fraction or the width test
+   (`max_contam_frac` 1.01, `max_fwhm_A` 10000; they were 0.3 and 100 Å), and
+   `line_ontrace` allows 1.5 px (was 1.2 px); see "Line-search criteria on COSMOS" below.
+
+**Line-search criteria on COSMOS.** The three defaults above were set on the 2′ COSMOS
+patch (program 1091, PA_V3 100/110/120, 20 exposures, 216 targets). Lines were
+injected in six sets (nominal S/N 8, 15, 30, two draws each): 815 real lines, present in
+every exposure or in part of them, and 360 compact features in one roll's exposures only,
+standing in for artifacts. Artifacts among the lines found WITHOUT injection were
+estimated three ways: the COSMOS2020 photometric and compiled spectroscopic redshifts
+(a line consistent with a strong rest-frame line, against a chance rate of 0.33 per line
+from shuffled redshifts), the line search on sign-flipped spectra, and inspection by eye.
+False lines per 100 spectra are the injection-caused ones (one-roll features and lines on
+the wrong source, over 1,296 spectra) plus the estimated artifacts (over 216 spectra).
+
+| measured on COSMOS | before (0.3, 100 Å, 1.2 px) | now |
+|---|---|---|
+| real lines kept, of 815 | 500 (61.3 %) | 538 (66.0 %) |
+| lines in every exposure kept at S/N 8 / 15 / 30, of 180 each | 74 / 111 / 137 | 81 / 122 / 148 |
+| injection-caused false lines per 100 spectra | 3.2 | 4.6 |
+| estimated artifacts per 100 spectra (redshifts) | 2.5 ± 1.1 | 4.1 ± 1.6 |
+| all false lines per 100 spectra | 5.7 | 8.6 |
+
+- The width cut rejected real broad lines (a z = 0.90 broad-line QSO's Hα at S/N 448, Hα
+  of extended galaxies). Dropping it causes most of the rise in false lines: broad continuum
+  features of bright stars, and neighbours' broad lines at the same wavelength in every roll,
+  which no roll test removes. A continuum (equivalent-width) test that removes most of them is
+  being evaluated.
+- The contamination fraction and the tighter on-trace limit, scored on held-out sets (tuned on
+  one draw per S/N, scored on the other): +11 and +12 real lines for +0.5 and +0.4 false lines
+  per 100 spectra.
+- Limits: one field and one person's inspection; the peak finder itself only detects lines
+  11–174 Å wide, whatever `max_fwhm_A` is.
 
 Peaks within `edge_A` (500 Å) of either end of a spectrum's usable range are not
 lines. There the continuum filter and the falling sensitivity leave residuals: on
@@ -931,7 +964,8 @@ file are resolved against that file's directory.
 | `grism.tracecal.max_rms_pix, min_keep_fraction, min_apply_pix` | 15, 0.4, 5 | gate (§3.5) |
 | `imaging.source_detection.max_peak_fraction`, `min_raw_pixels`, `dq_mask` | 0.7, 2, (see §3.1) | spurious-detection cuts |
 | `grism.line_search_quality.estimator` | `optimal` | spectrum searched for lines |
-| `grism.line_search_quality.max_contam_frac`, `max_fwhm_A` | 0.3, 100 | `clean` flag |
+| `grism.line_search_quality.max_contam_frac`, `max_fwhm_A` | 1.01, 10000 (no test; were 0.3, 100) | `clean` flag (§3.9, "Line-search criteria on COSMOS") |
+| `grism.line_search_quality.ontrace.max_dy_pix` | 1.5 (was 1.2) | `line_ontrace`: the line's centroid offset from the source's trace |
 | `grism.line_search_quality.edge_A`, `require_roll_consistency` | 500, `true` | band-edge zone without lines; `clean` needs the roll check |
 | `grism.roll_check.*` | rows 3, snr_min 8, window 15, max_lag 30, max_shift 5, max_xcen 2, missing_ratio 0.3, edge 500 Å | §3.7 |
 | `grism.line_search_quality.roll_line_rule.*` | enabled `true`, flux_floor 0.1, p 0.999, per_roll_contam `true` | per-line roll rule for ≥ 2 roll angles (§3.7) |
