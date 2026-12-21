@@ -27,7 +27,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .. import __version__
+from .. import __version__, run_user
 from ..parallel import pool_context, worker_pool_initializer
 from .contamination import relative_error2_of
 
@@ -1221,7 +1221,7 @@ def _combine_2d_source(source_id, source_row, frames, config):
     hdu.header["SCATFRAC"] = (round(max(scat), 3) if scat else 0.0, "max share of the trace on bright-star halo/ghost pixels")
     hdu.header["PIPELINE"] = ("RomanXYZ", "reduction pipeline")
     hdu.header["PIPEVER"] = (__version__, "pipeline version")
-    hdu.header["COMMENT"] = "RomanXYZ: Roman eXtraction by YZ"
+    hdu.header["COMMENT"] = f"RomanXYZ: Roman eXtraction by {run_user()}"
     hdu.header["date"] = (time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime()), "UTC creation time")
     hdu.header["filter"] = ("GRISM", "Dispersing element")
     _copy_source_row_to_header(hdu.header, source_row, source_id)

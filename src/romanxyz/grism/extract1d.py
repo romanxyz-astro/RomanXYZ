@@ -32,7 +32,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .. import __version__
+from .. import __version__, run_user
 
 # Encircled energy of the order-1 grism PSF (STPSF, unit-normalised at infinity) within radius PSF_EE_R (px), mean of
 # the roman_disperser PSF cache over the 18 SCAs x 4x4 positions (spread <= 1.2% at 10 px).
@@ -402,7 +402,7 @@ def extract_1d_spectrum(spec2d_path, output_path=None, aperture: int = 2, recent
         f"APCORR_R = {r_tot:.1f}" if np.isfinite(r_tot) else "APCORR_R = nan",
         "APCORR_OPT: 1 / the direct image's light fraction (within APCORR_R px) in the optimal profile's rows; total flux = "
         "optimal x APCORR_OPT / EE(lambda, APCORR_R), EE = grism PSF encircled energy (extract1d.psf_encircled_energy)",
-        f"Produced with RomanXYZ {__version__}: Roman eXtraction by YZ, {time.strftime('%Y-%m-%d')}",
+        f"Produced with RomanXYZ {__version__}: Roman eXtraction by {run_user()}, {time.strftime('%Y-%m-%d')}",
         "-" * 70,
     ])
     if return_table:
