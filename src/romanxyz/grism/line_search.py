@@ -440,7 +440,7 @@ def order0_hits(spec2d_path, centers_A, trees: dict, own_id: int, radius_pix: fl
 #: Line-trace alignment defaults (``grism.line_search_quality.ontrace``; :func:`line_ontrace`).
 #: Chosen by cross-validation against spectroscopic truth (higher purity of the robust emitters for few correct ones lost).
 ONTRACE_DEFAULTS = {"enabled": True, "max_dy_pix": 1.2, "dy_size_frac": 0.5, "width_ratio": (0.3, 3.0), "min_snr": 3.0,
-                    "band": "F146"}
+                    "band": "F146", "cont_max_dy_pix": 2.0, "cont_nsig": 3.0, "max_edge_frac": 0.3}
 
 
 def _gauss_profile(y, prof, err, mu0: float, sig0: float, half_rows: float | None = None):
@@ -538,7 +538,8 @@ def line_trace_alignment(h, center_A: float, fwhm_A: float, src=None, band: str 
     ``src``: a precomputed ``(centre, sigma)``.  NaNs where nothing can be measured."""
 
     out = {"line_dy_pix": np.nan, "line_dy_err": np.nan, "line_width_ratio": np.nan, "line_snr2d": np.nan,
-           "line_sigma_pix": np.nan, "src_sigma_pix": np.nan}
+           "line_sigma_pix": np.nan, "src_sigma_pix": np.nan, "cont_dy_pix": np.nan, "line_cont_dy_pix": np.nan,
+           "line_cont_dy_err": np.nan, "line_edge_frac": np.nan}
     L = np.asarray(h["LINE2D"].data, float)
     W = np.asarray(h["WHT2D"].data, float)
     hdr = h["LINE2D"].header
@@ -566,7 +567,66 @@ def line_trace_alignment(h, center_A: float, fwhm_A: float, src=None, band: str 
     mu, sig, mu_err = _gauss_profile(y, prof, err, ref, sig_s if np.isfinite(sig_s) else 1.2, half_rows)
     out.update(line_dy_pix=mu - ref if np.isfinite(mu) else np.nan, line_dy_err=mu_err, line_sigma_pix=sig,
                src_sigma_pix=sig_s, line_width_ratio=sig / sig_s if np.isfinite(sig) and np.isfinite(sig_s) and sig_s > 0 else np.nan)
+    # the line against the source's own grism continuum (a neighbour's line inside the aperture, or a blend,
+    # sits off it even when the catalogue centroid is wrong); and the share of the line light on the outer rows
+    pos = np.clip(np.nan_to_num(prof), 0, None)
+    edge = np.abs(y) >= L.shape[0] // 2 - 2
+    if pos.sum() > 0:
+        out["line_edge_frac"] = float(pos[edge].sum() / pos.sum())
+    mu_c, mu_c_err = continuum_centroid(h, j, n, ref, sig_s if np.isfinite(sig_s) else 1.2, half_rows)
+    if np.isfinite(mu_c):
+        out["cont_dy_pix"] = mu_c - ref
+        if np.isfinite(mu):
+            out["line_cont_dy_pix"] = mu - mu_c
+            out["line_cont_dy_err"] = float(np.hypot(np.nan_to_num(mu_err, nan=np.inf), np.nan_to_num(mu_c_err, nan=np.inf)))
     return out
+
+
+def continuum_centroid(h, j: int, n: int, mu0: float = 0.0, sig0: float = 1.2, half_rows: float = 7.0, side=(4, 40)):
+    """``(centre, error)`` across the rows of the source's decontaminated continuum (``DECONTAM2D``, else ``SPEC2D -
+    CONTAM2D``) summed over the columns ``n + side[0] .. n + side[1]`` either side of column ``j`` (the line and its
+    wings left out); NaNs when the continuum is too faint to fit."""
+
+    from .spec2d import front_names
+
+    names = set(front_names(h))
+    if "DECONTAM2D" not in names and "SPEC2D" not in names:
+        return np.nan, np.nan
+    if "DECONTAM2D" in names:
+        D = np.asarray(h["DECONTAM2D"].data, float)
+    else:
+        D = np.asarray(h["SPEC2D"].data, float) - np.nan_to_num(np.asarray(h["CONTAM2D"].data, float) if "CONTAM2D" in names else 0.0)
+    W = np.asarray(h["WHT2D"].data, float)
+    cols = np.r_[max(j - n - side[1], 0):max(j - n - side[0], 0), min(j + n + side[0] + 1, D.shape[1]):min(j + n + side[1] + 1, D.shape[1])]
+    if cols.size < 10:
+        return np.nan, np.nan
+    with np.errstate(divide="ignore", invalid="ignore"), warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        var = np.where(W[:, cols] > 0, 1.0 / W[:, cols], np.nan)
+        ok = np.isfinite(D[:, cols]) & np.isfinite(var)
+        frac = ok.mean(axis=1)
+        prof = np.where(frac > 0.5, np.nansum(np.where(ok, D[:, cols], 0.0), axis=1) / np.maximum(frac, 1e-9), np.nan)
+        err = np.where(frac > 0.5, np.sqrt(np.nansum(np.where(ok, var, 0.0), axis=1)) / np.maximum(frac, 1e-9), np.nan)
+    y = np.arange(D.shape[0], dtype=float) - D.shape[0] // 2
+    box = np.abs(y - mu0) <= 2.5
+    e = np.sqrt(np.nansum(err[box] ** 2))
+    if not (e > 0) or np.nansum(prof[box]) / e < 5.0:          # continuum S/N in the central rows
+        return np.nan, np.nan
+    mu, _, mu_err = _gauss_profile(y, prof, err, mu0, sig0, half_rows)
+    return mu, mu_err
+
+
+def line_cont_offset(dy, err, edge_frac, cfg: dict | None = None):
+    """``line_cont_offset``: the line centroid is more than max(cont_max_dy_pix, cont_nsig x err) from the source's
+    grism continuum, or more than ``max_edge_frac`` of its light is on the outer rows (a neighbour's line or a blend:
+    a caution flag).  NaN dy (no continuum to compare) is not flagged."""
+
+    c = {**ONTRACE_DEFAULTS, **(cfg or {})}
+    dy, err, ef = (np.asarray(v, float) for v in (dy, err, edge_frac))
+    with np.errstate(invalid="ignore"):
+        lim = np.maximum(float(c["cont_max_dy_pix"]), float(c["cont_nsig"]) * np.nan_to_num(err, nan=0.0))
+        flag = (np.isfinite(dy) & (np.abs(dy) > lim)) | (np.nan_to_num(ef, nan=0.0) > float(c["max_edge_frac"]))
+    return flag if flag.ndim else bool(flag)
 
 
 def line_ontrace(dy, ratio, snr2d, cfg: dict | None = None, src_sigma=None):
@@ -586,30 +646,71 @@ def line_ontrace(dy, ratio, snr2d, cfg: dict | None = None, src_sigma=None):
     return ok if ok.ndim else bool(ok)
 
 
-def line_trace_flags(spec2d_path, cands, band: str = "F146") -> list[dict]:
+def line_trace_flags(spec2d_path, cands, band: str = "F146", check_cfg: dict | None = None) -> list[dict]:
     """:func:`line_trace_alignment` for each candidate (dicts / rows with ``center_A``, ``fwhm_A``) with one open
-    of the 2-D product (coadd planes and ``ALIGN_<band>`` only: the front of a META_FIRST file)."""
+    of the 2-D product (coadd planes and ``ALIGN_<band>`` only: the front of a META_FIRST file), with the extraction's
+    per-line checks (``LINECHK``) matched to each candidate; a candidate at S/N >= ``fallback_min_snr`` without a
+    LINECHK row is checked on the exposures' planes (sidecar) when the product has a LINECHK at all."""
 
     from astropy.io import fits
 
-    with fits.open(spec2d_path, memmap=True, lazy_load_hdus=True) as h:
+    check_cfg = check_cfg or {}
+
+    from .linevet import LINECHK_COLUMNS, match_linechk, read_linechk
+    from .spec2d import open_2d
+
+    with open_2d(spec2d_path) as h:
         src = source_profile(h, band)
-        return [line_trace_alignment(h, float(c["center_A"]), float(c["fwhm_A"]), src=src, band=band) for c in cands]
+        out = [line_trace_alignment(h, float(c["center_A"]), float(c["fwhm_A"]), src=src, band=band) for c in cands]
+        chk = read_linechk(h)
+        has_chk = "LINECHK" in front_names_of(h)
+    todo = []
+    for i, (o, c) in enumerate(zip(out, cands)):   # the extraction's per-line checks (LINECHK), matched by wavelength
+        r = match_linechk(chk, float(c["center_A"]), float(c["fwhm_A"]))
+        o.update({k: (r[k] if r is not None else CHECK_FILL[k]) for k in LINECHK_COLUMNS})
+        if r is None and has_chk and float(c.get("snr", 0.0)) >= float(check_cfg.get("fallback_min_snr", 5.0)):
+            todo.append(i)
+    if todo:
+        # a candidate the stack did not hold (the stack clips features of a few exposures: zeroth orders, residuals --
+        # exactly the lines to check): measure it on the exposures' planes now
+        from .linevet import line_checks, product_exposures
+        from .spec2d import open_2d
+
+        try:
+            with open_2d(spec2d_path) as h2:
+                exps = product_exposures(h2)
+            res = line_checks(exps, [{"center_A": float(cands[i]["center_A"]), "fwhm_A": float(cands[i]["fwhm_A"])} for i in todo],
+                              check_cfg)
+            for i, r in zip(todo, res):
+                out[i].update({k: r[k] for k in LINECHK_COLUMNS})
+        except Exception:  # noqa: BLE001 - no exposure planes (pruned): no check
+            pass
+    return out
+
+
+def front_names_of(h):
+    from .spec2d import front_names
+
+    return front_names(h)
 
 
 #: Columns :func:`add_trace_alignment` adds to a line-candidates table.
-TRACE_COLUMNS = ("line_dy_pix", "line_dy_err", "line_width_ratio", "line_snr2d", "src_sigma_pix")
+TRACE_COLUMNS = ("line_dy_pix", "line_dy_err", "line_width_ratio", "line_snr2d", "src_sigma_pix", "cont_dy_pix",
+                 "line_cont_dy_pix", "line_cont_dy_err", "line_edge_frac")
+#: Values of the LINECHK columns for a line without a check (no LINECHK row: older product, or not a stack line).
+CHECK_FILL = {"sca_n": -1, "sca_best": -1, "sca_snr_best": np.nan, "sca_snr_rest": np.nan, "sca_ratio_rest": np.nan,
+              "sca_chi2nu": np.nan, "sca_check": "", "single_sca": False, "blob_n": -1, "blob_tested": -1, "contam_blob": False}
 
 
 def _trace_task(task):
-    path, rows, band = task
+    path, rows, band, check_cfg = task
     try:
-        return line_trace_flags(path, rows, band)
+        return line_trace_flags(path, rows, band, check_cfg)
     except Exception:  # noqa: BLE001 - unreadable product: nothing measured (off the trace)
-        return [{c: np.nan for c in TRACE_COLUMNS} for _ in rows]
+        return [{**{c: np.nan for c in TRACE_COLUMNS}, **CHECK_FILL} for _ in rows]
 
 
-def add_trace_alignment(cand_t, extract2d_dir, cfg: dict | None = None, n_workers: int = 1):
+def add_trace_alignment(cand_t, extract2d_dir, cfg: dict | None = None, n_workers: int = 1, check_cfg: dict | None = None):
     """Add :data:`TRACE_COLUMNS` and ``line_ontrace`` (:func:`line_ontrace`) to a ``line_candidates`` table in place,
     one open per 2-D product (``extract2d_dir``) for all of a source's candidates."""
 
@@ -620,17 +721,64 @@ def add_trace_alignment(cand_t, extract2d_dir, cfg: dict | None = None, n_worker
     for i, r in enumerate(cand_t):
         by.setdefault(str(r["file"]), []).append(i)
     tasks = [(str(Path(extract2d_dir) / f.replace("spec_1d_", "spec_2d_").replace(".dat", ".fits")),
-              [{"center_A": float(cand_t["center_A"][i]), "fwhm_A": float(cand_t["fwhm_A"][i])} for i in idx], str(c["band"]))
+              [{"center_A": float(cand_t["center_A"][i]), "fwhm_A": float(cand_t["fwhm_A"][i]), "snr": float(cand_t["snr"][i]) if "snr" in cand_t.colnames else 0.0}
+               for i in idx], str(c["band"]), dict(check_cfg or {}))
              for f, idx in by.items()]
+    from .linevet import LINECHK_COLUMNS
+
     vals = {k: np.full(len(cand_t), np.nan) for k in TRACE_COLUMNS}
+    vals.update({k: np.full(len(cand_t), CHECK_FILL[k], dtype=object) for k in LINECHK_COLUMNS})
     for idx, res in zip(by.values(), map_workers(_trace_task, tasks, n_workers)):
         for i, d in zip(idx, res):
-            for k in TRACE_COLUMNS:
-                vals[k][i] = d[k]
+            for k in vals:
+                vals[k][i] = d.get(k, CHECK_FILL.get(k, np.nan))
     for k in TRACE_COLUMNS:
         cand_t[k] = vals[k]
     cand_t["line_ontrace"] = line_ontrace(vals["line_dy_pix"], vals["line_width_ratio"], vals["line_snr2d"], c, vals["src_sigma_pix"])
+    # line vs the source's grism continuum (caution flag)
+    cand_t["line_cont_offset"] = line_cont_offset(vals["line_cont_dy_pix"], vals["line_cont_dy_err"], vals["line_edge_frac"], c)
+    # single-detector residual / compact contamination blob (caution flags, from the 2-D product's LINECHK)
+    for k in LINECHK_COLUMNS:
+        cand_t[k] = np.asarray(vals[k], dtype=type(CHECK_FILL[k]) if not isinstance(CHECK_FILL[k], str) else str)
     return cand_t
+
+
+def refresh_line_checks(cand_t, extract2d_dir, ids, check_cfg: dict | None = None, n_workers: int = 1) -> int:
+    """Re-run the per-exposure fallback of :func:`line_trace_flags` (the per-line checks) for the candidates of the
+    sources ``ids`` without a measured check (``sca_n`` -1: no LINECHK row, or 0: the fallback found no per-exposure
+    planes, ``sca_check`` n/a) at S/N >= ``fallback_min_snr``, in place.
+
+    With ``extraction.frame_planes: candidates`` the line search runs before the candidates have their per-exposure
+    planes, so the fallback finds none; the frame-planes step re-extracts them and calls this.  Returns the number of
+    candidate rows updated."""
+
+    from ..parallel import map_workers
+    from .linevet import LINECHK_COLUMNS
+
+    if "sca_n" not in cand_t.colnames or not len(cand_t):
+        return 0
+    check_cfg = dict(check_cfg or {})
+    smin = float(check_cfg.get("fallback_min_snr", 5.0))
+    ids = {int(i) for i in ids}
+    by = {}
+    for i, r in enumerate(cand_t):
+        # no LINECHK row (-1), or the line search's fallback found no per-exposure planes (0 SCAs measured: n/a)
+        if int(r["ID"]) in ids and int(r["sca_n"]) <= 0 and int(r["blob_n"]) <= 0 and float(r["snr"]) >= smin:
+            by.setdefault(str(r["file"]), []).append(i)
+    if not by:
+        return 0
+    tasks = [(str(Path(extract2d_dir) / f.replace("spec_1d_", "spec_2d_").replace(".dat", ".fits")),
+              [{"center_A": float(cand_t["center_A"][i]), "fwhm_A": float(cand_t["fwhm_A"][i]), "snr": float(cand_t["snr"][i])}
+               for i in idx], "F146", check_cfg) for f, idx in by.items()]
+    n = 0
+    for idx, res in zip(by.values(), map_workers(_trace_task, tasks, n_workers)):
+        for i, d in zip(idx, res):
+            if int(d.get("sca_n", -1)) <= 0 and int(d.get("blob_n", -1)) <= 0:
+                continue                    # still nothing measured
+            for k in LINECHK_COLUMNS:
+                cand_t[k][i] = d.get(k, CHECK_FILL[k])
+            n += 1
+    return n
 
 
 def ontrace_mask(t, require: bool = True):

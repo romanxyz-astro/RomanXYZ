@@ -18,6 +18,7 @@ from astropy.table import Table
 from astropy.wcs import WCS
 from ..grism.extract2d import frame_header, frame_indices
 from ..grism.spec2d import front_names, open_2d
+from ..skyproj import project_to_frame
 
 #: lines labelled on VI pages (vacuum rest wavelength, A): display name
 LABEL_LINES = {
@@ -33,8 +34,8 @@ def direct_stamp(direct_dir: Path, ra, dec, half=25):
     for f in sorted((direct_dir / "imaging" / "prepared").glob("*.fits")):
         with fits.open(f) as h:
             w = WCS(h["SCI"].header)
-            x, y = w.world_to_pixel_values(ra, dec)
             ny, nx = h["SCI"].data.shape
+            x, y = (float(v) for v in project_to_frame(w, ra, dec, shape=(ny, nx), margin_pix=100.0))   # NaN: elsewhere
             if half <= x < nx - half and half <= y < ny - half:
                 xi, yi = int(round(float(x))), int(round(float(y)))
                 return h["SCI"].data[yi - half:yi + half + 1, xi - half:xi + half + 1].astype(float), f.name, h[0].header.get("RG_SCA")
@@ -106,7 +107,10 @@ def vi_page(group, entries, out, direct_group=None, zoom: float = 0.0, dpi: int 
     D = Path(direct_group) if direct_group else G
     cat = catalog if catalog is not None else Table.read(G / "imaging" / "catalogs" / "direct_catalog.ecsv", format="ascii.ecsv")
     row_of = {int(r["ID"]): r for r in cat}
-    entries = [e for e in entries if next((G / "grism" / "extract2d").glob(f"spec_2d_*_ID{int(e['ID'])}_comb.fits"), None)]
+    from ..grism.store import list_2d
+
+    by_id = {int(p.name.split("_ID")[1].split("_")[0]): p for p in list_2d(G / "grism" / "extract2d")}
+    entries = [e for e in entries if int(e["ID"]) in by_id]
     if not entries:
         return None
     n = len(entries)
@@ -114,7 +118,7 @@ def vi_page(group, entries, out, direct_group=None, zoom: float = 0.0, dpi: int 
     outer = GridSpec(n, 1, figure=fig, hspace=0.35)
     for k, ent in enumerate(entries):
         sid = int(ent["ID"])
-        f2 = str(next((G / "grism" / "extract2d").glob(f"spec_2d_*_ID{sid}_comb.fits")))
+        f2 = str(by_id[sid])
         lam_line = float(ent["center_A"]) / 1e4 if ent.get("center_A") is not None and np.isfinite(ent.get("center_A")) else None
         z = float(ent["z"]) if ent.get("z") is not None and np.isfinite(ent.get("z")) else None
         h = open_2d(f2)

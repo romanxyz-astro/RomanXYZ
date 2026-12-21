@@ -15,7 +15,9 @@ dependencies = ["numpy", "scipy", "astropy>=6", "photutils>=2", "sep", "matplotl
 
 [project.optional-dependencies]
 optical-model = ["roman_disperser @ git+https://github.com/roman-grs-pit/roman_disperser.git@be89b07b28a39cac711f32a5d8ea0f0b840b34f8"]
-asdf = ["roman_datamodels"]
+asdf = ["roman_datamodels>=1.2"]
+# Official in-flight WFI grism optical model (SSC GDPS pipeline; trace backend `gdps`).
+gdps = ["roman-gdps-optical-model @ git+https://github.com/RomanSpaceTelescope/GDPS_optical_model.git@7a5de6cacdc901854ad1e4aa601d0d63d72af7ee"]
 
 [project.scripts]
 romanxyz = "romanxyz.cli:main"

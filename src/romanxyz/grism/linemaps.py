@@ -95,7 +95,6 @@ def write_line_maps(stamp_file, output_path, pixscale: float = 0.055, size_arcse
 
     from astropy.io import fits
 
-    from ..restricted import stamp_header
     from ..stamp_reader import read_stamps
 
     prod = read_stamps(stamp_file)
@@ -112,7 +111,6 @@ def write_line_maps(stamp_file, output_path, pixscale: float = 0.055, size_arcse
     prim.header["PIXSCALE"] = (pixscale, "map pixel [arcsec]")
     prim.header["BUNIT"] = "1e-17 erg/s/cm2/pixel"
     prim.header["COMMENT"] = "SCI - CONTAM - CONT of every exposure, mapped with its own sky -> pixel map, inverse-variance combined"
-    stamp_header(prim.header, config or {})
     hdus = [prim]
     n = int(round(size_arcsec / pixscale)) | 1
     for line in (lines or prod.lines):

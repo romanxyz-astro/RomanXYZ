@@ -239,6 +239,14 @@ def line_psf(sca: int, x: float, y: float, lam_um: float, os_out: int = 5, size_
     return resample_psf(psf, int(payload["oversample"]), os_out, size_pix)
 
 
+def sens_at(sens, sca, wl, x0, y):
+    """S(lambda) with the position term where the sensitivity has one (grism/sensitivity.py)."""
+
+    if getattr(sens, "position_term", None):
+        return sens(sca, wl, x=x0, y=y)
+    return sens(sca, wl)
+
+
 def _models(trace_cfg, sens_cfg):
     key = ("models", repr(sorted(trace_cfg.items())), repr(sorted(sens_cfg.items())))
     if key not in _CACHE:
@@ -309,7 +317,10 @@ def make_stamps(source_id: str, z: float, source_row: dict, frames: list[dict], 
         fheader, orient = fheaders[i], orients[i]
         own_data = {"header": fheader, "spectra": read_contam_spectra(
             Path(frame["grism_file"]).with_name(Path(frame["grism_file"]).name.replace("_prep.fits", "_contam_spectra.ecsv")))}
-        own_model, own_eps2 = own_source_model(source_id, source_row, frame, own_data, trace_model=trace_model, sens=sens,
+        from .sensitivity import bind_frame
+
+        fsens = bind_frame(sens, frame["grism_file"])        # the exposure's epoch set (sensitivity.epochs)
+        own_model, own_eps2 = own_source_model(source_id, source_row, frame, own_data, trace_model=trace_model, sens=fsens,
                                                thumbs=thumbs, zeropoint=zp, sed_uncertainty=float(cfg.get("sed_uncertainty", 0.2)))
         for line in lines:
             lam = STAMP_LINES[line] * (1.0 + z) * 1e-4
@@ -349,13 +360,13 @@ def make_stamps(source_id: str, z: float, source_row: dict, frames: list[dict], 
             # per stamp row: trace centre, wavelength, Jacobian, wavelength errors, sensitivity
             on = (st_rows >= rows_all[0]) & (st_rows <= rows_all[-1])
             wl = np.interp(st_rows, rows_all, wavs)
-            jac_rows = trace_jacobian(trace_model, sca, x0, y0, wl)
+            jac_rows = trace_jacobian(trace_model.for_frame(frame["grism_file"]), sca, x0, y0, wl)   # gdps: bound exposure
             dldy = np.abs(np.gradient(wl)) * 1e4
             trace_tab = {"row": np.arange(st_rows.size), "y": st_rows, "on_trace": on, "wavelength": wl,
                          "x": np.interp(st_rows, rows_all, xs_all) - (xc - half), "dlam": dldy,
                          "t_xx": jac_rows[:, 0, 0], "t_xy": jac_rows[:, 0, 1], "t_yx": jac_rows[:, 1, 0], "t_yy": jac_rows[:, 1, 1],
                          "wave_err_sys": dldy * 1e-4 * trace_model.sigma_dy(sca), "wave_err_pos": dldy * 1e-4 * sigma_pos,
-                         "sens": np.asarray(sens(sca, wl), float)}
+                         "sens": np.asarray(sens_at(fsens, sca, wl, x0, y0 + np.interp(wl, np.sort(wavs), dys[np.argsort(wavs)])), float)}
             psf = None
             if cfg.get("psf", True):
                 psf = line_psf(sca, geo["xline"], geo["yline"], lam, int(cfg.get("psf_oversample", 5)), int(cfg.get("psf_size_pix", 21)))
@@ -366,7 +377,7 @@ def make_stamps(source_id: str, z: float, source_row: dict, frames: list[dict], 
                     "pa_disp": orient["pa_disp"], **{f"jac{a}{b}": orient["jacobian"][2 * (a - 1) + (b - 1)] for a in (1, 2) for b in (1, 2)},
                     **{f"t{a + 1}{b + 1}": geo["T"][a, b] for a in range(2) for b in range(2)},
                     **{f"m{a + 1}{b + 1}": geo["M"][a, b] for a in range(2) for b in range(2)},
-                    "dxdlam": geo["dxdlam"], "dydlam": geo["dydlam"], "sens": float(np.asarray(sens(sca, np.array([lam])), float)[0]),
+                    "dxdlam": geo["dxdlam"], "dydlam": geo["dydlam"], "sens": float(np.asarray(sens_at(fsens, sca, np.array([lam]), x0, np.array([geo["yline"]])), float)[0]),
                     "valid_frac": valid}
             stamps.append({"meta": meta, "planes": planes, "trace": trace_tab, "psf": psf})
     return {"stamps": stamps}
@@ -422,8 +433,6 @@ def write_stamp_product(path, source_id, z, source_row: dict, stamps: list[dict]
     from astropy.io import fits
     from astropy.table import Table
 
-    from ..restricted import stamp_header
-
     config = config or {}
     prim = fits.PrimaryHDU()
     h = prim.header
@@ -440,7 +449,6 @@ def write_stamp_product(path, source_id, z, source_row: dict, stamps: list[dict]
     h["PIXSCALE"] = (0.11, "native pixel scale [arcsec]")
     h["COMMENT"] = "Stamp k pixel [j, i] is detector pixel (x, y) = (X_ORIG + i, Y_ORIG + j), 0-based (STAMPS table)."
     h["COMMENT"] = "M = T J^-1 maps a sky offset (xi east, eta north) [arcsec] to a stamp-pixel offset [px]."
-    stamp_header(h, config)
     _copy_source_row_to_header(h, source_row, source_id)
     hdus = [prim]
     if stamps:

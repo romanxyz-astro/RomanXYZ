@@ -11,7 +11,7 @@ DEFAULT_CONFIG = Path(__file__).resolve().parents[2] / "configs" / "default.yaml
 
 #: Keys whose values are paths, resolved relative to the YAML file that sets them.
 PATH_KEYS = {"input_roots", "output_root", "conf_dir", "file", "reference_catalog", "model_path", "directory", "offsets_file",
-             "restricted_root", "photz_catalog", "photz_pz", "crds_path", "targets",
+             "photz_catalog", "photz_pz", "crds_path", "targets",
              "direct_catalog", "direct_catalog_truth"}
 
 

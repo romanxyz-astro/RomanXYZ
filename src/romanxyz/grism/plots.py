@@ -28,7 +28,9 @@ def make_diagnostic_plot(spec2d_path, spec1d_path, output_path, direct_image=Non
     import matplotlib.pyplot as plt
     from astropy.io import fits
 
-    with fits.open(spec2d_path) as hdul:
+    from .spec2d import open_2d
+
+    with open_2d(spec2d_path) as hdul:
         spec2d = hdul["SPEC2D"].data
         line2d = hdul["LINE2D"].data
         hdr = hdul["SPEC2D"].header

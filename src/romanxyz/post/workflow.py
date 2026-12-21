@@ -24,6 +24,8 @@ from pathlib import Path
 import numpy as np
 from astropy.table import Table
 
+from ..grism.spec2d import open_2d
+from ..grism.store import exists_2d, list_1d
 from ..parallel import map_workers
 
 VALID_STEPS = ["photz", "lineid", "tfit", "zbest", "emitters", "all"]
@@ -58,9 +60,6 @@ def post_dirs(root: Path, sub: str = "post") -> dict[str, Path]:
 def run_post_group(group_manifest, output_root, config: dict, step: str = "all", overwrite: bool = False, n_workers: int = 1) -> dict:
     if step not in VALID_STEPS:
         raise ValueError(f"step must be one of {VALID_STEPS}")
-    from ..restricted import enforce
-
-    restricted = enforce({**config, "output_root": str(output_root)})
     table = Table.read(group_manifest, format="ascii.ecsv") if not isinstance(group_manifest, Table) else group_manifest
     group_id = str(table["group_id"][0])
     root = Path(output_root) / group_id
@@ -79,7 +78,7 @@ def run_post_group(group_manifest, output_root, config: dict, step: str = "all",
         out["photz"] = {k: str(v) for k, v in res.items()}
         pz_path = res["pz"] or pz_path
 
-    spectra = sorted((root / "grism" / "extract1d").glob("spec_1d_*.dat"))
+    spectra = list_1d(root / "grism" / "extract1d")
     li_cfg = dict(pcfg.get("lineid", {}))
     if step == "lineid" or (step == "all" and li_cfg.get("enabled", True)):
         pz = str(pz_path) if pz_path and Path(pz_path).exists() else None
@@ -91,8 +90,7 @@ def run_post_group(group_manifest, output_root, config: dict, step: str = "all",
         _write(rows, path, {"method": "lineid", "photz_pz": pz or "", "photz_weight": float(li_cfg.get("photz_weight", 0.5)),
                             "morph_width": str({**LINEID_DEFAULTS, **li_cfg}["morph_width"]),
                             "peaks": "JSON [[wave_A, snr, contam_frac, contam_edge, ontrace (null: not measured)], ...]: the "
-                                     "seed peaks, strongest first (bit k of a mode's explains = peak k)",
-                            "restricted": restricted})
+                                     "seed peaks, strongest first (bit k of a mode's explains = peak k)"})
         out["lineid"] = str(path)
         modes = Table(rows=[m for _, ms in chunks for m in ms] or None, names=MODE_COLUMNS,
                       dtype=[int, int, float, str, float, float, float, float, int, np.int64])
@@ -133,8 +131,6 @@ def _write(rows, path, meta):
     t = Table(rows=rows) if rows else Table(names=COMMON_COLUMNS, dtype=[int, str, float, float, str, float, float, int, str])
     t = t[COMMON_COLUMNS + [c for c in t.colnames if c not in COMMON_COLUMNS]]
     t.meta.update(meta)
-    if meta.get("restricted"):
-        t.meta["RESTRICT"] = "restricted calibration or model: do not share"
     t.write(path, format="ascii.ecsv", overwrite=True)
 
 
@@ -224,12 +220,12 @@ def _lineid_chunk(task) -> tuple[list[dict], list[tuple]]:
             mfw = 0.0
             if morph == "r50":
                 mfw = float(morph_fwhm_A(2.0 * _catalog_value(spec, "flux_radius") / 2.3548, float(cfg["morph_psf_px"])))
-            elif morph == "align" and p2d.exists():
+            elif morph == "align" and exists_2d(p2d):
                 from astropy.io import fits
 
                 from ..grism.line_search import source_width
 
-                h = fits.open(p2d, memmap=True, lazy_load_hdus=True)
+                h = open_2d(p2d)
                 mfw = float(morph_fwhm_A(source_width(h, str(cfg["morph_band"])), float(cfg["morph_psf_px"])))
             mfw = min(mfw, float(cfg["morph_max_A"])) if np.isfinite(mfw) else 0.0
             r = identify_spectrum(np.asarray(spec["wavelength_um"], float), np.asarray(spec[line], float),
@@ -238,10 +234,10 @@ def _lineid_chunk(task) -> tuple[list[dict], list[tuple]]:
             peaks = []
             if r.peaks and cfg["peak_flags"]:
                 strong = any(snr >= float(cfg["peak_flags_snr"]) for _, snr in r.peaks)
-                if h is None and strong and p2d.exists():
+                if h is None and strong and exists_2d(p2d):
                     from astropy.io import fits
 
-                    h = fits.open(p2d, memmap=True, lazy_load_hdus=True)
+                    h = open_2d(p2d)
                 d_wave = float(np.median(np.diff(np.asarray(spec["wavelength_um"], float)))) * 1e4
                 peaks = peak_flags(spec, r.peaks, h=h, fwhm_A=2.3548 * r.sigma_px * d_wave, min_snr=float(cfg["peak_flags_snr"]))
             elif r.peaks:

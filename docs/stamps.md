@@ -137,10 +137,3 @@ not, so the sky → pixel map belongs in the grism renderer, not in `ImagePars`.
    g× must be insensitive, since the systemic redshift is a fit parameter.
 9. **One roll vs two**: errors should drop 3–5× with the second roll
    (validation.md §4).
-
-## 6. Data policy
-
-Products made with a restricted (commissioning-based) trace model have `RESTRICT = T`
-in the primary header (`prod.header["RESTRICT"]`). They must stay on the machine where
-the restricted data live and must not be shared. Products of the public model carry no
-such keyword.

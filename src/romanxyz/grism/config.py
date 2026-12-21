@@ -28,6 +28,29 @@ class GrismConfig:
     # 2-D product format: 2 = coadd file + per-exposure sidecar (romanxyz.grism.spec2d), 1 = one file
     product_format: int = 2
     sidecar_compression: str = "GZIP_2"      # lossless tile compression of the sidecar; "none" for fast full reads
+    # Run storage of the 2-D / 1-D products: "fits" = one file (two with the sidecar) per source; "zarr" = one Zarr
+    # store per group for the 2-D products + a Parquet dataset for the 1-D spectra (romanxyz.grism.store; legacy
+    # per-object files via `romanxyz export-objects`).
+    storage: str = "fits"
+    store_block_mb: float = 512.0            # zarr: a worker writes its buffered sources as one block at this size
+    # Per-exposure planes (sidecar / the store's exposure group) only for some sources: those brighter than
+    # frame_planes_max_mag (catalogue Kron magnitude) or listed in frame_planes_ids_file (one ID per line, or a table
+    # with an ID column, e.g. a previous run's line candidates); the others keep the coadds plus the exposure table and
+    # traces (line-search checks run; per-exposure plane readers get none).  Both empty: every source keeps them.  The
+    # step frame-planes re-extracts the line candidates without planes after the line search.
+    # "all": every source keeps them (unless the two keys below select); "candidates": none at extraction except those
+    # the two keys select, the line candidates added by the frame-planes step (run within --step all after line-search)
+    frame_planes: str = "all"
+    frame_planes_max_mag: float | None = None
+    frame_planes_ids_file: str = ""
+    # zarr, per-exposure planes: "float32"; "float16" for the planes in frame_plane_float16 (|x| < 6e4, else float32;
+    # relative rounding 5e-4; acceptable only for CONTAMERR2D: float16 SPEC2D / CONTAM2D / LINE2D move
+    # per-exposure line S/N by up to 0.30 / 0.012); "quantized": SPEC2D / LINE2D / CONTAM2D / CONTAMERR2D as int32
+    # multiples of sigma / frame_plane_quantize (sigma = WHT2D^-1/2 per pixel; Q = 1000: every pixel within 0.0005 sigma,
+    # per-exposure line S/N within 0.003).  WHT2D, COVX2D, DQ2D, WAVE and all coadds are stored exactly.
+    frame_plane_dtype: str = "float32"
+    frame_plane_float16: tuple = ()          # default: every per-exposure plane float32
+    frame_plane_quantize: float = 1000.0
     # Extended sources (direct-image half-light radius >= this, px; 0 = every source) keep everything: per-roll
     # coadds, all per-exposure planes, line stamps / maps (kinematics).  Compact sources keep the coadd and, per
     # exposure, only ``compact_frame_planes`` (+ WAVE-i) for the per-exposure line checks.
@@ -57,12 +80,12 @@ class GrismConfig:
     # Flux unit of extracted spectra: f_lambda in units of 1e-17 erg/s/cm^2/A.
     flux_scale: float = 1e-17
     line_search: bool = True
-    # Set by the workflow when restricted calibration assets are in use (products get RESTRICT = T).
-    restricted: bool = False
     trace: dict = field(default_factory=dict)
     sensitivity: dict = field(default_factory=dict)
     # Do the exposures agree on the lines before they are coadded (grism/rollcheck.py)?
     roll_check: dict = field(default_factory=dict)
+    # Per extracted line: single-detector presence and compact contamination blob (grism/linevet.py; LINECHK table).
+    line_check: dict = field(default_factory=dict)
 
     @property
     def wavelength_range(self) -> tuple[float, float]:
@@ -74,7 +97,7 @@ def build_grism_config(user: dict[str, Any] | None = None) -> GrismConfig:
     flat: dict[str, Any] = {}
     for section in ("extraction", "source_selection", "extract1d"):
         flat.update(user.pop(section, {}) or {})
-    flat.update({k: v for k, v in user.items() if not isinstance(v, dict) or k in ("trace", "sensitivity", "roll_check")})
+    flat.update({k: v for k, v in user.items() if not isinstance(v, dict) or k in ("trace", "sensitivity", "roll_check", "line_check")})
     aliases = {"aperture_pix": "extract1d_aperture_pix", "recenter": "extract1d_recenter",
                "recenter_max_pix": "extract1d_recenter_max_pix", "min_valid_pixels": "extract1d_min_valid_pixels", "profile": "extract1d_profile",
                "min_snr": "source_min_snr", "max_count": "source_max_count", "min_coverage": "source_min_coverage",

@@ -11,8 +11,8 @@ flavours are understood:
   users to the catalog for positions.
 * romancal / romanisim (I-Sim) L2 ASDF (``roman_datamodels`` ``ImageModel``):
   ``data``/``err``/``dq`` in DN/s (MJy/sr once romancal's flux step has run),
-  converted to e-/s with the per-pixel gain reference named in
-  ``meta.ref_file.gain`` (looked up in ``$CRDS_PATH``) or a configured gain;
+  converted to e-/s with ONE gain per detector: the median of the gain reference named in
+  ``meta.ref_file.gain`` (looked up in ``$CRDS_PATH``) or a configured gain (see :func:`asdf_scalar_gain`);
   the gwcs becomes an approximate FITS-SIP header.  Labels (grism vs direct,
   SCA, field, roll, exposure) come from ``meta`` (see :func:`asdf_labels`).
 
@@ -168,7 +168,7 @@ def _read_fits(path: Path, meta: dict, wcs_from_truth: bool) -> Exposure:
         dq = np.asarray(hdul["DQ"].data, dtype=np.uint32) if "DQ" in hdul else np.zeros(sci.shape, np.uint32)
         emline = np.asarray(hdul["EMLINE"].data, dtype=np.float32) if "EMLINE" in hdul else None
         header = sci_hdu.header.copy()
-        for key in ("RG_KIND", "RG_SCA", "RG_FIELD", "RG_ROLL", "RG_DITH", "RG_ELEM", "RG_FLAV", "EXPTIME", "RG_ZP"):
+        for key in ("RG_KIND", "RG_SCA", "RG_FIELD", "RG_ROLL", "RG_DITH", "RG_ELEM", "RG_FLAV", "EXPTIME", "RG_ZP", "RG_MJD"):
             if key in primary:
                 meta.setdefault(_META_KEYS.get(key, key.lower()), primary[key])
         meta.setdefault("exptime", float(primary.get("EXPTIME", np.nan)))
@@ -193,6 +193,7 @@ _META_KEYS = {
     "RG_FLAV": "flavour",
     "EXPTIME": "exptime",
     "RG_ZP": "zeropoint_ab",
+    "RG_MJD": "mjd",
 }
 
 
@@ -234,7 +235,25 @@ def asdf_labels(model, path: Path) -> dict:
             "exptime": float(getattr(meta.exposure, "exposure_time", np.nan)),
             "ra_center": float(getattr(meta.wcsinfo, "ra_ref", np.nan)), "dec_center": float(getattr(meta.wcsinfo, "dec_ref", np.nan)),
             "flavour": "romancal",
-            "guide_mode": str(getattr(getattr(meta, "guide_star", None), "guide_mode", "") or "")}
+            "guide_mode": str(getattr(getattr(meta, "guide_star", None), "guide_mode", "") or ""),
+            "mjd": _start_mjd(meta.exposure)}
+
+
+def _start_mjd(exposure) -> float:
+    """Exposure start MJD (``meta.exposure.start_time``, an astropy Time or ISO string); NaN if absent.  Selects the
+    in-flight sensitivity epoch (grism/sensitivity.py ``epochs``)."""
+
+    t = getattr(exposure, "start_time", None)
+    if t is None:
+        return np.nan
+    try:
+        if hasattr(t, "mjd"):
+            return float(t.mjd)
+        from astropy.time import Time
+
+        return float(Time(str(t)).mjd)
+    except Exception:  # noqa: BLE001
+        return np.nan
 
 
 def asdf_gain(model, gain=None, crds_path=None) -> np.ndarray | float:
@@ -262,6 +281,18 @@ def asdf_gain(model, gain=None, crds_path=None) -> np.ndarray | float:
                      f"with the reference {ref or '(none named)'}")
 
 
+def asdf_scalar_gain(model, gain=None, crds_path=None) -> float:
+    """One gain per detector (e-/DN) for the L2 DN/s -> e-/s conversion: ``gain`` if given, else the median of the CRDS
+    gain map (:func:`asdf_gain`), the same number the AB zero point uses (``meta["gain_median"]``).
+
+    L2 rates are flat-fielded: a uniform sky is uniform in DN/s, and romancal's ``photom`` conversion applies to every
+    pixel alike.  Multiplying by the per-pixel gain map instead (earlier versions) imprinted the map (5% MAD,
+    128-pixel amplifier-channel structure) times the sky on every frame: +41% pixel noise and 4x column stripes in
+    the First Look (program 1061) F213 frames."""
+
+    return float(np.nanmedian(np.asarray(asdf_gain(model, gain, crds_path), dtype=np.float64)))
+
+
 def smoothed_poisson_err(err, var_poisson, size: int = 25):
     """``err`` with its Poisson part replaced by a running median of ``var_poisson`` along detector y (``size`` rows).
 
@@ -285,7 +316,7 @@ def _read_asdf(path: Path, meta: dict, gain=None, crds_path=None, smooth_poisson
 
     with rdm.open(path) as model:
         meta.update({k: v for k, v in asdf_labels(model, path).items() if k not in meta or not meta[k]})
-        scale = np.asarray(asdf_gain(model, gain, crds_path), dtype=np.float32)  # e- per DN
+        scale = np.float32(asdf_scalar_gain(model, gain, crds_path))   # e- per DN: one value per detector (flat-fielded rates)
         cal = getattr(model.meta, "cal_step", None)
         flux_done = str(getattr(cal, "flux", "")).upper() == "COMPLETE" if cal is not None else False
         if flux_done:  # MJy/sr -> DN/s
@@ -298,13 +329,14 @@ def _read_asdf(path: Path, meta: dict, gain=None, crds_path=None, smooth_poisson
             meta["err_poisson_smoothed"] = int(smooth_poisson)
         err = err * scale
         dq = np.asarray(model.dq, dtype=np.uint32)
-        meta["gain_median"] = float(np.median(scale))
+        meta["gain_median"] = float(scale)
         ph = getattr(model.meta, "photometry", None)
         try:   # AB zero point of this exposure in e-/s (as scripts/zeropoint_from_l2.py); per band, from its own keywords
             conv = float(ph.conversion_megajanskys) * 1e6 * float(ph.pixel_area) / 3631.0 / meta["gain_median"]
             meta["zeropoint_ab"] = float(-2.5 * np.log10(conv)) if np.isfinite(conv) and conv > 0 else None
         except (AttributeError, TypeError, ValueError):
             meta["zeropoint_ab"] = None
+        meta.update(asdf_pointing(model))
         header = fits.Header()
         gwcs_obj = model.meta.wcs
         if gwcs_obj is not None:
@@ -315,6 +347,33 @@ def _read_asdf(path: Path, meta: dict, gain=None, crds_path=None, smooth_poisson
     dq = dq | np.where(bad, np.uint32(1), np.uint32(0))  # DO_NOT_USE
     sci = np.where(np.isfinite(sci), sci, np.nan).astype(np.float32)
     return Exposure(sci=sci, err=err, dq=dq, header=header, meta=meta, path=path)
+
+
+#: L2 pointing keywords copied to the prepared frames (header key, meta name): the gdps trace backend places each
+#: trace from the source's sky position and the exposure's WFI_CEN pointing (grism/trace.py ``gdps_pointing``).
+POINTING_KEYS = (("RG_V1RA", "ra_v1"), ("RG_V1DEC", "dec_v1"), ("RG_V3PA", "pa_v3"), ("RG_TAPER", "target_aperture"),
+                 ("RG_TRA", "target_ra"), ("RG_TDEC", "target_dec"), ("RG_PAAP", "pa_aperture"), ("RG_VASC", "va_scale"),
+                 ("RG_CALV", "cal_version"))
+
+
+def asdf_pointing(model) -> dict:
+    """``meta.pointing`` (V1 / target keywords), the velocity-aberration scale and the romancal version of an L2 image."""
+
+    meta = model.meta
+    p = getattr(meta, "pointing", None)
+    out = {}
+    for name in ("ra_v1", "dec_v1", "pa_v3", "target_ra", "target_dec", "pa_aperture"):
+        v = getattr(p, name, None) if p is not None else None
+        if _valid(v):
+            out[name] = float(v)
+    if p is not None and _valid(getattr(p, "target_aperture", None)):
+        out["target_aperture"] = str(p.target_aperture)
+    k = getattr(getattr(meta, "velocity_aberration", None), "scale_factor", None)
+    if _valid(k):
+        out["va_scale"] = float(k)
+    if _valid(getattr(meta, "calibration_software_version", None)):
+        out["cal_version"] = str(meta.calibration_software_version)
+    return out
 
 
 def _replace_wcs(header: fits.Header, wcs: WCS) -> fits.Header:
@@ -340,8 +399,8 @@ def write_exposure(exposure: Exposure, path: str | Path, history: list[str] | No
     meta = exposure.meta
     for key, name in [("RG_KIND", "kind"), ("RG_SCA", "sca"), ("RG_FIELD", "field"), ("RG_ROLL", "roll"),
                       ("RG_DITH", "dither"), ("RG_ELEM", "optical_element"), ("RG_FLAV", "flavour"), ("EXPTIME", "exptime"),
-                      ("RG_ZP", "zeropoint_ab")]:
-        if meta.get(name) is not None:
+                      ("RG_ZP", "zeropoint_ab"), ("RG_MJD", "mjd"), *POINTING_KEYS]:
+        if meta.get(name) is not None and not (name == "mjd" and not np.isfinite(float(meta[name]))):
             primary.header[key] = meta[name]
     if exposure.path is not None:
         primary.header["RG_SRC"] = (Path(exposure.path).name, "input rate image")

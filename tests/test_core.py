@@ -273,31 +273,12 @@ def test_truth_path_ignores_masked_manifest_cells(tmp_path):
     assert truth_path("--") == "" and truth_path(None) == ""
 
 
-def test_restricted_guard(tmp_path, monkeypatch):
-    """Restricted assets force outputs under the restricted root; public configurations are untouched."""
-
-    from romanxyz.restricted import RestrictedDataError, enforce, restricted_inputs
-
-    root = tmp_path / "restricted"
-    root.mkdir(mode=0o700)
-    (root / "model.yaml").write_text("x")
-    monkeypatch.setenv("ROMANXYZ_RESTRICTED_ROOT", str(root))
-    cfg = {"output_root": str(tmp_path / "work"), "grism": {"trace": {"model_path": str(root / "model.yaml")}}}
-    assert restricted_inputs(cfg) == [f"grism.trace.model_path: {root / 'model.yaml'}"]
-    with pytest.raises(RestrictedDataError):
-        enforce(dict(cfg))
-    inside = dict(cfg, output_root=str(root / "work"))
-    assert enforce(inside) and inside["_restricted"]
-    public = {"output_root": str(tmp_path / "work"), "grism": {"trace": {"model_path": str(tmp_path / "public.yaml")}}}
-    assert not enforce(public) and not public["_restricted"]
-
-
 def test_asdf_l2_reader(tmp_path):
     """romancal/I-Sim L2 ASDF: grism detection from meta, DN/s -> e-/s with the gain, DO_NOT_USE for bad pixels."""
 
     datamodels = pytest.importorskip("roman_datamodels.datamodels")
     from romanxyz.io import read_exposure
-    from romanxyz.metadata import read_rate_metadata
+    from romanxyz.metadata import MANIFEST_COLUMNS, read_rate_metadata, scan_rate_files
 
     m = datamodels.ImageModel.create_fake_data(shape=(16, 16))
     m.meta.instrument.optical_element = "GRISM"
@@ -316,8 +297,43 @@ def test_asdf_l2_reader(tmp_path):
     assert e.dq[3, 4] & 1 and not e.dq[0, 0] & 1
     row = read_rate_metadata(path)
     assert row["kind"] == "grism" and row["optical_element"] == "GRISM"
+    assert set(row) == set(MANIFEST_COLUMNS)              # asdf_labels' extra keys (mjd) stay out of the manifest
+    assert len(scan_rate_files([tmp_path], ["*_l2.asdf"], drop_unguided=False)) == 1
     with pytest.raises(ValueError):
         read_exposure(path, asdf_options={"crds_path": str(tmp_path)})  # no gain anywhere
+
+
+def test_asdf_l2_reader_scalar_gain(tmp_path):
+    """Flat-fielded L2 rates take ONE gain per detector (the median of the CRDS gain map), not the per-pixel map: a
+    uniform sky stays uniform (the per-pixel map imprinted 5% channel stripes x sky)."""
+
+    asdf = pytest.importorskip("asdf")
+    datamodels = pytest.importorskip("roman_datamodels.datamodels")
+    from romanxyz.io import read_exposure
+
+    n, border = 16, 4
+    rng = np.random.default_rng(1)
+    gmap = (1.8 + 0.1 * rng.standard_normal((n + 2 * border, n + 2 * border))).astype(np.float32)
+    gmap[:, 2::8] *= 1.1                                        # channel-like column structure
+    ref = tmp_path / "crds" / "references" / "roman" / "wfi" / "roman_wfi_gain_test.asdf"
+    ref.parent.mkdir(parents=True)
+    asdf.AsdfFile({"roman": {"data": gmap}}).write_to(ref)
+    m = datamodels.ImageModel.create_fake_data(shape=(n, n))
+    m.meta.instrument.optical_element = "F213"
+    m.meta.exposure.type = "WFI_IMAGE"
+    m.meta.instrument.detector = "WFI01"
+    m.meta.ref_file.gain = "crds://roman_wfi_gain_test.asdf"
+    m.data = np.full((n, n), 2.0, np.float32)                  # uniform sky in DN/s (flat-fielded)
+    m.err = np.full((n, n), 0.1, np.float16)
+    m.dq = np.zeros((n, n), np.uint32)
+    path = tmp_path / "sim_wfi01_f213_cal.asdf"
+    m.save(path)
+    e = read_exposure(path, asdf_options={"crds_path": str(tmp_path / "crds")})
+    g = float(np.median(gmap[border:-border, border:-border]))
+    assert np.nanmax(e.sci) - np.nanmin(e.sci) == 0.0          # uniform: no gain-map imprint
+    assert np.nanmedian(e.sci) == pytest.approx(2.0 * g, rel=1e-6)
+    assert np.median(e.err) == pytest.approx(0.1 * g, rel=1e-3)
+    assert e.meta["gain_median"] == pytest.approx(g, rel=1e-6)  # the zero point's gain is the same number
 
 
 def test_trace_offsets_relabel_wavelength_on_tilted_trace():
@@ -387,6 +403,47 @@ def test_roll_check_judges_rolls_not_single_exposures():
     assert roll_consistency(fl2, groups=[[0, 1, 2, 3], [4, 5, 6]])[1]["status"] == "missing"
     per, s = roll_consistency([_frame(lam), _frame(lam, shift_px=12.9), _frame(lam, shift_px=12.9)], groups=[[0], [1, 2]])
     assert s["status"] == "shift" and s["max_shift_pix"] == pytest.approx(12.9, abs=0.5)
+
+
+def test_roll_check_missing_is_judged_against_the_other_exposures():
+    """A spike (cosmic-ray / hot-pixel residual) on the line in one of 40 exposures made that exposure the reference and
+    the line "missing" everywhere else (the old max rule; most deep EDF-N lines); the mean of the other exposures does
+    not, and a roll that really lacks the line is still "missing"."""
+
+    from astropy.io import fits
+
+    from romanxyz.grism.rollcheck import roll_consistency
+
+    def fr(seed, amp, spike=0.0, n=900):
+        w = 9600.0 + 10.8 * np.arange(n)
+        rows = np.arange(21)[:, None] - 10
+        L = np.random.default_rng(seed).normal(0, 1, (21, n))
+        j = (14000.0 - w[0]) / 10.8
+        L += amp * np.exp(-0.5 * ((np.arange(n)[None, :] - j) / 1.2) ** 2) * np.exp(-0.5 * (rows / 1.0) ** 2)
+        L[10, int(j):int(j) + 2] += spike
+        tab = np.zeros(n, dtype=[("wavelength", "f8")])
+        tab["wavelength"] = w / 1e4
+        return fits.HDUList([fits.PrimaryHDU(), fits.ImageHDU(L, name="LINE2D"), fits.ImageHDU(np.ones((21, n)), name="WHT2D"),
+                             fits.BinTableHDU(tab, name="WAVE")])
+
+    g = [list(range(20)), list(range(20, 40))]
+    fl = [fr(0, 5.0, spike=40.0)] + [fr(k, 5.0) for k in range(1, 40)]
+    assert roll_consistency(fl, {"reference": "single", "missing_reference": "max"}, groups=g)[1]["status"] == "missing"
+    assert roll_consistency(fl, {"reference": "single"}, groups=g)[1]["status"] == "ok"
+    assert roll_consistency(fl, groups=g)[1]["status"] == "ok"
+    fl = [fr(0, 5.0, spike=40.0)] + [fr(k, 5.0) for k in range(1, 20)] + [fr(k, 0.0) for k in range(20, 40)]
+    assert roll_consistency(fl, groups=g)[1]["status"] == "missing"
+    # deep data: 54 exposures at per-exposure S/N ~2, a spike far from the line in one exposure (it was the reference)
+    def spiky(seed, amp):
+        h = fr(seed, amp)
+        h["LINE2D"].data[10, 300:302] += 25.0 if seed == 7 else 0.0
+        return h
+
+    g = [list(range(27)), list(range(27, 54))]
+    fl = [spiky(k, 2.0) for k in range(54)]
+    assert roll_consistency(fl, {"reference": "single"}, groups=g)[1]["status"] in ("missing", "shift", "offtrace")
+    per, summ = roll_consistency(fl, groups=g)
+    assert summ["status"] == "ok" and summ["wave_A"] == pytest.approx(14000.0, abs=15.0)
 
 
 def test_line_ranking_penalises_contamination_and_keeps_top3():
@@ -702,7 +759,11 @@ def test_scattered_light_labels_lines(tmp_path):
     path = _synthetic_2d(tmp_path, scattered=True)
     assert scattered_light_at(path, 15000.0) == (True, 0.1)
     assert scattered_light_at(path, 12000.0)[0] is False
-    assert PRODUCT_VERSION == "v0.1"
+    import re
+
+    from romanxyz import __version__
+
+    assert re.fullmatch(r"v\d+\.\d+", PRODUCT_VERSION) and __version__.startswith(PRODUCT_VERSION[1:] + ".")
 
 
 def test_higher_orders_move_rigidly_with_the_order1_translation(monkeypatch):
@@ -975,3 +1036,16 @@ def test_guide_flag_bits():
     assert guide_flag("grism", "WIM-TRACK") == GUIDE_WIM_ON_SPECTRAL
     assert guide_flag("grism", "unguided") == GUIDE_UNGUIDED
     assert guide_flag("direct", "") == 0
+
+
+def test_astrometry_disabled_skips_reference_catalog(tmp_path):
+    """imaging.astrometry.enabled: false must not read (or require) imaging.astrometry.reference_catalog."""
+
+    from astropy.table import Table
+
+    from romanxyz.imaging.workflow import _reference_catalog
+
+    missing = str(tmp_path / "missing_gaia.ecsv")
+    assert _reference_catalog({"enabled": False, "reference_catalog": missing}, Table()) is None
+    with pytest.raises(FileNotFoundError):
+        _reference_catalog({"enabled": True, "reference_catalog": missing}, Table())

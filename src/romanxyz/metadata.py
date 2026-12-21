@@ -51,7 +51,7 @@ def read_rate_metadata(path: str | Path) -> dict:
                 "ra_center": np.nan, "dec_center": np.nan, "sca": -1, "guide_mode": "", "guide_flag": 0})
     row.update({k: v for k, v in parse_filename(path).items() if k in row})
     if path.suffix == ".asdf":
-        row.update(_asdf_metadata(path))
+        row.update({k: v for k, v in _asdf_metadata(path).items() if k in row})   # asdf_labels also returns mjd
     else:
         from astropy.io import fits
 

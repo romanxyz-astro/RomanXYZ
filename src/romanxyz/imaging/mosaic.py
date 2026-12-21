@@ -16,6 +16,10 @@ Written to ``imaging/mosaics/<band>_mosaic.asdf`` -- arrays ``data`` (e-/s per n
 residual spikes carried by a minority of the exposures); with fewer, the plain inverse-variance mean.  Each exposure
 is resampled once into ``cache_dir`` (an SSD directory; ~140 MB per exposure, removed per band) and the mosaic is
 combined in ``clip_tile``-px tiles.  ``weight`` is then the sum of the kept weights, ``nexp`` the overlapping count.
+
+``zp``: every exposure is scaled to the band's reference AB zero point
+(``10^(0.4 (zp_ref - RG_ZP + dz))``, ``dz`` the measured per-program/epoch + per-SCA terms of :mod:`.zpterms`) before the
+combine, so that the mosaic's e-/s refer to one zero point, ``meta.zeropoint_ab``.
 """
 
 from __future__ import annotations
@@ -29,14 +33,50 @@ from astropy.wcs import WCS
 CONTROL_STEP = 16
 
 
-def _footprint(path):
+def _footprint(path, with_zp: bool = False):
     with fits.open(path, memmap=False) as h:
         w = WCS(h["SCI"].header)
         ny, nx = h["SCI"].data.shape
         band = str(h[0].header.get("RG_ELEM", "") or "")
+        zp = h[0].header.get("RG_ZP")
         scale = float(np.sqrt(abs(np.linalg.det(w.pixel_scale_matrix)))) * 3600.0
     corners = np.array(w.pixel_to_world_values([0, nx - 1, nx - 1, 0], [0, 0, ny - 1, ny - 1])).T
+    if with_zp:
+        return band, scale, corners, (float(zp) if zp not in (None, "") else np.nan)
     return band, scale, corners
+
+
+def _footprint_zp(path):
+    return _footprint(path, with_zp=True)
+
+
+def exposure_scales(files: list, zps: list, band: str, zp_cfg: dict | None) -> tuple[np.ndarray, float, list]:
+    """``(scale, zp_ref, dz)``: per-exposure multiplicative factors that put each exposure on the band's reference AB
+    zero point.  ``zp_cfg``: ``normalise`` (scale by 10^(0.4 (zp_ref - RG_ZP)): the per-SCA photometric
+    keywords differ by ~0.04 mag rms), ``terms`` (a :mod:`.zpterms` table: measured per-program/epoch + per-SCA terms,
+    ``RG_ZP - dz``), ``reference`` ({band: zp}; default the median RG_ZP of the band), ``epoch`` (term key
+    granularity).  Without ``zp_cfg`` (or normalise false and no terms) every factor is 1 and ``zp_ref`` the median."""
+
+    from .zpterms import exposure_zeropoint, term_lookup
+
+    zps = np.asarray(zps, float)
+    zp_ref = float(np.nanmedian(zps)) if np.isfinite(zps).any() else np.nan
+    c = dict(zp_cfg or {})
+    if (c.get("reference") or {}).get(band) is not None:
+        zp_ref = float(c["reference"][band])
+    terms = term_lookup(c.get("terms"))
+    if not (c.get("normalise") or terms) or not np.isfinite(zp_ref):
+        return np.ones(len(files)), zp_ref, [0.0] * len(files)
+    out, dzs = [], []
+    for f, z in zip(files, zps):
+        if not np.isfinite(z):
+            out.append(1.0)
+            dzs.append(0.0)
+            continue
+        zc, dz = exposure_zeropoint(f, z, band, terms, str(c.get("epoch", "pass")))
+        out.append(10 ** (0.4 * (zp_ref - zc)) if c.get("normalise", True) else 10 ** (0.4 * dz))
+        dzs.append(dz)
+    return np.asarray(out, float), zp_ref, dzs
 
 
 def group_grid(corners: list, scale_arcsec: float, margin: int = 20) -> WCS:
@@ -63,11 +103,12 @@ def resample_exposure(task):
 
     from scipy.ndimage import map_coordinates
 
-    path, grid_header, shape = task
+    path, grid_header, shape = task[:3]
+    fscale = float(task[3]) if len(task) > 3 else 1.0           # zero-point normalisation (exposure_scales)
     grid = WCS(fits.Header(grid_header))
     with fits.open(path, memmap=False) as h:
-        sci = np.asarray(h["SCI"].data, np.float64)
-        err = np.asarray(h["ERR"].data, np.float64)
+        sci = np.asarray(h["SCI"].data, np.float64) * fscale
+        err = np.asarray(h["ERR"].data, np.float64) * fscale
         dq = np.asarray(h["DQ"].data).astype(np.uint32) if "DQ" in h else np.zeros(sci.shape, np.uint32)
         w = WCS(h["SCI"].header)
     good = np.isfinite(sci) & np.isfinite(err) & (err > 0) & ((dq & 1) == 0)
@@ -186,8 +227,8 @@ def clipped_combine(s, w, min_n: int = 5, nsig: float = 3.0, frac: float = 0.1):
 def _resample_to_cache(task):
     """:func:`resample_exposure` of one exposure, written to ``<cache>/<k>_{s,w}.npy``; returns its box or None."""
 
-    path, header, shape, cache, k = task
-    res = resample_exposure((path, header, shape))
+    path, header, shape, cache, k = task[:5]
+    res = resample_exposure((path, header, shape) + tuple(task[5:6]))
     if res is None:
         return None
     ya, xa, num, den = res
@@ -213,7 +254,7 @@ def _clip_tile(task):
     return y0, x0, (data, wt, n.astype(np.uint16), int(nrej.sum()), int((n >= opts["min_n"]).sum()))
 
 
-def _combine_clipped(files, header, shape, out_dir, band, n_workers, cache_dir, opts):
+def _combine_clipped(files, header, shape, out_dir, band, n_workers, cache_dir, opts, scales=None):
     """``(data, den, nexp)`` memory maps of one band, clipped combine; plus a stats dict."""
 
     import shutil
@@ -222,8 +263,9 @@ def _combine_clipped(files, header, shape, out_dir, band, n_workers, cache_dir, 
 
     cache = Path(cache_dir or out_dir) / f".resampled_{band}"
     cache.mkdir(parents=True, exist_ok=True)
-    boxes = [b for b in map_workers(_resample_to_cache, [(f, header, shape, str(cache), k) for k, f in enumerate(files)], n_workers)
-             if b is not None]
+    sc = np.ones(len(files)) if scales is None else np.asarray(scales, float)
+    boxes = [b for b in map_workers(_resample_to_cache, [(f, header, shape, str(cache), k, sc[k]) for k, f in enumerate(files)],
+                                    n_workers) if b is not None]
     out = {k: np.lib.format.open_memmap(out_dir / f".{band}_{k}.npy", mode="w+", dtype=np.float32 if k != "nexp" else np.uint16,
                                         shape=shape) for k in ("data", "den", "nexp")}
     out["data"][:] = np.nan
@@ -252,10 +294,13 @@ def _combine_clipped(files, header, shape, out_dir, band, n_workers, cache_dir, 
 
 
 def build_mosaics(prepared: list, out_dir, n_workers: int = 1, scale_arcsec: float | None = None, preview_bin: int = 8,
-                  overwrite: bool = False, meta: dict | None = None, combine: str = "mean", clip: dict | None = None) -> dict:
+                  overwrite: bool = False, meta: dict | None = None, combine: str = "mean", clip: dict | None = None,
+                  zp: dict | None = None) -> dict:
     """Per-band mosaics of ``prepared`` direct exposures (FITS from the imaging prepare step); returns
     ``{band: path}``.  Existing mosaics are kept unless ``overwrite``.  ``combine``: ``mean`` (inverse-variance) or
-    ``clip`` (``clip``: ``min_n``, ``nsig``, ``frac``, ``tile``, ``cache_dir``; see the module docstring)."""
+    ``clip`` (``clip``: ``min_n``, ``nsig``, ``frac``, ``tile``, ``cache_dir``; see the module docstring).
+    ``zp`` (``imaging.mosaic.zp``): per-exposure zero-point normalisation and measured terms (:func:`exposure_scales`);
+    the mosaic's ``meta.zeropoint_ab`` is the zero point its e-/s refer to (the band's reference, else the median)."""
 
     import asdf
 
@@ -263,7 +308,8 @@ def build_mosaics(prepared: list, out_dir, n_workers: int = 1, scale_arcsec: flo
 
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    feet = map_workers(_footprint, [str(p) for p in prepared], n_workers)
+    feet4 = map_workers(_footprint_zp, [str(p) for p in prepared], n_workers)
+    feet = [f[:3] for f in feet4]
     bands = sorted({b for b, _, _ in feet})
     scale = float(scale_arcsec) if scale_arcsec else float(np.median([s for _, s, _ in feet]))
     grid = group_grid([c for _, _, c in feet], scale)
@@ -277,12 +323,16 @@ def build_mosaics(prepared: list, out_dir, n_workers: int = 1, scale_arcsec: flo
         if path.exists() and not overwrite:
             continue
         files = [str(p) for p, (b, _, _) in zip(prepared, feet) if b == band]
-        stats = {"combine": "mean"}
+        scales, zp_ref, dzs = exposure_scales(files, [f[3] for p, f in zip(prepared, feet4) if f[0] == band], band, zp)
+        stats = {"combine": "mean", "zeropoint_ab": zp_ref,
+                 "zp_normalised": bool(np.any(scales != 1.0)), "zp_scale_range": [float(scales.min()), float(scales.max())],
+                 "zp_terms_rms": float(np.std(dzs))}
         if combine == "clip":
             c = dict(clip or {})
             opts = {"min_n": int(c.get("min_n", 5)), "nsig": float(c.get("nsig", 3.0)), "frac": float(c.get("frac", 0.1)),
                     "tile": int(c.get("tile", 1024))}
-            tmp, stats = _combine_clipped(files, header, shape, out_dir, band, n_workers, c.get("cache_dir"), opts)
+            tmp, cst = _combine_clipped(files, header, shape, out_dir, band, n_workers, c.get("cache_dir"), opts, scales)
+            stats.update(cst)
             data = tmp.pop("data")
         else:
             tmp = {k: np.lib.format.open_memmap(out_dir / f".{band}_{k}.npy", mode="w+",
@@ -292,7 +342,8 @@ def build_mosaics(prepared: list, out_dir, n_workers: int = 1, scale_arcsec: flo
                 tmp[k][:] = 0
             step = max(int(n_workers), 1)
             for i in range(0, len(files), step):                 # in batches: each result is ~140 MB
-                for res in map_workers(resample_exposure, [(f, header, shape) for f in files[i:i + step]], n_workers):
+                for res in map_workers(resample_exposure, [(f, header, shape, scales[i + j]) for j, f in enumerate(files[i:i + step])],
+                                       n_workers):
                     if res is None:
                         continue
                     ya, xa, num, den = res

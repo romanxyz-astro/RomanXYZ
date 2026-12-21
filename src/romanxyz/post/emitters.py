@@ -62,6 +62,8 @@ from astropy.table import Table
 from ..grism.extract2d import frame_count, frame_hdu
 from ..grism.line_search import LINES, _snr_at, best_per_source, ontrace_mask, read_1d_spectrum
 from ..grism.spec2d import open_2d
+from ..grism.store import exists_1d, exists_2d
+from ..parallel import worker_pool_initializer
 from .zbest import apply_zbest, load_zbest
 
 NOT_USABLE = ("star", "artifact")    # star_class values that are not sources
@@ -126,7 +128,7 @@ def star_template(group: Path, cat: Table, n_max: int = 500, seed: int = 2):
     s = (np.asarray(cat["flux_radius"], float) < 1.3) & (np.asarray(cat["mag_ab"], float) > 17.5) & (np.asarray(cat["mag_ab"], float) < 20)
     ids = np.asarray(cat["ID"])[s]
     files = [d1 / f"spec_1d_{group.name}_GRISM_ID{int(i)}_comb.dat" for i in ids]
-    files = [f for f in files if f.exists()]
+    files = [f for f in files if exists_1d(f)]
     if len(files) < 30:
         return None
     rng = np.random.default_rng(seed)
@@ -273,7 +275,7 @@ def exposure_test(ex, exp_snr: float, max_each: int = 4, sys_frac: float = EXP_S
 def _check_one(task):
     group, file, center_A, z, exp_snr, max_each, pair_snr = task
     path = group / "grism/extract2d" / str(file).replace("spec_1d_", "spec_2d_").replace(".dat", ".fits")
-    if not path.exists():
+    if not exists_2d(path):
         return False, 0, np.nan, np.nan, np.nan, False
     passes, n_exp, stat = exposure_test(exposure_snr(path, center_A), exp_snr, max_each)
     if not passes:
@@ -336,7 +338,7 @@ def select_robust(group: Path, cfg: dict | None = None, out: Path | None = None,
     tasks = [(group, str(r["file"]), float(r["center_A"]), float(r["z"]), float(c["exp_snr"]), int(c["max_each"]),
               float(c["pair_snr"])) for r in t]
     if n_workers > 1 and len(tasks) > 1:
-        with ProcessPoolExecutor(max(1, n_workers)) as ex:
+        with ProcessPoolExecutor(max(1, n_workers), initializer=worker_pool_initializer) as ex:
             res = list(ex.map(_check_one, tasks, chunksize=8))
     else:
         res = [_check_one(task) for task in tasks]
@@ -442,7 +444,7 @@ def add_tilt_flags(group: Path, t: Table, n_workers: int = 8) -> Table:
     if n_workers > 1 and len(tasks) > 1:
         from concurrent.futures import ProcessPoolExecutor
 
-        with ProcessPoolExecutor(n_workers) as ex:
+        with ProcessPoolExecutor(n_workers, initializer=worker_pool_initializer) as ex:
             res = list(ex.map(_tilt_measure, tasks, chunksize=16))
     else:
         res = [_tilt_measure(task) for task in tasks]

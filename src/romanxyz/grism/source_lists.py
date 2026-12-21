@@ -75,7 +75,11 @@ def build_grism_source_list(header, sca: int, catalog: Table, trace_model, outpu
 
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    x, y = WCS(header).world_to_pixel_values(np.asarray(catalog["RA"], float), np.asarray(catalog["DEC"], float))
+    from ..skyproj import project_to_frame
+
+    # guarded projection: far-off sources are not projected, non-converged SIP inversions are dropped (NaN)
+    x, y = project_to_frame(WCS(header), np.asarray(catalog["RA"], float), np.asarray(catalog["DEC"], float),
+                            shape=(npix, npix), margin_pix=max(x_margin, y_margin) + 1000.0)
     near = (x > -x_margin) & (x < npix + x_margin) & (y > -y_margin) & (y < npix + y_margin)
     idx = np.where(near)[0]
     out = Table(names=["ID", "x0", "y0", "coverage"], dtype=[int, float, float, float])

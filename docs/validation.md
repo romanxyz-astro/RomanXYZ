@@ -299,8 +299,8 @@ Re-run of `tracecal` only, with the edge rejection, robust start and gate:
 Remaining > 10 px shifts (11 %) are sources whose strongest line is not the same
 feature in both exposures: a line in one exposure only, or a peak at the band edge.
 
-**Re-reduction in place (2026-10-17, `apply_self_calibration: true`, roll check and
-band-edge cut).** Same frames, 20 workers, 47 min, RomanXYZ_cal `scripts/diagnostics/status_summary.py`:
+**Re-reduction in place (`apply_self_calibration: true`, roll check and
+band-edge cut).** Same frames, 20 workers, 47 min:
 
 - **`tracecal`:** all 18 SCAs `linear`, `dx` ≤ 0.74 px; same stars in both rolls 19.6 → 5.2 px.
 - **Roll check (117,243 sources):** `ok` 8,942, `shift` 3,018, `missing` 23,553,
@@ -491,7 +491,8 @@ so the end-to-end test waits for a consistent pair:
 
 CRDS `roman_0073` (2026-10-02) delivered the first WSM grism and prism `optmodel`,
 `absflux`, `relflux`, `sflat` and `specpsf` references. They are a candidate trace
-and sensitivity backend once their format is fixed.
+and sensitivity backend once their format is fixed. The first in-flight model of the
+SSC grism pipeline (GDPS) is now the `gdps` trace backend (implementation.md §3.4).
 
 ### First external L2 simulation (CyVerse, F. Hervas Peters)
 

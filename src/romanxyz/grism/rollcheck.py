@@ -18,8 +18,14 @@ continuum-filtered ``LINE2D`` (flux-calibrated, native sampling):
 3. in each other exposure the shift of that line is the lag (within
    ``max_lag_pix``) that best matches the reference profile in a
    ``window_pix`` window around it, by cross-correlation;
-4. its S/N there is compared with what the reference flux predicts for this
-   exposure's noise; below ``missing_ratio`` of that is ``missing``;
+4. its S/N there is compared with what the line flux predicts for this
+   exposure's noise; below ``missing_ratio`` of that is ``missing``.  The
+   predicted flux is the inverse-variance mean of all the other exposures' fluxes
+   at the line (``missing_reference: others``, the default): the
+   strongest single exposure (``max``, the old rule) is the maximum of N noisy
+   measurements, biased high by ~sqrt(2 ln N) sigma, so with tens of exposures
+   at per-exposure S/N of a few nearly every real line was ``missing`` (EDF-N
+   commissioning field, S/N >= 10 lines: 8 % at 2-10 exposures, 58 % at 20-40, 67 % at >= 40);
 5. the line's centroid across the trace (all aperture rows) is measured in
    each exposure; more than ``max_xcen_pix`` from the centre is ``offtrace``;
 6. otherwise ``|shift| > max_shift_pix`` is ``shift``, else ``ok``.
@@ -76,7 +82,8 @@ from __future__ import annotations
 import numpy as np
 
 DEFAULTS = {"enabled": True, "rows": 3, "snr_min": 8.0, "window_pix": 15, "max_lag_pix": 30.0, "max_shift_pix": 5.0,
-            "max_xcen_pix": 2.0, "missing_ratio": 0.3, "edge_A": 500.0}
+            "max_xcen_pix": 2.0, "missing_ratio": 0.3, "edge_A": 500.0, "missing_reference": "others",
+            "reference": "coadd", "judge_snr": 4.0}
 
 #: The per-roll planes the per-line roll rule reads (kept for every source seen at two or more roll angles).
 ROLL_PLANES = ("SPEC2D", "WHT2D", "LINE2D", "CONTAM2D")
@@ -126,7 +133,144 @@ def _xcen(hdul, j: int, half: int = 2) -> float:
 
 
 def roll_consistency(fits_list, cfg: dict | None = None, groups=None):
-    """Per-exposure ``[{line_shift_pix, line_snr, line_xcen_pix}]`` and a summary ``{status, max_shift_pix, ref, wave_A}``.
+    """:func:`roll_consistency_coadd` (``reference: coadd``, the default) or :func:`roll_consistency_single`."""
+
+    c = {**DEFAULTS, **(cfg or {})}
+    if str(c["reference"]) == "coadd":
+        return roll_consistency_coadd(fits_list, c, groups)
+    return roll_consistency_single(fits_list, c, groups)
+
+
+def _on_grid(prof, w0):
+    """An exposure's (flux, variance) per sample interpolated onto the wavelength grid ``w0`` (NaN outside / unusable)."""
+
+    w, f, s, snr = prof
+    ok = np.isfinite(snr) & np.isfinite(f) & np.isfinite(s) & (s > 0)
+    if ok.sum() < 5:
+        return np.full(w0.shape, np.nan), np.full(w0.shape, np.nan)
+    o = np.argsort(w[ok])
+    fi = np.interp(w0, w[ok][o], f[ok][o], left=np.nan, right=np.nan)
+    vi = np.interp(w0, w[ok][o], (s[ok] ** 2)[o], left=np.nan, right=np.nan)
+    return fi, vi
+
+
+def _combine(fv):
+    """Inverse-variance mean flux and its variance per sample of a list of (flux, variance) on one grid; then the
+    3-sample sums ``(num, den)`` as :func:`line_profile` (S/N = num / den)."""
+
+    F = np.array([a for a, _ in fv])
+    V = np.array([b for _, b in fv])
+    w = np.where(np.isfinite(F) & np.isfinite(V) & (V > 0), 1.0 / np.where(V > 0, V, 1.0), 0.0)
+    sw = w.sum(0)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        f = np.where(sw > 0, np.nansum(np.nan_to_num(F) * w, 0) / sw, np.nan)
+        v = np.where(sw > 0, 1.0 / sw, np.nan)
+    ok = np.isfinite(f)
+    k = np.ones(3)
+    num = np.convolve(np.where(ok, f, 0.0), k, "same")
+    den = np.sqrt(np.convolve(np.where(ok, v, 0.0), k, "same"))
+    n = np.convolve(ok.astype(float), k, "same")
+    with np.errstate(divide="ignore", invalid="ignore"):
+        snr = np.where(ok & (n == 3) & (den > 0), num / den, np.nan)
+    return num, den, snr
+
+
+def roll_consistency_coadd(fits_list, cfg: dict | None = None, groups=None):
+    """The roll check against the coadd (the default).  The line is the strongest peak of the
+    inverse-variance coadd of all exposures (not of one exposure: with tens of exposures at per-exposure S/N of a few,
+    the strongest single-exposure peak is mostly a noise / cosmic-ray residual, and the old test then called nearly every
+    deep line ``missing``, ``shift`` or ``offtrace``: 296 of 303 sources in the deep EDF-N commissioning region).  Each group (roll) is
+    combined the same way and judged as a whole: its shift is the lag that best matches the coadd profile; ``missing``
+    when its S/N at the line is below ``missing_ratio`` of what the other groups' mean flux predicts for its noise;
+    ``shift`` / ``offtrace`` only when the group sees the line at S/N >= ``judge_snr`` (offtrace: its cross-trace
+    centroid more than ``max_xcen_pix`` off).  Per-exposure columns as before (each against the coadd profile)."""
+
+    c = {**DEFAULTS, **(cfg or {})}
+    n = len(fits_list)
+    per = [{"line_shift_pix": np.nan, "line_snr": np.nan, "line_xcen_pix": np.nan} for _ in range(n)]
+    summary = {"status": "single" if n < 2 else "none", "max_shift_pix": np.nan, "ref": -1, "wave_A": np.nan}
+    if n < 2 or not c["enabled"]:
+        return per, summary
+    profs = [line_profile(h, int(c["rows"]), float(c["edge_A"])) for h in fits_list]
+    base = int(np.argmax([np.isfinite(p[3]).sum() for p in profs]))
+    w0 = profs[base][0]
+    fv = [_on_grid(p, w0) for p in profs]
+    num, den, snr_c = _combine(fv)
+    if not np.isfinite(snr_c).any() or np.nanmax(snr_c) < c["snr_min"]:
+        return per, summary
+    j0 = int(np.nanargmax(snr_c))
+    d0 = float(np.median(np.abs(np.diff(w0))))
+    win = int(c["window_pix"])
+    jj = np.arange(max(j0 - win, 0), min(j0 + win + 1, w0.size))
+    tmpl = np.nan_to_num(np.clip(snr_c[jj], 0, None))
+    lags = np.arange(-float(c["max_lag_pix"]), float(c["max_lag_pix"]) + 0.01, 0.25)
+    summary.update(ref=base, wave_A=float(w0[j0]))
+
+    def lag_of(snr):
+        cc = [np.sum(tmpl * np.nan_to_num(np.clip(np.interp(jj + L, np.arange(w0.size), snr, left=np.nan, right=np.nan), 0, None)))
+              for L in lags]
+        b = int(np.argmax(cc))
+        return float(lags[b]) if cc[b] > 0 else np.nan
+
+    def xcen(members, jk):
+        prof, wsum = None, 0.0
+        for k in members:
+            h = fits_list[k]
+            wk = np.asarray(h["WAVE"].data["wavelength"], float) * 1e4
+            j = int(np.argmin(np.abs(wk - w0[jk])))
+            L = np.asarray(h["LINE2D"].data, float)
+            pr = np.nansum(L[:, max(j - 2, 0):j + 3], axis=1)
+            prof = pr if prof is None else prof + pr
+        if prof is None:
+            return np.nan
+        p = np.clip(prof, 0, None)
+        rows = np.arange(p.size) - p.size // 2
+        return float(np.sum(p * rows) / np.sum(p)) if np.sum(p) > 0 else np.nan
+
+    for k in range(n):                                   # per-exposure diagnostics against the coadd profile
+        _, _, sk = _combine([fv[k]])
+        if not np.isfinite(sk[jj]).any():
+            continue
+        lag = lag_of(sk)
+        jk = int(np.clip(round(j0 + (lag if np.isfinite(lag) else 0.0)), 0, w0.size - 1))
+        if np.isfinite(sk[jk]):
+            per[k].update(line_shift_pix=lag, line_snr=float(sk[jk]), line_xcen_pix=xcen([k], jk))
+    status, group_shifts = "ok", [0.0]
+    groups = groups if groups is not None else [[k] for k in range(n)]
+    for members in groups:
+        members = [k for k in members if 0 <= k < n]
+        if not members:
+            continue
+        _, den_g, snr_g = _combine([fv[k] for k in members])
+        if not np.isfinite(snr_g[jj]).any():
+            continue                                     # this roll does not cover the line
+        lag = lag_of(snr_g)
+        jk = int(np.clip(round(j0 + (lag if np.isfinite(lag) else 0.0)), 0, w0.size - 1))
+        if not np.isfinite(snr_g[jk]):
+            continue
+        others = [k for k in range(n) if k not in members]
+        num_o = _combine([fv[k] for k in others])[0] if others else num
+        expected = float(num_o[j0] / den_g[jk]) if den_g[jk] > 0 else np.nan
+        sg = float(snr_g[jk])
+        if np.isfinite(expected) and expected >= c["snr_min"] and sg < c["missing_ratio"] * expected:
+            status = "missing"
+            continue
+        if sg < float(c["judge_snr"]):
+            continue
+        if np.isfinite(lag):
+            group_shifts.append(abs(lag))
+            if status == "ok" and abs(lag) > c["max_shift_pix"]:
+                status = "shift"
+        if status == "ok" and sg >= c["snr_min"]:
+            xc = xcen(members, jk)
+            if np.isfinite(xc) and abs(xc) > c["max_xcen_pix"]:
+                status = "offtrace"
+    summary.update(status=status, max_shift_pix=float(max(group_shifts)) if group_shifts else np.nan)
+    return per, summary
+
+
+def roll_consistency_single(fits_list, cfg: dict | None = None, groups=None):
+    """The older check: the reference is the single exposure with the strongest peak.  Per-exposure ``[{line_shift_pix, line_snr, line_xcen_pix}]`` and a summary ``{status, max_shift_pix, ref, wave_A}``.
 
     ``groups``: exposure indices per roll (default: each exposure alone); ``missing`` and ``shift`` are judged per
     group (module docstring).  ``max_shift_pix`` is the largest |shift| of a group."""
@@ -171,6 +315,8 @@ def roll_consistency(fits_list, cfg: dict | None = None, groups=None):
         per[k].update(line_shift_pix=shift, line_snr=float(snr[jk]), line_xcen_pix=_xcen(fits_list[k], jk))
         if np.isfinite(s[jk]) and s[jk] > 0:
             noise[k] = float(s[jk])
+    flux = np.array([per[k]["line_snr"] * noise[k] if np.isfinite(noise[k]) else np.nan for k in range(n)], float)
+    flux[ref], noise[ref] = flux0, float(s0[j0]) if np.isfinite(s0[j0]) and s0[j0] > 0 else np.nan
     status, group_shifts = "ok", [0.0]
     for members in (groups if groups is not None else [[k] for k in range(n)]):
         use = [k for k in members if k != ref and np.isfinite(per[k]["line_snr"])]
@@ -180,7 +326,13 @@ def roll_consistency(fits_list, cfg: dict | None = None, groups=None):
         if tested:
             inv = 1.0 / noise[tested]
             snr_g = float(np.sum(np.array([per[k]["line_snr"] for k in tested]) * inv) / np.sqrt(np.sum(inv ** 2)))
-            expected = flux0 * float(np.sqrt(np.sum(inv ** 2)))   # the same flux, this roll's combined noise
+            ref_flux = flux0
+            if str(c["missing_reference"]) == "others":     # the other exposures' mean line flux (not the max)
+                oth = [k for k in range(n) if k not in members and np.isfinite(flux[k]) and np.isfinite(noise[k])]
+                if oth:
+                    wo = 1.0 / noise[oth] ** 2
+                    ref_flux = float(np.sum(flux[oth] * wo) / np.sum(wo))
+            expected = ref_flux * float(np.sqrt(np.sum(inv ** 2)))   # that flux, this roll's combined noise
         else:
             snr_g = expected = np.nan
         sh = np.array([per[k]["line_shift_pix"] for k in use], float)
@@ -254,19 +406,23 @@ def roll_line_rule(fluxes, flux_floor: float = 0.1, p: float = 0.999):
 
 #: Columns :func:`add_roll_line_rule` adds to a line-candidates table.
 ROLL_LINE_COLUMNS = ("n_roll", "roll_n_line", "roll_chi2", "roll_consistent", "roll_contam_frac")
+#: ``n_roll`` of a candidate whose 2-D product could not be read (no per-line test; source-level roll check kept).
+UNREAD = -1
 
 
 def roll_line_flags(spec2d_path, cands, cfg: dict | None = None) -> list[dict]:
     """:data:`ROLL_LINE_COLUMNS` for each candidate (rows with ``center_A``) with one open of the 2-D product:
     ``n_roll`` the source's roll angles (header ``N_ROLL``), ``roll_n_line`` the rolls covering the line,
-    ``roll_contam_frac`` the smallest contamination fraction of a covering roll."""
+    ``roll_contam_frac`` the smallest contamination fraction of a covering roll.  The product is opened with
+    :func:`romanxyz.grism.spec2d.open_2d` (per-source FITS or the run's Zarr store); an unreadable one gets
+    ``n_roll`` = -1 (:data:`UNREAD`): nothing tested, and the line search keeps the source-level roll check."""
 
-    from astropy.io import fits
+    from .spec2d import open_2d
 
     c = {**LINE_RULE, **(cfg or {})}
     out = []
     try:
-        with fits.open(spec2d_path, memmap=True, lazy_load_hdus=True) as h:
+        with open_2d(spec2d_path) as h:
             n_roll = int(h[0].header.get("N_ROLL", 0))
             for cand in cands:
                 fl = roll_line_fluxes(h, float(cand["center_A"]), int(c["rows"]), float(c["half_A"]), float(c["min_cover"]))
@@ -275,8 +431,8 @@ def roll_line_flags(spec2d_path, cands, cfg: dict | None = None) -> list[dict]:
                       or [x[2] for x in fl if np.isfinite(x[2])])           # no covering roll: the partly covering ones
                 out.append({"n_roll": n_roll, "roll_n_line": n, "roll_chi2": c2, "roll_consistent": ok,
                             "roll_contam_frac": min(cf) if cf else np.nan})
-    except Exception:  # noqa: BLE001 - unreadable product: nothing tested
-        out = [{"n_roll": 0, "roll_n_line": 0, "roll_chi2": np.nan, "roll_consistent": True, "roll_contam_frac": np.nan}
+    except Exception:  # noqa: BLE001 - unreadable product: nothing tested (counted by add_roll_line_rule)
+        out = [{"n_roll": UNREAD, "roll_n_line": 0, "roll_chi2": np.nan, "roll_consistent": True, "roll_contam_frac": np.nan}
                for _ in cands]
     return out
 
@@ -306,4 +462,12 @@ def add_roll_line_rule(cand_t, extract2d_dir, cfg: dict | None = None, n_workers
                 vals[k][i] = d[k]
     for k in ROLL_LINE_COLUMNS:
         cand_t[k] = vals[k]
+    # unreadable 2-D products: say so (a reader problem would otherwise switch the rule off without a trace)
+    unread = {f for f, idx in by.items() if idx and vals["n_roll"][idx[0]] == UNREAD}
+    cand_t.meta["roll_line_unread"] = len(unread)
+    if unread:
+        import warnings
+
+        warnings.warn(f"per-line roll rule: {len(unread)} of {len(by)} 2-D products unreadable (e.g. "
+                      f"{sorted(unread)[0]}); their lines keep the source-level roll check", RuntimeWarning, stacklevel=2)
     return cand_t

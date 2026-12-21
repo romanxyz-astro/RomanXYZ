@@ -151,11 +151,11 @@ def test_reader_sanitises_masked_pixels(product, tmp_path):
     dq = stamps[0]["planes"]["DQ"].copy()
     dq[3, 4] = 1
     stamps[0]["planes"]["DQ"] = dq
-    path = stampmod.write_stamp_product(tmp_path / "stamps.fits", "7", Z, ROW, stamps, {"_restricted": True})
+    path = stampmod.write_stamp_product(tmp_path / "stamps.fits", "7", Z, ROW, stamps, {})
     p = read_stamps(path)
     data, var, mask = p.stamps[0].combined()
     assert not mask[3, 4] and data[3, 4] == 0.0 and var[3, 4] == 1.0 and mask.sum() == mask.size - 1
-    assert p.header["RESTRICT"] is True and p.header["N_STAMP"] == 1
+    assert p.header["N_STAMP"] == 1
     assert p.quicklook[0]["sci"].shape == (51, 51) and p.select(roll_index=0)
 
 

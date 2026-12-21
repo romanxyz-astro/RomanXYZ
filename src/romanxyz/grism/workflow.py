@@ -27,12 +27,12 @@ import numpy as np
 from astropy.table import Table
 
 from ..io import read_exposure, write_exposure
-from ..parallel import map_workers
+from ..parallel import map_workers, worker_pool_initializer
 from ..status import error_note, status_row, write_status
 from .config import build_grism_config
 
-VALID_STEPS = ["prepare", "source-lists", "tracecal", "contamination", "extract2d", "extract1d", "line-search", "prune", "stamps", "linemaps",
-               "plots", "all"]
+VALID_STEPS = ["prepare", "source-lists", "tracecal", "contamination", "extract2d", "extract1d", "line-search", "frame-planes", "prune",
+               "stamps", "linemaps", "plots", "all"]
 
 
 def grism_dirs(output_dir: Path) -> dict[str, Path]:
@@ -48,10 +48,6 @@ def run_grism_group(group_manifest, output_root, config: dict, step: str = "all"
                     n_workers: int = 1, direct_catalog=None) -> dict:
     if step not in VALID_STEPS:
         raise ValueError(f"step must be one of {VALID_STEPS}")
-    from ..restricted import enforce
-
-    if enforce({**config, "output_root": str(output_root)}):
-        config["_restricted"] = True
     table = Table.read(group_manifest, format="ascii.ecsv") if not isinstance(group_manifest, Table) else group_manifest
     group_id = str(table["group_id"][0])
     root = Path(output_root) / group_id
@@ -59,7 +55,7 @@ def run_grism_group(group_manifest, output_root, config: dict, step: str = "all"
     for directory in dirs.values():
         directory.mkdir(parents=True, exist_ok=True)
     gcfg_raw = dict(config.get("grism", {}))
-    gcfg = build_grism_config({**gcfg_raw, "restricted": bool(config.get("_restricted", False))})
+    gcfg = build_grism_config(gcfg_raw)
     trace_cfg = dict(gcfg_raw.get("trace", {}))
     sens_cfg = dict(gcfg_raw.get("sensitivity", {}))
     offsets_file = dirs["tracecal"] / "trace_offsets.ecsv"
@@ -103,7 +99,7 @@ def run_grism_group(group_manifest, output_root, config: dict, step: str = "all"
 
     # -- source lists --------------------------------------------------------
     catalog = None
-    if any(_enabled(s, step) for s in ("source-lists", "tracecal", "extract2d")):
+    if any(_enabled(s, step) for s in ("source-lists", "tracecal", "extract2d")) or step in ("frame-planes", "line-search"):
         from .source_lists import select_extraction_sources
 
         full = Table.read(direct_catalog, format="ascii.ecsv")
@@ -124,9 +120,11 @@ def run_grism_group(group_manifest, output_root, config: dict, step: str = "all"
 
         base_cfg = {k: v for k, v in trace_cfg.items() if k not in ("offsets_file", "offsets_apply")}
         try:
+            unguided = [str(prepared[str(r["filepath"])]) for r in grism
+                        if "guide_flag" in grism.colnames and int(r["guide_flag"] or 0) & 2]      # metadata.GUIDE_UNGUIDED
             result = calibrate_traces({k: prepared[k] for k in prepared}, lists, Table.read(direct_catalog, format="ascii.ecsv"),
                                       build_trace_model(base_cfg), Sensitivity(sens_cfg), offsets_file,
-                                      {**gcfg_raw.get("tracecal", {}), "n_workers": n_workers})
+                                      {**gcfg_raw.get("tracecal", {}), "n_workers": n_workers, "unguided_exposures": unguided})
             note = "; ".join(f"SCA{r['sca']} {r['status']}: dx={r['dx_c0']:+.2f} dy={r['dy_c0']:+.1f}{r['dy_cx']:+.1f}x{r['dy_cy']:+.1f}y "
                              f"(rms {r['dy_rms']:.1f}, N={r['n_used_dy']}/{r['n_measured_dy']}, sigma {r['dy_sigma']:.1f} / raw "
                              f"{r['dy_sigma_raw']:.1f})" for r in result)
@@ -151,8 +149,26 @@ def run_grism_group(group_manifest, output_root, config: dict, step: str = "all"
         if contam_cfg.get("require_repeat", True) and "repeat_confirmed" in full.colnames:
             full = full[np.asarray(full["repeat_confirmed"], bool)]     # spike/halo fragments are not sources to disperse
         thumbs_path = thumbnails_for(direct_catalog)
+        src_dir = None
+        if uses_sources(contam_cfg) and prepared:
+            import time as _time
+
+            from .contam_sources import build_sources, sources_path
+            from .contamination import load_thumbnails
+
+            t0 = _time.time()
+            src = build_sources(full, contam_cfg, zeropoint, load_thumbnails(thumbs_path) if contam_cfg.get("morphology", True) else None,
+                                mag_limit=float(contam_cfg.get("mag_limit", 27.0)),
+                                sed_uncertainty=float(contam_cfg.get("sed_uncertainty", 0.2)), n_workers=n_workers)
+            src_dir = sources_path(next(iter(prepared.values())))
+            src.save(src_dir)
+            m = src.meta
+            rows.append(status_row("contamination-sources", direct_catalog, src_dir, "completed",
+                                   f"{m['n_live']} sources modelled, {m['n_total_norm']} with total-flux normalisation; spectra "
+                                   + ", ".join(f"{k} {v}" for k, v in m["n_kind"].items() if v)
+                                   + f"; {m['n_extended']} with extended light; {_time.time() - t0:.0f} s"))
         orders = [str(o) for o in contam_cfg.get("orders", ["1"])]
-        if str(trace_cfg.get("backend", "optical_model")) != "optical_model":
+        if str(trace_cfg.get("backend", "optical_model")) not in ("optical_model", "gdps"):
             orders = ["1"]  # the aXe backend parses beam A (order 1) only
         tasks = [{"prepared": str(prepared[k]), "catalog": full, "trace_cfg": trace_cfg, "sens_cfg": sens_cfg,
                   "zeropoint": zeropoint, "mag_limit": float(contam_cfg.get("mag_limit", 27.0)),
@@ -161,7 +177,7 @@ def run_grism_group(group_manifest, output_root, config: dict, step: str = "all"
                   "thumbnails": thumbs_path if contam_cfg.get("morphology", True) else None,
                   "morph_min_snr": float(contam_cfg.get("morphology_min_snr", 20.0)),
                   "refine": dict(contam_cfg.get("refine", {})),
-                  "sed": dict(contam_cfg.get("sed", {})),
+                  "sed": dict(contam_cfg.get("sed", {})), "sources": str(src_dir) if src_dir else None,
                   "bkg_cfg": dict(gcfg_raw.get("background", {})) if contam_cfg.get("match_background", True) else None}
                  for k in prepared]
         for out in map_workers(_contam_worker, tasks, n_workers):
@@ -190,20 +206,37 @@ def run_grism_group(group_manifest, output_root, config: dict, step: str = "all"
 
     # -- 1-D extraction ------------------------------------------------------
     if _enabled("extract1d", step):
-        files = sorted(dirs["extract2d"].glob("spec_2d_*_comb.fits"))
+        from .store import STORE_1D, list_2d
+
+        files = list_2d(dirs["extract2d"])
+        to_store = str(gcfg.storage).lower() == "zarr"
+        if to_store and overwrite and (dirs["extract1d"] / STORE_1D).is_dir():
+            import shutil
+
+            shutil.rmtree(dirs["extract1d"] / STORE_1D)
         tasks = [{"spec2d": str(p), "output": str(dirs["extract1d"] / p.name.replace("spec_2d", "spec_1d").replace(".fits", ".dat")),
                   "aperture": gcfg.extract1d_aperture_pix, "recenter": gcfg.extract1d_recenter,
                   "recenter_max": gcfg.extract1d_recenter_max_pix, "min_valid": gcfg.extract1d_min_valid_pixels,
-                  "optimal": gcfg.optimal, "profile": gcfg.extract1d_profile, "overwrite": overwrite} for p in files]
-        outs = map_workers(_extract1d_chunk, _chunks(tasks, 200), n_workers)
+                  "optimal": gcfg.optimal, "profile": gcfg.extract1d_profile, "overwrite": overwrite,
+                  "store": to_store} for p in files]
+        stamp = __import__("time").strftime("%Y%m%d%H%M%S")
+        outs = map_workers(_extract1d_chunk, [{"tasks": c, "part": f"{stamp}_{i:05d}"} for i, c in enumerate(_chunks(tasks, 200))],
+                           n_workers)
         done = sum(o["n_written"] for o in outs)
         rows.append(status_row("extract1d", dirs["extract2d"], dirs["extract1d"], "completed", f"{done}/{len(tasks)} spectra written"))
 
     # -- line search -----------------------------------------------------------
     line_path = dirs["line_search"] / "line_candidates.ecsv"
     if _enabled("line-search", step) and gcfg.line_search:
-        files = sorted(dirs["extract1d"].glob("spec_1d_*.dat"))
+        from .store import list_1d, stage_for_line_search
+
         ls_cfg = gcfg_raw.get("line_search_quality", {})
+        ls_dirs = dict(dirs)
+        stage = ls_cfg.get("stage_dir")        # optional: the 1-D spectra + 2-D coadd parts copied to a fast disk first
+        if stage:
+            ls_dirs["extract2d"], ls_dirs["extract1d"] = stage_for_line_search(dirs["extract2d"], dirs["extract1d"],
+                                                                               Path(stage) / f"{group_id}_line_search")
+        files = list_1d(ls_dirs["extract1d"])
         estimator = str(ls_cfg.get("estimator", "optimal"))
         edge_A = float(ls_cfg.get("edge_A", 500.0))
         from .line_search import RANK_DEFAULTS
@@ -266,10 +299,37 @@ def run_grism_group(group_manifest, output_root, config: dict, step: str = "all"
                 contam_ok = np.where(multi & np.isfinite(rcf), np.nan_to_num(rcf, nan=1.0) < max_cf, contam_ok)
         cand_t["clean"] &= contam_ok & roll_ok
         # ... and the line must not sit on another bright source's zeroth-order image (compact: it mimics a line)
-        n_o0 = 0
-        if ls_cfg.get("reject_order0", True) and len(cand_t) and str(trace_cfg.get("backend", "optical_model")) == "optical_model":
-            cand_t["order0"] = _order0_flags(cand_t, dirs, trace_cfg, full, float(ls_cfg.get("order0_mag_limit", 22.0)),
-                                             float(ls_cfg.get("order0_radius_pix", 5.0)), n_workers)
+        n_o0, o0_note = 0, ""
+        if ls_cfg.get("reject_order0", True) and len(cand_t) and str(trace_cfg.get("backend", "optical_model")) in ("optical_model", "gdps"):
+            from .order0 import DEFAULTS as O0_DEFAULTS
+
+            o0cfg = {**O0_DEFAULTS, "mag_limit": float(ls_cfg.get("order0_mag_limit", 22.0)),
+                     "radius_pix": float(ls_cfg.get("order0_radius_pix", 5.0)), **(ls_cfg.get("order0_external") or {})}
+            if o0cfg.get("enabled", True):
+                # + the rest of the catalogue and external stars (Legacy / Gaia / Euclid) beyond the source
+                # lists (veto order0_ext), and culprits outside the imaging footprint (caution order0_unchecked)
+                from .order0 import imaging_outlines, order0_columns
+
+                outlines = None
+                if o0cfg.get("footprint", True):
+                    fp_files = sorted(Path(root / "imaging" / "prepared").glob("*.fits"))
+                    import glob as _glob
+
+                    fp_files += [Path(p) for g in (o0cfg.get("footprint_files") or []) for p in sorted(_glob.glob(str(g)))]
+                    outlines = imaging_outlines(fp_files) if fp_files else None
+                cols = order0_columns(cand_t, ls_dirs["extract2d"], dirs["prepared"], dirs["source_lists"], trace_cfg, full, o0cfg,
+                                      outlines, n_workers)
+                cand_t.meta["order0_external"] = cols.pop("meta")
+                for k, v in cols.items():
+                    cand_t[k] = v
+                if o0cfg.get("veto", True):
+                    cand_t["clean"] &= ~np.asarray(cand_t["order0_ext"], bool)
+                o0_note = (f"; {int(np.sum(cand_t['order0_ext']))} on an external / off-list order-0 image (veto), "
+                           f"{int(np.sum(cand_t['order0_nearby']))} order0_nearby, {int(np.sum(cand_t['order0_unchecked']))} "
+                           f"order0_unchecked")
+            else:
+                cand_t["order0"] = _order0_flags(cand_t, ls_dirs, trace_cfg, full, float(ls_cfg.get("order0_mag_limit", 22.0)),
+                                                 float(ls_cfg.get("order0_radius_pix", 5.0)), n_workers)
             n_o0 = int(np.sum(cand_t["order0"]))
             cand_t["clean"] &= ~np.asarray(cand_t["order0"], bool)
         # ... and a real line sits on its source's trace with the source's profile (line_ontrace; selections require it)
@@ -278,15 +338,77 @@ def run_grism_group(group_manifest, output_root, config: dict, step: str = "all"
         if ot_cfg.get("enabled", True) and len(cand_t):
             from .line_search import add_trace_alignment
 
-            add_trace_alignment(cand_t, dirs["extract2d"], ot_cfg, n_workers)
+            add_trace_alignment(cand_t, ls_dirs["extract2d"], ot_cfg, n_workers, check_cfg=dict(gcfg_raw.get("line_check", {}) or {}))
         cand_t.sort(["ID", "rank"])
         cand_t.meta["comment"] = ("up to n_candidates redshift candidates per source; rank 1 = best (score_eff = score x "
                                   "(1 - contam_frac), contaminated / contam_edge lines ranked last): line_search.best_per_source")
         cand_t.write(line_path, format="ascii.ecsv", overwrite=True)
+        if stage:
+            import shutil
+
+            shutil.rmtree(Path(stage) / f"{group_id}_line_search", ignore_errors=True)
         n_src = len(set(int(i) for i in cand_t["ID"]))
         rows.append(status_row("line-search", dirs["extract1d"], line_path, "completed",
                                f"{len(cand)} candidates of {n_src} sources from {len(files)} spectra; {n_o0} on a bright "
-                               f"source's order-0 image; {int(np.sum(cand_t['contam_edge']))} on a contamination edge"))
+                               f"source's order-0 image{o0_note}; {int(np.sum(cand_t['contam_edge']))} on a contamination edge"
+                               + (f"; per-line roll rule: {cand_t.meta['roll_line_unread']} 2-D products unreadable"
+                                  if cand_t.meta.get("roll_line_unread") else "")))
+
+    # -- frame-planes: the per-exposure planes of the line candidates that extract2d did not keep -------------------------
+    # (extraction.frame_planes_max_mag / frame_planes_ids_file: only some sources keep them at extraction; the line
+    # candidates at S/N >= prune.min_line_snr are re-extracted here with theirs, so the exposure tests, kinematics and
+    # stamps have them.)  Run after line-search.
+    # frame_planes: candidates -> run right after every line search (also --step line-search alone), so no step list can
+    # leave the line candidates without their exposures (the robust selection's exposure test needs them)
+    if step == "frame-planes" or (_enabled("line-search", step) and str(gcfg.frame_planes).lower() == "candidates"
+                                  and gcfg.line_search):
+        from .extract2d import extract_2d_sources, source_output_path
+        from .spec2d import _v2, open_2d
+        from .store import exists_2d
+
+        if not line_path.exists():
+            rows.append(status_row("frame-planes", dirs["extract2d"], dirs["extract2d"], "error", "no line_candidates.ecsv"))
+        else:
+            lc = Table.read(line_path, format="ascii.ecsv")
+            smin = float(dict(gcfg_raw.get("prune", {})).get("min_line_snr", 5.0))
+            want = sorted({int(i) for i in np.asarray(lc["ID"])[np.asarray(lc["snr"], float) >= smin]})
+            todo = []
+            for sid in want:
+                p = source_output_path(dirs["extract2d"], group_id, sid)
+                if not exists_2d(p):
+                    continue
+                with open_2d(p) as h:
+                    st = _v2(h)
+                    if st is not None and not st.has_sidecar() and st.rows:
+                        todo.append(sid)
+            results = extract_2d_sources({str(prepared[k]): lists[k] for k in prepared}, catalog, dirs["extract2d"], gcfg,
+                                         trace_cfg, sens_cfg, target=group_id, overwrite=True, n_workers=n_workers,
+                                         logs_dir=dirs["logs"] / "extract2d", continuum_cfg=dict(gcfg_raw.get("continuum", {})),
+                                         zeropoint_ab=zeropoint,
+                                         frame_info={str(prepared[str(r["filepath"])]): {"roll": float(r["roll"])} for r in grism},
+                                         sed_uncertainty=float(gcfg_raw.get("contamination", {}).get("sed_uncertainty", 0.2)),
+                                         thumbnails=thumbnails_for(direct_catalog),
+                                         plane_cache=bool(gcfg_raw.get("extraction", {}).get("plane_cache", True)),
+                                         keep_plane_cache=bool(gcfg_raw.get("extraction", {}).get("keep_plane_cache", False)),
+                                         only_ids=todo, force_frame_planes=True) if todo else []
+            n_ok = sum(r["status"] == "completed" for r in results)
+            from .store import STORE_2D, compact
+
+            if todo and (dirs["extract2d"] / STORE_2D).is_dir():       # the superseded coadd-only entries go
+                compact(dirs["extract2d"] / STORE_2D)
+            n_chk = 0
+            if todo and dict(gcfg_raw.get("line_check", {}) or {}).get("enabled", True):
+                # the line checks' per-exposure fallback (candidates the stack did not hold) needs the planes the
+                # line search did not have yet
+                from .line_search import refresh_line_checks
+
+                done = [int(r["source_id"]) for r in results if r["status"] == "completed"]
+                n_chk = refresh_line_checks(lc, dirs["extract2d"], done, dict(gcfg_raw.get("line_check", {}) or {}), n_workers)
+                if n_chk:
+                    lc.write(line_path, format="ascii.ecsv", overwrite=True)
+            rows.append(status_row("frame-planes", line_path, dirs["extract2d"], "completed",
+                                   f"{len(want)} line candidates at S/N >= {smin:g}; {len(todo)} without per-exposure planes "
+                                   f"re-extracted with them ({n_ok} completed); line checks refreshed on {n_chk} candidates"))
 
     # -- prune the per-exposure planes of sources without a line candidate --------------------------------------------
     # (opt-in: grism.prune.enabled; or --step prune).  The per-exposure planes are most of a 2-D product; sources with
@@ -300,7 +422,8 @@ def run_grism_group(group_manifest, output_root, config: dict, step: str = "all"
             lc = Table.read(line_path, format="ascii.ecsv")
             smin = float(prune_cfg.get("min_line_snr", 5.0))
             keep_ids = set(int(i) for i in np.asarray(lc["ID"])[np.asarray(lc["snr"], float) >= smin])
-            files = [p for p in sorted(dirs["extract2d"].glob(f"spec_2d_{group_id}_*_ID*_comb.fits"))
+            files = [p for p in sorted(dirs["extract2d"].glob(f"spec_2d_{group_id}_*_ID*_comb.fits"))     # files only (a run
+                     # store keeps or drops the exposures at extraction: frame_planes_* and the frame-planes step)
                      if int(p.stem.split("_ID")[-1].split("_")[0]) not in keep_ids]
             outs = map_workers(_prune_chunk, _chunks([str(p) for p in files], 200), n_workers)
             n_pruned = sum(o_[0] for o_ in outs)
@@ -327,8 +450,7 @@ def run_grism_group(group_manifest, output_root, config: dict, step: str = "all"
         kcfg = {**stamp_cfg, "trace_cfg": trace_cfg, "sens_cfg": sens_cfg, "continuum": dict(gcfg_raw.get("continuum", {})),
                 "zeropoint_ab": zeropoint, "sed_uncertainty": float(gcfg_raw.get("contamination", {}).get("sed_uncertainty", 0.2)),
                 "thumbnails": thumbnails_for(direct_catalog), "roll_tol_deg": stamp_cfg.get("roll_tol_deg", gcfg.roll_group_tol_deg),
-                "astrometry_sigma_pix": gcfg.astrometry_sigma_pix, "z_source": "targets" if stamp_cfg.get("targets") else "line-search",
-                "_restricted": bool(config.get("_restricted", False))}
+                "astrometry_sigma_pix": gcfg.astrometry_sigma_pix, "z_source": "targets" if stamp_cfg.get("targets") else "line-search"}
         results = make_stamp_products(targets, frames, full, dirs["stamps"], kcfg, target=group_id, overwrite=overwrite, n_workers=n_workers)
         counts = {}
         if stamp_cfg.get("embed_in_2d", False):     # off by default: a duplicate of stamps_*.fits that rewrites each 2-D file
@@ -352,7 +474,7 @@ def run_grism_group(group_manifest, output_root, config: dict, step: str = "all"
     if step == "linemaps" or (step == "all" and lm_cfg.get("enabled", False)):
         from .linemaps import make_line_maps
 
-        res = make_line_maps(dirs["stamps"], dirs["linemaps"], group_id, {**lm_cfg, "_restricted": bool(config.get("_restricted", False))},
+        res = make_line_maps(dirs["stamps"], dirs["linemaps"], group_id, lm_cfg,
                              overwrite=overwrite)
         counts = {}
         for r in res:
@@ -433,7 +555,7 @@ def _median_skies(grism: Table, out_dir: Path, min_frames: int, config: dict, n_
     if n == 1:
         results = [_median_sky_one(t) for t in tasks]
     else:
-        with ProcessPoolExecutor(max_workers=n) as ex:
+        with ProcessPoolExecutor(max_workers=n, initializer=worker_pool_initializer) as ex:
             results = list(ex.map(_median_sky_one, tasks))
     skies.update({t["sca"]: r for t, r in zip(tasks, results)})
     return {k: fits.getdata(v) for k, v in skies.items()}
@@ -483,7 +605,8 @@ def _source_list_worker(task: dict) -> dict:
         with fits.open(task["prepared"], memmap=False) as hdul:
             header = hdul["SCI"].header
             sca = int(hdul[0].header["RG_SCA"])
-        path = build_grism_source_list(header, sca, task["catalog"], build_trace_model(task["trace_cfg"]), task["output"],
+        tm = build_trace_model(task["trace_cfg"]).bind_pointing(task["prepared"])      # gdps: the exposure's pointing
+        path = build_grism_source_list(header, sca, task["catalog"], tm, task["output"],
                                        min_coverage=task["min_coverage"], aperture=task["aperture"])
         n = len(Table.read(path, format="ascii.ecsv"))
         return {"input": task["prepared"], "output": str(path), "status": "completed", "notes": f"{n} sources with trace coverage"}
@@ -494,6 +617,7 @@ def _source_list_worker(task: dict) -> dict:
 def _contam_worker(task: dict) -> dict:
     from astropy.io import fits
 
+    from .contam_sources import load_sources
     from .contamination import background_of_model, build_contamination, load_thumbnails
     from .sensitivity import Sensitivity
     from .trace import build_trace_model
@@ -508,13 +632,15 @@ def _contam_worker(task: dict) -> dict:
             sci = np.asarray(hdul["SCI"].data, float)
             err = np.asarray(hdul["ERR"].data, float)
             shape = sci.shape
-        extra = [(build_trace_model({**task["trace_cfg"], "order": o}).for_frame(task["prepared"]), Sensitivity({**task["sens_cfg"], "order": o}))
-                 for o in task.get("extra_orders", [])]
+        # the exposure's epoch set (sensitivity.epochs; MJD from the prepared header RG_MJD or sensitivity.mjd_table)
+        extra = [(build_trace_model({**task["trace_cfg"], "order": o}).for_frame(task["prepared"]),
+                  Sensitivity({**task["sens_cfg"], "order": o}).for_frame(task["prepared"])) for o in task.get("extra_orders", [])]
         res = build_contamination(header, sca, task["catalog"], build_trace_model(task["trace_cfg"]).for_frame(task["prepared"]),
-                                  Sensitivity(task["sens_cfg"]),
+                                  Sensitivity(task["sens_cfg"]).for_frame(task["prepared"]),
                                   shape=shape, zeropoint_ab=task["zeropoint"], mag_limit=task["mag_limit"], extra_orders=extra,
                                   sed_uncertainty=task["sed_uncertainty"], thumbnails=load_thumbnails(task.get("thumbnails")),
-                                  morph_min_snr=task.get("morph_min_snr", 20.0), refine=task.get("refine"), sed=task.get("sed"), sci=sci, err=err,
+                                  morph_min_snr=task.get("morph_min_snr", 20.0), refine=task.get("refine"), sed=legacy_sed(task.get("sed")),
+                                  sources=load_sources(task.get("sources")), sci=sci, err=err,
                                   background=background_of_model(sci, task["bkg_cfg"]) if task.get("bkg_cfg") is not None else None)
         model, error, spectra = res["model"], res["error"], res["spectra"]
         spectra.write(spectra_path(task["prepared"]), format="ascii.ecsv", overwrite=True)
@@ -524,7 +650,10 @@ def _contam_worker(task: dict) -> dict:
         hdu.header["SEDUNC"] = (task["sed_uncertainty"], "fractional flat-f_nu SED uncertainty")
         hdu.header["NMORPH"] = (int(np.sum(spectra["morph"])), "sources dispersed with their direct-image cutout")
         hdu.header["NREFINE"] = (int(np.sum(spectra["refined"])), "sources with a fitted spectrum")
-        hdu.header["NSED"] = (int(np.sum(spectra["sed"])), "sources with a photometric (multi-band) spectrum")
+        hdu.header["NSED"] = (int(np.sum(spectra["sed"]) + (np.sum(spectra["sedk"] >= 2) if "sedk" in spectra.colnames else 0)),
+                              "sources with a photometric (multi-band / template) spectrum")
+        if "ext" in spectra.colnames:
+            hdu.header["NEXTEND"] = (int(np.sum(spectra["ext"])), "sources with PSF wings / extended light")
         hdu.header["BKGMATCH"] = (task.get("bkg_cfg") is not None, "model minus what the background step removes")
         hdu.header["COMMENT"] = "contamination model of all catalogued sources (spectra in *_contam_spectra.ecsv)"
         err = fits.ImageHDU(error, header=header, name="ERR")
@@ -538,6 +667,25 @@ def _contam_worker(task: dict) -> dict:
         return {"input": task["prepared"], "output": str(out), "status": "error", "notes": error_note(exc)}
 
 
+def uses_sources(contam_cfg: dict) -> bool:
+    """Whether the contamination step builds per-source inputs (:mod:`contam_sources`): total-flux normalisation,
+    template / photometric spectra or extended light.  ``normalisation: kron`` + ``sed.mode`` flat/colours + no
+    ``extended`` is the simpler model (Kron normalisation, flat or colour spectra)."""
+
+    c = dict(contam_cfg or {})
+    sed = dict(c.get("sed", {}) or {})
+    return (str(c.get("normalisation", "kron")).lower() == "total" or str(sed.get("mode", "")).lower() in ("template", "photometry")
+            or bool(dict(c.get("extended", {}) or {}).get("enabled", False)))
+
+
+def legacy_sed(sed_cfg):
+    """The colour-multiplier settings of the simpler model (``sed.enabled`` or ``sed.mode: colours``) for build_contamination."""
+
+    sed = dict(sed_cfg or {})
+    mode = str(sed.get("mode", "colours" if sed.get("enabled", False) else "flat")).lower()
+    return {**sed, "enabled": mode == "colours"}
+
+
 def spectra_path(prepared) -> Path:
     """Per-frame table of the contamination model's source spectra (``*_contam_spectra.ecsv``)."""
 
@@ -549,25 +697,36 @@ def thumbnails_for(direct_catalog) -> str | None:
     return str(p) if p.exists() else None
 
 
-def _extract1d_chunk(tasks: list[dict]) -> dict:
+def _extract1d_chunk(chunk) -> dict:
+    """One chunk of 1-D extractions: ``.dat`` files, or (``store``) one Parquet part of the group's 1-D dataset."""
+
     import warnings
 
     from .extract1d import extract_1d_spectrum
+    from .store import exists_1d, write_1d_part
 
+    tasks, part = (chunk["tasks"], chunk["part"]) if isinstance(chunk, dict) else (chunk, "0")
     n = 0
+    tables = {}
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         for task in tasks:
-            if Path(task["output"]).exists() and not task["overwrite"]:
+            if not task["overwrite"] and exists_1d(task["output"]):
                 n += 1
                 continue
             try:
-                if extract_1d_spectrum(task["spec2d"], task["output"], aperture=task["aperture"], recenter=task["recenter"],
-                                       recenter_max=task["recenter_max"], min_valid_pixels=task["min_valid"],
-                                       optimal=task.get("optimal", True), profile=task.get("profile", "direct")):
+                out = extract_1d_spectrum(task["spec2d"], task["output"], aperture=task["aperture"], recenter=task["recenter"],
+                                          recenter_max=task["recenter_max"], min_valid_pixels=task["min_valid"],
+                                          optimal=task.get("optimal", True), profile=task.get("profile", "direct"),
+                                          return_table=bool(task.get("store")))
+                if out is not None:
                     n += 1
+                    if task.get("store"):
+                        tables[Path(task["output"]).name] = out
             except Exception:  # noqa: BLE001 - a bad 2-D product only loses that source
                 continue
+    if tables:
+        write_1d_part(Path(tasks[0]["output"]).parent, part, tables)
     return {"n_written": n}
 
 
@@ -668,6 +827,7 @@ def _line_search_chunk(task) -> list[tuple]:
     import warnings
 
     from .line_search import scattered_light_flags, search_candidates
+    from .store import exists_2d
 
     paths, estimator, edge_A, rank_cfg = task
     rows = []
@@ -683,7 +843,7 @@ def _line_search_chunk(task) -> list[tuple]:
             sid = int(re.search(r"_ID(\d+)_", Path(path).name).group(1))
             p2d = Path(path).parent.parent / "extract2d" / Path(path).name.replace("spec_1d_", "spec_2d_").replace(".dat", ".fits")
             try:
-                flags, frac = scattered_light_flags(p2d, [c["center_A"] for c in cands]) if p2d.exists() else ([False] * len(cands), 0.0)
+                flags, frac = scattered_light_flags(p2d, [c["center_A"] for c in cands]) if exists_2d(p2d) else ([False] * len(cands), 0.0)
             except Exception:  # noqa: BLE001
                 flags, frac = [False] * len(cands), np.nan
             for c, flag in zip(cands, flags):
@@ -715,11 +875,15 @@ def _make_plots(dirs, root, line_path, gcfg, plot_cfg, table) -> int:
     direct_cache = {}
     n = 0
     for sid, solution in chosen:
-        spec2d = next(dirs["extract2d"].glob(f"spec_2d_*_ID{sid}_comb.fits"), None)
-        spec1d = next(dirs["extract1d"].glob(f"spec_1d_*_ID{sid}_comb.dat"), None)
-        if spec2d is None or spec1d is None:
+        from .spec2d import open_2d
+        from .store import exists_1d, exists_2d
+
+        spec2d = dirs["extract2d"] / f"spec_2d_{root.name}_GRISM_ID{sid}_comb.fits"
+        spec1d = dirs["extract1d"] / f"spec_1d_{root.name}_GRISM_ID{sid}_comb.dat"
+        if not (exists_2d(spec2d) and exists_1d(spec1d)):
             continue
-        src_exp = fits.getheader(spec2d, 0).get("HIERARCH src_exposure", "")
+        with open_2d(spec2d) as h2:
+            src_exp = h2[0].header.get("HIERARCH src_exposure", "")
         direct_img = direct_wcs = None
         direct_file = _direct_for_pair(root, table, src_exp)
         if direct_file is not None:

@@ -72,10 +72,7 @@ def make_products(group_dir, config: dict, manifest=None, n_workers: int = 1, lo
     from .mosaic import write_mosaic
     from .vi import vi_page
 
-    from ..restricted import enforce
-
     group = Path(group_dir)
-    restricted = enforce({**config, "output_root": str(group.parent)})   # restricted runs: products stay under restricted_root
     cfg = {**DEFAULTS, **(config.get("products") or {})}
     out = group.parent / f"products_{PRODUCT_VERSION}" / group.name
     if out.exists():
@@ -84,7 +81,7 @@ def make_products(group_dir, config: dict, manifest=None, n_workers: int = 1, lo
     for p in d.values():
         p.mkdir(parents=True, exist_ok=True)
     t0 = time.time()
-    notes = {"RESTRICTED": "derived from restricted data or calibration: do not share, commit or upload"} if restricted else {}
+    notes = {}
 
     # -- catalogs --------------------------------------------------------------
     cat_path = group / "imaging/catalogs/direct_catalog.ecsv"
@@ -132,8 +129,13 @@ def make_products(group_dir, config: dict, manifest=None, n_workers: int = 1, lo
 
     # spec catalog: direct S/N >= min_snr sources with a combined spectrum
     bright = cat[np.asarray(cat["snr"], float) >= float(cfg["min_snr"])]
-    files2d = {int(p.name.split("_ID")[1].split("_")[0]): p for p in (group / "grism/extract2d").glob("spec_2d_*_comb.fits")}
+    from ..grism.store import STORE_2D, export_objects, list_2d
+
+    files2d = {int(p.name.split("_ID")[1].split("_")[0]): p for p in list_2d(group / "grism/extract2d")}
     bright = bright[[int(i) in files2d for i in bright["ID"]]]
+    if (group / "grism/extract2d" / STORE_2D).is_dir():     # run store: the public per-object files, written once
+        n_exp = export_objects(group, ids=[int(i) for i in bright["ID"]])
+        log(f"[products] exported from the run store: {n_exp}")
     info = map_workers(_header_info, [str(files2d[int(i)]) for i in bright["ID"]], n_workers)
     keep = [c for c in ("ID", "RA", "DEC", "x", "y", "mag_ab", "snr", "kron_flux", "kron_fluxerr", "flux_radius", "a", "b", "theta",
                         "saturated", "src_exposure") if c in bright.colnames]

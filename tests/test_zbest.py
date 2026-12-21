@@ -209,3 +209,123 @@ def test_line_search_lowz_pattern_and_lone_line():
     lone = 12.0 * np.exp(-0.5 * ((wave - 12000.0) / 9.2) ** 2) + rng.normal(0, 0.3, wave.size)
     h = ls.redshift_hypotheses(wave, lone, err, ls.process_spectrum(wave, lone, err))
     assert h[0]["anchor"] == "Halpha" and not any(x["anchor"] in ls.LOWZ_ANCHORS for x in h)
+
+
+def _zb_table():
+    """A redshifts_best-like table: 1 clean A, 2 conflict, 3 single-line [OII] z 3.4, 4 order-0, 5 two exposures,
+    6 a two-line [OII] z 3.4 (kept), 7 line-search fallback."""
+
+    return Table({"ID": [1, 2, 3, 4, 5, 6, 7], "z_best": [1.2, 1.3, 3.4, 1.1, 1.5, 3.4, 1.0],
+                  "z_best_src": ["lineid"] * 6 + ["line_search"], "anchor_best": ["Ha", "Ha", "OII3727", "Ha", "OIII5007", "OII3727", "Ha"],
+                  "n_lines_best": [2, 1, 1, 1, 2, 2, 0], "z_conflict": [False, True, False, False, False, False, False],
+                  "p_best": [0.9999] * 6 + [np.nan], "contam_frac": [0.05] * 7})
+
+
+def test_grade_demotions():
+    t = _zb_table()
+    order0, nexp = {4: ["order0"], 6: ["order0_nearby"]}, {1: 30, 2: 30, 3: 30, 4: 30, 5: 2, 6: 30}
+    fl = ZB.grade_flags(t, {}, order0, nexp)
+    assert list(fl) == ["", "conflict", "oii_highz", "order0", "few_exp", "order0_nearby", ""]      # nearby: recorded only
+    ZB.assign_grades(t, {}, None, "none", order0, nexp, fl)
+    assert list(t["z_grade_raw"]) == ["A"] * 6 + ["C"]
+    assert list(t["z_grade"]) == ["A", "C", "C", "C", "B", "A", "C"]
+    assert list(t["n_exp"]) == [30, 30, 30, 30, 2, 30, -1] and t["calibration_source"][0] == "none"
+    # switches: no conflict demotion, [OII] rule off, 2 exposures enough
+    t2 = _zb_table()
+    fl2 = ZB.grade_flags(t2, {"demote_conflict": False, "demote_oii_zmin": None, "min_exp_A": 2}, order0, nexp)
+    assert list(fl2) == ["", "", "", "order0", "", "order0_nearby", ""]
+    # no flags / no exposure table: nothing demoted but the conflict and the [OII] rule
+    assert list(ZB.grade_flags(_zb_table())) == ["", "conflict", "oii_highz", "", "", "", ""]
+    # a transferred map with transfer_max_grade B: no grade A
+    t3 = _zb_table()
+    ZB.assign_grades(t3, {"transfer_max_grade": "B"}, {"p": [0.5, 1.0], "p_cal": [0.5, 0.95]}, "transfer:edfn.json", order0, nexp)
+    assert list(t3["z_grade"]) == ["B", "C", "C", "C", "B", "B", "C"] and "transfer" in t3["grade_flags"][0]
+
+
+def test_grade_inputs_read_order0_columns_and_exposures(tmp_path):
+    (tmp_path / "grism" / "line_search").mkdir(parents=True)
+    (tmp_path / "grism" / "extract2d").mkdir(parents=True)
+    Table({"ID": [1, 1, 2, 3], "rank": [1, 2, 1, 1], "score": [9.0, 5.0, 8.0, 7.0], "order0": [False, True, True, False],
+           "order0_nearby": [False, False, False, True]}).write(tmp_path / "grism/line_search/line_candidates.ecsv", format="ascii.ecsv")
+    Table({"ID": [1, 2], "n_frames": [28, 2]}).write(tmp_path / "grism/extract2d/roll_check.ecsv", format="ascii.ecsv")
+    order0, nexp = ZB.grade_inputs(tmp_path)
+    assert order0 == {2: ["order0"], 3: ["order0_nearby"]} and nexp == {1: 28, 2: 2}   # rank-1 rows only
+    order0, _ = ZB.grade_inputs(tmp_path, {"flag_columns": []})
+    assert order0 == {2: ["order0"]}
+    o, n = ZB.grade_inputs(tmp_path / "missing")                            # tolerated: nothing flagged
+    assert o == {} and n is None
+
+
+def test_field_calibration_and_references(tmp_path):
+    rng = np.random.default_rng(3)
+    n = 400
+    p = np.r_[np.full(n // 2, 0.99), np.full(n // 2, 0.99999)]
+    zt = rng.uniform(0.8, 2.0, n)
+    good = np.r_[rng.uniform(size=n // 2) < 0.3, rng.uniform(size=n // 2) < 0.9]   # 30% / 90% right
+    zb = np.where(good, zt, zt + 0.3)
+    t = Table({"ID": np.arange(n), "z_best": zb, "z_best_src": ["lineid"] * n, "anchor_best": ["Ha"] * n,
+               "n_lines_best": np.ones(n, int), "z_conflict": np.zeros(n, bool), "p_best": p, "contam_frac": np.zeros(n)})
+    # an ID-keyed reference file and a positional one (with a selection), matched to a catalogue
+    Table({"ID": np.arange(n), "z_ref": zt}).write(tmp_path / "ref.ecsv", format="ascii.ecsv")
+    cat = Table({"ID": np.arange(n), "RA": 150 + np.arange(n) * 1e-3, "DEC": np.full(n, 2.0)})
+    Table({"ra": cat["RA"] + 2e-5, "dec": cat["DEC"], "zz": zt, "prob": np.where(np.arange(n) % 2, 0.999, 0.5)}).write(
+        tmp_path / "pos.fits")
+    r = ZB.match_references([{"path": str(tmp_path / "pos.fits"), "name": "SPE", "z_col": "zz", "ra_col": "ra", "dec_col": "dec",
+                              "where": {"prob": [0.99, 1.0]}, "purity": 0.8}], cat)
+    assert len(r) == n // 2 and set(r["ref"]) == {"SPE"} and np.all(np.asarray(r["ID"]) % 2 == 1)
+    refs = ZB.match_references([{"path": str(tmp_path / "ref.ecsv"), "name": "NIRSpec"}])
+    cal, src = ZB.field_calibration(t, refs, {"calib_min_ref": 100})
+    assert src == "field:NIRSpec(400)" and cal["n_ref"] == 400
+    pc = ZB.calibrate([0.99, 0.99999], cal)
+    assert 0.2 < pc[0] < 0.42 and 0.83 < pc[1] < 0.97
+    ZB.assign_grades(t, {}, cal, src)
+    assert set(t["z_grade"][:n // 2]) == {"C"} and set(t["z_grade"][n // 2:]) == {"A"}
+    # purity < 1: an agreement counts 1/purity (capped at 1)
+    cal8, _ = ZB.field_calibration(t, r, {"calib_min_ref": 100})
+    assert ZB.calibrate([0.99999], cal8)[0] == pytest.approx(min(1.0, np.mean(good[n // 2:][1::2]) / 0.8), abs=1e-9)
+    # too few references: the transfer map, else none; demoted sources are not used for the fit
+    tr = {"p": [0.0, 1.0], "p_cal": [0.0, 0.9]}
+    assert ZB.field_calibration(t, refs[:50], {"calib_min_ref": 100}, transfer=tr, transfer_name="edfn.json") == (tr, "transfer:edfn.json")
+    assert ZB.field_calibration(t, refs[:50], {"calib_min_ref": 100}) == (None, "none")
+    t["z_conflict"] = np.arange(n) < 350
+    assert ZB.field_calibration(t, refs, {"calib_min_ref": 100})[1] == "none"
+
+
+def test_regrade_existing_products(tmp_path):
+    root = tmp_path / "g"
+    (root / "post").mkdir(parents=True)
+    (root / "grism" / "extract2d").mkdir(parents=True)
+    t = _zb_table()
+    t["z_grade"], t["p_cal"] = "A", 0.9
+    t.write(root / "post/redshifts_best.ecsv", format="ascii.ecsv")
+    Table({"ID": [1, 5], "n_frames": [30, 1]}).write(root / "grism/extract2d/roll_check.ecsv", format="ascii.ecsv")
+    Table({"ID": [1, 2, 3, 4, 5, 6], "z_ref": [1.2, 1.0, 1.0, 1.1, 1.5, 3.4]}).write(tmp_path / "ref.ecsv", format="ascii.ecsv")
+    out = ZB.regrade(root, root / "post", {"calib_refs": [{"path": str(tmp_path / "ref.ecsv"), "name": "R"}], "calib_min_ref": 3},
+                     out=tmp_path / "out/redshifts_best.ecsv")
+    r = Table.read(out, format="ascii.ecsv")
+    assert list(r["z_grade_prev"]) == ["A"] * 7 and r["calibration_source"][0] == "field:R(4)"
+    assert list(r["z_grade"]) == ["A", "C", "C", "A", "B", "A", "C"]          # no line candidates: no order-0 flag
+    assert (tmp_path / "out/calib_zbest_field.json").exists()
+    assert ZB.regrade(root, root / "post", {}, out=tmp_path / "o2.ecsv").exists()     # re-gradable; no refs: 'none'
+
+
+def test_broad_line_equivalent_width(tmp_path):
+    """A broad line (FWHM 150 A, EW 200 A): the 5-bin EW over a continuum 50-150 A away measures its core over its own
+    wings; the EW over +-1.5 FWHM over the continuum 2.5-4 FWHM away recovers it."""
+
+    from romanxyz.grism.extract1d import COLUMNS
+    from romanxyz.products.emitters import equivalent_width
+
+    wave = np.arange(1.0, 1.9, 0.001)                         # um, 10 A bins
+    sig = 150.0 / 2.3548
+    line = 200.0 / (np.sqrt(2 * np.pi) * sig) * np.exp(-0.5 * ((wave * 1e4 - 15000.0) / sig) ** 2)
+    g = tmp_path / "grism" / "extract1d"
+    g.mkdir(parents=True)
+    t = Table({c: np.zeros(wave.size) for c in COLUMNS})
+    t["wavelength_um"], t["fluxerr"], t["fluxerr_opt"] = wave, np.ones(wave.size), np.ones(wave.size)
+    t["line_flux"] = t["line_flux_opt"] = line
+    t["flux"] = t["flux_opt"] = 1.0 + line
+    t.write(g / "s.dat", format="ascii.commented_header", overwrite=True)
+    r = {"file": "s.dat", "center_A": 15000.0, "fwhm_A": 150.0}
+    assert equivalent_width(tmp_path, r) < 0.5 * 200.0
+    assert equivalent_width(tmp_path, r, n_fwhm=1.5) == pytest.approx(200.0 * 0.9973, rel=0.03)

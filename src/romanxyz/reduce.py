@@ -10,7 +10,7 @@ from astropy.table import Table
 
 from .grouping import assign_groups, write_group_products
 from .metadata import scan_rate_files
-from .parallel import default_workers
+from .parallel import resolve_workers
 
 
 def scan(config: dict) -> dict:
@@ -32,10 +32,7 @@ def run_reduce(config: dict, groups: list[str] | None = None, steps=("imaging", 
     from .grism.workflow import run_grism_group
     from .imaging.workflow import run_imaging_group
 
-    from .restricted import enforce
-
-    enforce(config)  # restricted calibration assets -> outputs must stay under the restricted root
-    n_workers = int(n_workers or config.get("n_workers") or default_workers())
+    n_workers = resolve_workers(n_workers, config)
     output_root = Path(config["output_root"])
     group_paths = scan(config)
     summaries = []

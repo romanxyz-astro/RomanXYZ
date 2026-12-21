@@ -19,6 +19,7 @@ from pathlib import Path
 
 import numpy as np
 from astropy.table import Table
+from ..skyproj import project_to_frame
 
 
 def repeat_detections(merged: Table, frames: list[tuple[str, str]], match_arcsec: float = 0.25, edge_pix: float = 8.0,
@@ -46,8 +47,8 @@ def repeat_detections(merged: Table, frames: list[tuple[str, str]], match_arcsec
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore")
                 w = WCS(hdr).celestial
-                x, y = w.world_to_pixel_values(ra, dec)
             nx, ny = int(hdr["NAXIS1"]), int(hdr["NAXIS2"])
+            x, y = project_to_frame(w, ra, dec, shape=(ny, nx), margin_pix=100.0)       # NaN: not on this frame
             inside = (np.isfinite(x) & np.isfinite(y) & (x >= edge_pix) & (x < nx - edge_pix)
                       & (y >= edge_pix) & (y < ny - edge_pix))
             if not inside.any():
@@ -84,8 +85,9 @@ def covered(ra, dec, frames: list[tuple[str, str]], edge_pix: float = 8.0) -> np
         hdr = fits.getheader(prep, "SCI")
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
-            x, y = WCS(hdr).celestial.world_to_pixel_values(ra, dec)
+            w = WCS(hdr).celestial
         nx, ny = int(hdr["NAXIS1"]), int(hdr["NAXIS2"])
+        x, y = project_to_frame(w, ra, dec, shape=(ny, nx), margin_pix=100.0)           # NaN: not on this frame
         n += np.isfinite(x) & np.isfinite(y) & (x >= edge_pix) & (x < nx - edge_pix) & (y >= edge_pix) & (y < ny - edge_pix)
     return n
 

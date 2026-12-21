@@ -96,7 +96,49 @@ def test_no_covering_roll_takes_the_contamination_of_the_partly_covering_rolls(t
 
 
 def test_unreadable_product_is_not_tested(tmp_path):
-    from romanxyz.grism.rollcheck import roll_line_flags
+    from romanxyz.grism.rollcheck import UNREAD, roll_line_flags
 
     d = roll_line_flags(tmp_path / "missing.fits", [{"center_A": 15000.0}])[0]
-    assert d["n_roll"] == 0 and d["roll_consistent"]
+    assert d["n_roll"] == UNREAD and d["roll_consistent"]
+
+
+def test_unreadable_products_are_counted_and_keep_the_source_level_check(tmp_path):
+    import warnings
+
+    from astropy.table import Table
+
+    from romanxyz.grism.rollcheck import UNREAD, add_roll_line_rule
+
+    t = Table({"file": ["spec_1d_g_GRISM_ID7_comb.dat"] * 2, "center_A": [15000.0, 16000.0]})
+    with warnings.catch_warnings(record=True) as w:
+        warnings.simplefilter("always")
+        add_roll_line_rule(t, tmp_path)
+    assert list(t["n_roll"]) == [UNREAD, UNREAD] and t.meta["roll_line_unread"] == 1
+    assert any("unreadable" in str(x.message) for x in w)
+
+
+def test_rule_reads_the_zarr_run_store(tmp_path):
+    """grism.extraction.storage: zarr (the default) keeps 2-D products in one store per group, with no per-source
+    files: the rule must read them through spec2d.open_2d and give the same answer as from the FITS file."""
+
+    from astropy.io import fits
+
+    from romanxyz.grism import store
+    from romanxyz.grism.rollcheck import roll_line_flags
+
+    ref = _multiroll_2d(tmp_path, amps=(2.0, 0.0, 0.0), contam=(0.6, 0.1, 0.6), name="ref.fits")
+    d = tmp_path / "zarr"
+    d.mkdir()
+    store.init_store(d / store.STORE_2D, "g")
+    wr = store.BlockWriter(d / store.STORE_2D, "t0")
+    with fits.open(ref) as h:
+        wr.add(5, fits.HDUList([x.copy() for x in h]))
+    wr.flush()
+    store.write_index(d / store.STORE_2D)
+    path = d / "spec_2d_g_GRISM_ID5_comb.fits"
+    assert not path.exists()
+    cand = [{"center_A": 15000.0}]
+    a, b = roll_line_flags(ref, cand)[0], roll_line_flags(path, cand)[0]
+    assert b["n_roll"] == 3 and b["roll_n_line"] == 3 and not b["roll_consistent"]
+    assert a["roll_n_line"] == b["roll_n_line"] and np.isclose(a["roll_chi2"], b["roll_chi2"], rtol=1e-4)
+    assert np.isclose(a["roll_contam_frac"], b["roll_contam_frac"], rtol=1e-4)

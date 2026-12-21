@@ -236,17 +236,26 @@ def split_v2(hdul, sidecar_name: str, compression: str = "GZIP_2"):
     return coadd, fits.HDUList(side)
 
 
-def write_2d_product(hdul, path, version: int = PRODVER, compression: str = "GZIP_2"):
+def write_2d_product(hdul, path, version: int = PRODVER, compression: str = "GZIP_2", keep_exposures: bool = True):
     """Write a 2-D product built as v1 (``extract2d``) in format ``version``; the sidecar is written first, so an
-    existing coadd file always has a complete sidecar."""
+    existing coadd file always has a complete sidecar.  Without ``keep_exposures`` the per-exposure planes are not
+    written (v2: no sidecar, ``SIDECAR = ''``, the exposure table and traces stay; v1: only WAVE-k and DQ2D-k stay),
+    ``NFRAMEHD`` unchanged, so exposure loops still run over the traces and find no planes."""
 
     path = Path(path)
     side_path = sidecar_path(path)
     if int(version) < 2:
+        if not keep_exposures:
+            from astropy.io import fits
+
+            hdul = fits.HDUList([x for x in hdul if not ((m := EXPOSURE_HDU.match(x.name)) and m.group(1) not in ("WAVE", "DQ2D"))])
         write_atomic(hdul, path)
         side_path.unlink(missing_ok=True)
         return
     coadd, side = split_v2(hdul, side_path.name, compression)
+    if side is not None and not keep_exposures:
+        coadd[0].header["SIDECAR"] = ("", "per-exposure planes not kept (frame_planes selection)")
+        side = None
     if side is not None:
         with _gzip_level(GZIP_LEVEL):
             write_atomic(side, side_path)
@@ -434,6 +443,8 @@ def _v2(h):
     """The v2 exposure accessor of an open 2-D product, or None for v1."""
 
     st = h.__dict__.get("_rxyz_v2")
+    if st is None and (make := h.__dict__.get("_rxyz_v2_factory")) is not None:      # a run-store product
+        st = h.__dict__["_rxyz_v2"] = make(h)
     if st is None:
         if int(h[0].header.get("PRODVER", 1)) < 2:
             h.__dict__["_rxyz_v2"] = False
@@ -474,6 +485,12 @@ except ImportError:  # pragma: no cover
 def open_2d(path, **kwargs):
     """Open a 2-D product of either format (memory-mapped, lazily loaded; ``fits.open`` keyword arguments)."""
 
+    if not os.path.exists(path):              # run store (grism.extraction.storage: zarr) of the file's directory
+        from .store import source_id_of, store_for_2d
+
+        st, sid = store_for_2d(path), source_id_of(path)
+        if st is not None and sid is not None and sid in st:
+            return st.open(sid)
     kwargs.setdefault("memmap", True)
     kwargs.setdefault("lazy_load_hdus", True)
     return Spec2DList.fromfile(path, **kwargs)
